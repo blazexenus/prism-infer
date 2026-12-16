@@ -1,0 +1,66 @@
+name: Bug Report
+description: Report a reproducible bug, build failure, or hardware backend issue in prism-infer.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please provide diagnostic output and minimal reproduction steps. Do not report security vulnerabilities here; use `SECURITY.md` instead.
+  - type: input
+    id: prism-version
+    attributes:
+      label: Prism Version
+      description: Output of `prism --version` (or commit SHA / release tag).
+      placeholder: "prism 0.1.0-alpha1"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor-json
+    attributes:
+      label: "`prism doctor --json` Output"
+      description: Run `./prism doctor --json` (or `prism.exe doctor --json` on Windows) inside your binary directory and paste the JSON output.
+      render: json
+    validations:
+      required: true
+  - type: input
+    id: os-gpu-driver
+    attributes:
+      label: OS / GPU / Driver
+      description: Operating system, CPU architecture, GPU model, and NVIDIA driver / Metal / Vulkan version.
+      placeholder: "Ubuntu 22.04 x86_64, RTX 5080, NVIDIA 580.x / macOS 27.2.1 M5 Pro"
+    validations:
+      required: true
+  - type: input
+    id: model-quant
+    attributes:
+      label: Model & Quantization
+      description: Model architecture, file format (GGUF / Safetensors / .prism), and quantization (e.g., Q4_K_M, Q8_0, FP8, NVFP4).
+      placeholder: "Qwen3.5-4B-Q4_K_M.gguf"
+    validations:
+      required: true
+  - type: textarea
+    id: repro-steps
+    attributes:
+      label: Minimal Reproduction Steps
+      description: Exact CLI command, `engine.toml` snippet (sanitized), or HTTP request payload to reproduce the issue.
+      placeholder: |
+        1. Run `prism serve --config config/engine.toml`
+        2. Send POST /v1/chat/completions ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected vs Actual Behavior
+      description: What you expected to happen and what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs
+      description: Paste sanitized stderr/stdout logs or panic/error messages.
+      render: text
+    validations:
+      required: false

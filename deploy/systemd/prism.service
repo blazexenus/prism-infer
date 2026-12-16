@@ -1,0 +1,27 @@
+[Unit]
+Description=prism-infer Heterogeneous Local Inference Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=prism
+Group=prism
+Environment=PRISM_HAL_DIR=/usr/lib/prism-infer/hal
+EnvironmentFile=-/etc/prism-infer/prism.env
+ExecStartPre=/usr/local/bin/prism check-config --config /etc/prism-infer/engine.toml
+ExecStart=/usr/local/bin/prism serve --config /etc/prism-infer/engine.toml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30
+KillSignal=SIGTERM
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/cache/prism-infer
+
+[Install]
+WantedBy=multi-user.target

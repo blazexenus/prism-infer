@@ -1,0 +1,88 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/protocol",
+    "crates/hal",
+    "crates/engine",
+    "crates/server",
+    "apps/desktop",
+]
+
+[workspace.package]
+version = "0.1.0-alpha1"
+license = "MIT"
+edition = "2024"
+rust-version = "1.94.1"
+readme = "README.md"
+repository = "https://github.com/blazexenus/prism-infer"
+publish = false
+
+[workspace.dependencies]
+prism-protocol = { path = "crates/protocol" }
+prism-hal = { path = "crates/hal" }
+prism-engine = { path = "crates/engine" }
+prism-server = { path = "crates/server" }
+
+axum = "0.8.9"
+base64 = "0.23.1"
+bytemuck = "1.25.2"
+clap = { version = "4", features = ["derive"] }
+dirs = "7.0.0"
+futures = "0.3.34"
+half = "2.7.1"
+http = "1.5.0"
+http-body-util = "0.1.5"
+image = { version = "0.25.6", default-features = false, features = ["png", "jpeg", "webp"] }
+llguidance = "1.9.1"
+mime_guess = "2"
+minijinja = { version = "3.1.0", features = ["builtins", "json", "loop_controls", "serde"] }
+minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
+rayon = "1.12.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["charset", "http2", "json", "rustls-no-provider", "stream", "system-proxy"] }
+rust-embed = "8"
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustyline = { version = "19.0.0", default-features = false, features = ["custom-bindings"] }
+schemars = "1.2.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+tauri = "2.12.5"
+tauri-build = "2.7.4"
+tauri-plugin-dialog = "2"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+toml = "0.8.23"
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.6.11", features = ["cors", "limit", "request-id", "trace"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "env-filter"] }
+utoipa = { version = "6.0.0", features = ["axum_extras"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+expect_used = "deny"
+unwrap_used = "deny"
+
+[profile.dev]
+debug = 0
+split-debuginfo = "off"
+incremental = false
+
+[profile.dev-debug]
+inherits = "dev"
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

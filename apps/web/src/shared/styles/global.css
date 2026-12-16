@@ -1,0 +1,69 @@
+@import "tailwindcss";
+@import "./tokens.css";
+
+@layer base {
+  html,
+  body {
+    background-color: var(--surface-canvas);
+    color: var(--fg-primary);
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  code,
+  pre,
+  kbd,
+  samp {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::selection {
+    background-color: var(--surface-inverse);
+    color: var(--fg-inverse);
+  }
+
+  * {
+    scrollbar-color: var(--border-default) transparent;
+    scrollbar-width: thin;
+  }
+}
+
+@keyframes prism-skeleton-sweep {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 0.95;
+  }
+}
+
+@keyframes prism-pending-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+}
+
+.prism-skeleton {
+  animation: prism-skeleton-sweep 1.6s ease-in-out infinite;
+}
+
+.prism-pending-ring {
+  animation: prism-pending-pulse 1.5s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .prism-skeleton,
+  .prism-pending-ring {
+    animation: none;
+  }
+}

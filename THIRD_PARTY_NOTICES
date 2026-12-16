@@ -1,0 +1,59 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+
+`prism-infer` is licensed under the MIT License.
+This project incorporates material from the third-party components listed below.
+
+================================================================================
+1. llama.cpp / ggml IQ & Non-Linear Lookup Tables
+================================================================================
+
+Files:
+  - crates/hal/csrc/prism_ggml_iq_tables.h
+  - crates/hal/src/ggml_quant/iq_tables.rs
+
+Upstream Source:
+  llama.cpp (`ggml/src/ggml-common.h`) — IQ & non-linear lookup tables
+
+License: MIT License
+Copyright (c) 2023-2024 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+2. Rust & JavaScript/TypeScript Dependencies
+================================================================================
+
+Direct and transitive Rust crates (`Cargo.lock`) and JavaScript/TypeScript
+packages (`pnpm-lock.yaml`) use permissive or weak-copyleft licenses
+(MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, MPL-2.0), with zero
+GPL or AGPL dependencies.
+
+================================================================================
+3. Optional NVIDIA CUDA HAL Dynamic Plugin Binary Redistribution
+================================================================================
+
+`prism-infer` source code and default CPU, Apple Silicon Metal, and Vulkan
+builds have zero dependency on NVIDIA proprietary libraries.
+
+When optional prebuilt CUDA HAL plugins (`libprism_hal_cuda.so` on Linux or
+`prism_hal_cuda.dll` on Windows) are compiled with `nvcc --cudart static` and
+distributed in binary packages or `runtime-cuda` container images, the plugin
+binary links the NVIDIA CUDA Runtime (`cudart_static`). Redistribution of that
+statically linked runtime component is governed by the NVIDIA CUDA Toolkit End
+User License Agreement (EULA), Attachment A ("Redistributable Components").

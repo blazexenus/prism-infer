@@ -1,0 +1,556 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EngineConfigDoc",
+  "description": "Top-level standalone `engine.toml` schema (strictly rejects unknown top-level keys).",
+  "type": "object",
+  "properties": {
+    "server": {
+      "$ref": "#/$defs/ServerConfig",
+      "default": {
+        "listen": "127.0.0.1:18100",
+        "uds_path": "",
+        "drain_timeout_secs": 20,
+        "max_waiting_requests": 128,
+        "queue_timeout_ms": 30000,
+        "cors_allowed_origins": [],
+        "max_body_bytes": 33554432,
+        "max_file_upload_bytes": 268435456
+      }
+    },
+    "hardware": {
+      "$ref": "#/$defs/HardwareConfig",
+      "default": {
+        "accel_backend": "auto",
+        "worker_isolation": "auto",
+        "vram_utilization_cap": 0.92,
+        "radix_l2_pinned_gb": 8,
+        "radix_l3_nvme_dir": "/var/cache/prism-infer/radix-l3",
+        "radix_l3_max_gb": 64,
+        "prism_cache_dir": "/var/cache/prism-infer/prism",
+        "prism_max_disk_gb": 512,
+        "nvme_expert_staging_slots": 4,
+        "hal_plugin_dir": "/usr/lib/prism-infer/hal"
+      }
+    },
+    "models": {
+      "$ref": "#/$defs/ModelsSection",
+      "default": []
+    },
+    "enterprise": {
+      "$ref": "#/$defs/EnterpriseConfig",
+      "default": {
+        "audit_headers": true,
+        "pii_redaction": false,
+        "exact_cache_mb": 0,
+        "batch_dir": null,
+        "vegas_ttft_control": true,
+        "spillover": {
+          "enabled": false,
+          "base_url": "",
+          "api_key_env": "",
+          "timeout_ms": 15000
+        },
+        "api_keys": [],
+        "studio_allowed_roots": []
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "ServerConfig": {
+      "description": "`[server]` section configuration.",
+      "type": "object",
+      "properties": {
+        "listen": {
+          "type": "string",
+          "default": "127.0.0.1:18100"
+        },
+        "uds_path": {
+          "type": "string",
+          "default": ""
+        },
+        "drain_timeout_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 20
+        },
+        "max_waiting_requests": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 128
+        },
+        "queue_timeout_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 30000
+        },
+        "cors_allowed_origins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "max_body_bytes": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 33554432
+        },
+        "max_file_upload_bytes": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 268435456
+        }
+      }
+    },
+    "HardwareConfig": {
+      "description": "`[hardware]` hardware & cache budget configuration.",
+      "type": "object",
+      "properties": {
+        "accel_backend": {
+          "$ref": "#/$defs/AccelBackend",
+          "default": "auto"
+        },
+        "worker_isolation": {
+          "$ref": "#/$defs/WorkerIsolation",
+          "default": "auto"
+        },
+        "vram_utilization_cap": {
+          "type": "number",
+          "format": "double",
+          "default": 0.92
+        },
+        "radix_l2_pinned_gb": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 8
+        },
+        "l2_kv_pinned_gb": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "moe_pinned_gb": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "radix_l3_nvme_dir": {
+          "type": "string",
+          "default": "/var/cache/prism-infer/radix-l3"
+        },
+        "radix_l3_max_gb": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 64
+        },
+        "prism_cache_dir": {
+          "type": "string",
+          "default": "/var/cache/prism-infer/prism"
+        },
+        "prism_max_disk_gb": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 512
+        },
+        "nvme_expert_staging_slots": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 4
+        },
+        "hal_plugin_dir": {
+          "type": "string",
+          "default": "/usr/lib/prism-infer/hal"
+        }
+      }
+    },
+    "AccelBackend": {
+      "description": "Hardware acceleration backend selection.",
+      "type": "string",
+      "enum": [
+        "auto",
+        "metal",
+        "cuda",
+        "rocm",
+        "cann",
+        "vulkan",
+        "cpu"
+      ]
+    },
+    "WorkerIsolation": {
+      "description": "In-process vs SHM-isolated worker execution strategy.",
+      "type": "string",
+      "enum": [
+        "auto",
+        "in_process",
+        "subprocess_shm"
+      ]
+    },
+    "ModelsSection": {
+      "description": "Compatibility wrapper supporting both `[[models]]` array-of-tables and `[models]` single table.",
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ModelSpec"
+          }
+        },
+        {
+          "$ref": "#/$defs/ModelSpec"
+        }
+      ]
+    },
+    "ModelSpec": {
+      "description": "`[[models]]` declarative single-model specification.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "path": {
+          "type": "string"
+        },
+        "task": {
+          "$ref": "#/$defs/ModelTaskKind",
+          "default": "chat"
+        },
+        "quantization": {
+          "$ref": "#/$defs/QuantizationMode",
+          "default": "auto"
+        },
+        "kv_cache_dtype": {
+          "$ref": "#/$defs/KvCacheDtype",
+          "default": "fp16"
+        },
+        "residency": {
+          "$ref": "#/$defs/ResidencyMode",
+          "default": "always"
+        },
+        "max_context_len": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 131072
+        },
+        "sla_min_kv_tokens": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 131072
+        },
+        "sla_target_tpot_ms": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 35
+        },
+        "hard_fuse_tpot_ms": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 250
+        },
+        "mtp_steps": {
+          "type": "string",
+          "default": "auto"
+        },
+        "default_dimensions": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "default": null
+        },
+        "idle_unload_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "mm_max_images_per_req": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "default": null
+        },
+        "mm_max_pixels": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "defaults": {
+          "$ref": "#/$defs/ModelDefaults",
+          "default": {
+            "temperature": 0.6000000238418579,
+            "top_p": 0.949999988079071,
+            "top_k": 20,
+            "repetition_penalty": 1.0499999523162842,
+            "max_tokens_limit": 16384
+          }
+        }
+      },
+      "required": [
+        "id",
+        "path"
+      ]
+    },
+    "ModelTaskKind": {
+      "description": "Model task category.",
+      "type": "string",
+      "enum": [
+        "chat",
+        "chat_multimodal",
+        "embedding",
+        "rerank"
+      ]
+    },
+    "QuantizationMode": {
+      "description": "Quantization loading mode (native `.prism` modes + direct GGUF passthrough).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "float",
+            "w8a16",
+            "w8_hadamard_auto",
+            "fp8_native"
+          ]
+        },
+        {
+          "description": "Waterfall routes automatically by memory budget & hardware capabilities.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "Universal 4-bit symmetric grouped quantization (adaptive Hadamard + INT4 + FP16 scale).",
+          "type": "string",
+          "const": "w4_hadamard"
+        },
+        {
+          "description": "NVIDIA Blackwell (`sm_120+`) native NVFP4; automatically falls back to `W4Hadamard` on older GPUs.",
+          "type": "string",
+          "const": "nvfp4_native"
+        },
+        {
+          "description": "GGUF pre-quantized checkpoint direct block-dot passthrough (never repackaged into `.prism`).",
+          "type": "string",
+          "const": "gguf_native"
+        }
+      ]
+    },
+    "KvCacheDtype": {
+      "description": "KV Cache physical storage precision.",
+      "type": "string",
+      "enum": [
+        "fp16",
+        "fp8",
+        "int8"
+      ]
+    },
+    "ResidencyMode": {
+      "description": "Model residency policy.",
+      "type": "string",
+      "enum": [
+        "always",
+        "on_demand"
+      ]
+    },
+    "ModelDefaults": {
+      "description": "`[models.defaults]` default sampling configuration.\n\nTracks which fields were explicitly provided during deserialization so that\nexplicit values matching system defaults (e.g. `temperature = 0.6`) still\ntake precedence over `generation_config.json` in the 3-tier sampling chain.",
+      "type": "object",
+      "properties": {
+        "temperature": {
+          "type": "number",
+          "format": "float",
+          "default": 0.6000000238418579
+        },
+        "top_p": {
+          "type": "number",
+          "format": "float",
+          "default": 0.949999988079071
+        },
+        "top_k": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 20
+        },
+        "repetition_penalty": {
+          "type": "number",
+          "format": "float",
+          "default": 1.0499999523162842
+        },
+        "max_tokens_limit": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 16384
+        }
+      }
+    },
+    "EnterpriseConfig": {
+      "description": "`[enterprise]` zero-database standalone enterprise feature configuration.",
+      "type": "object",
+      "properties": {
+        "audit_headers": {
+          "type": "boolean",
+          "default": true
+        },
+        "pii_redaction": {
+          "type": "boolean",
+          "default": false
+        },
+        "exact_cache_mb": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "batch_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "vegas_ttft_control": {
+          "type": "boolean",
+          "default": true
+        },
+        "spillover": {
+          "$ref": "#/$defs/SpilloverConfig",
+          "default": {
+            "enabled": false,
+            "base_url": "",
+            "api_key_env": "",
+            "timeout_ms": 15000
+          }
+        },
+        "api_keys": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StaticApiKeyConfig"
+          },
+          "default": []
+        },
+        "studio_allowed_roots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      }
+    },
+    "SpilloverConfig": {
+      "description": "`[enterprise.spillover]` minimal local-first failover spillover configuration.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "base_url": {
+          "type": "string",
+          "default": ""
+        },
+        "api_key_env": {
+          "type": "string",
+          "default": ""
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 15000
+        }
+      }
+    },
+    "StaticApiKeyConfig": {
+      "description": "`[[enterprise.api_keys]]` static API Key rate-limiting configuration.",
+      "type": "object",
+      "properties": {
+        "key_sha256": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/ApiKeyRole",
+          "default": "inference"
+        },
+        "scope": {
+          "type": "string",
+          "default": ""
+        },
+        "rpm_limit": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 0
+        },
+        "tpm_limit": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "max_concurrency": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 0
+        },
+        "daily_token_limit": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "required": [
+        "key_sha256"
+      ]
+    },
+    "ApiKeyRole": {
+      "description": "Static API key authorization role.",
+      "type": "string",
+      "enum": [
+        "inference",
+        "admin"
+      ]
+    }
+  }
+}

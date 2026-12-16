@@ -1,0 +1,15 @@
+# Compose GPU override; combine with docker-compose.yml:
+#   docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/docker-compose.gpu.yml up -d --build
+services:
+  prism-infer:
+    image: prism-infer:cuda
+    build:
+      target: runtime-cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities:
+                - gpu

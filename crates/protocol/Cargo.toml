@@ -1,0 +1,22 @@
+[package]
+name = "prism-protocol"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Zero-IO protocol contracts for prism-infer"
+
+[features]
+default = []
+openapi = ["dep:utoipa"]
+schema = ["dep:schemars"]
+
+[dependencies]
+schemars = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+utoipa = { workspace = true, optional = true }
+
+[lints]
+workspace = true

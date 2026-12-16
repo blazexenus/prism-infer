@@ -1,0 +1,23 @@
+{
+  "name": "prism-infer",
+  "version": "0.1.0-alpha1",
+  "license": "MIT",
+  "private": true,
+  "packageManager": "pnpm@11.3.0",
+  "scripts": {
+    "dev:server": "cargo run --locked -p prism-server --bin prism -- serve --config config/engine.localhost.toml",
+    "dev:web": "pnpm --filter @prism-infer/web dev",
+    "dev:desktop": "node scripts/dev-desktop.mjs",
+    "build": "pnpm --filter @prism-infer/web build && cargo build --workspace",
+    "build:desktop": "pnpm --filter @prism-infer/web build && cargo build --release -p prism-desktop --features desktop-shell",
+    "openapi:sync": "cargo run --locked -p prism-server --bin prism -- dump-openapi --out target/openapi.json && pnpm --filter @prism-infer/sdk generate",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "pnpm exec biome check apps packages && python3 scripts/check_arch.py && cargo clippy --workspace --all-targets -- -D warnings",
+    "format": "pnpm exec biome format --write apps packages && cargo fmt --all",
+    "test": "cargo nextest run --workspace && pnpm -r test",
+    "clean:cache": "cargo sweep --maxsize 15GB && pnpm store prune"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.10"
+  }
+}

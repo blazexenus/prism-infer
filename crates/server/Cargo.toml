@@ -1,0 +1,51 @@
+[package]
+name = "prism-server"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Prism inference HTTP/CLI daemon with strict 4-layer hexagonal architecture"
+
+[[bin]]
+name = "prism"
+path = "src/main.rs"
+
+[features]
+default = []
+embed-web-ui = ["dep:rust-embed", "dep:mime_guess"]
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+futures.workspace = true
+http.workspace = true
+mime_guess = { workspace = true, optional = true }
+prism-engine.workspace = true
+prism-hal.workspace = true
+prism-protocol = { workspace = true, features = ["openapi", "schema"] }
+reqwest.workspace = true
+rust-embed = { workspace = true, optional = true }
+rustyline.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+toml.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+utoipa.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+http-body-util.workspace = true
+image.workspace = true
+tempfile.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

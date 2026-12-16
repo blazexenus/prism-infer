@@ -1,0 +1,69 @@
+# prism standalone configuration example
+# Copy to `config/engine.toml` and run:
+#   prism check-config --config config/engine.toml
+#   prism serve --config config/engine.toml
+
+[server]
+listen = "127.0.0.1:18100"
+uds_path = ""
+drain_timeout_secs = 20
+max_waiting_requests = 128
+queue_timeout_ms = 30000
+max_body_bytes = 33554432 # 32 MiB default request body limit (64K-128K prompts)
+max_file_upload_bytes = 268435456 # 256 MiB /v1/files batch JSONL upload limit
+# cors_allowed_origins = ["http://localhost:5173"]
+
+[hardware]
+accel_backend = "auto" # auto | metal | cuda | rocm | cann | vulkan | cpu
+# worker_isolation = "auto" # auto | in_process | subprocess_shm
+# vram_utilization_cap = 0.92
+# radix_l2_pinned_gb = 8
+# radix_l3_nvme_dir = "/var/cache/prism-infer/radix-l3"
+# radix_l3_max_gb = 64
+# prism_cache_dir = "/var/cache/prism-infer/prism"
+# prism_max_disk_gb = 512
+# nvme_expert_staging_slots = 4
+# hal_plugin_dir = "/usr/lib/prism-infer/hal"
+
+[[models]]
+id = "qwen3.5-4b"
+# aliases = ["default-llm"]
+path = "/path/to/Qwen3.5-4B-Q4_K_M.gguf"
+task = "chat" # chat | chat_multimodal | embedding | rerank
+quantization = "auto" # auto | float | w8a16 | w8_hadamard_auto | fp8_native | w4_hadamard | nvfp4_native
+# kv_cache_dtype = "fp16" # fp16 | fp8 | int8
+# residency = "always" # always | on_demand
+# idle_unload_secs = 300 # on_demand only, measured after the last request
+# mtp_steps = "auto" # auto | "0" (off) | "1".."7" (draft cap, subject to backend support)
+max_context_len = 0 # 0 = auto-fit by device memory budget
+
+# [models.defaults]
+# temperature = 0.6
+# top_p = 0.95
+# top_k = 20
+# repetition_penalty = 1.05
+# max_tokens_limit = 16384
+
+[enterprise]
+audit_headers = true
+pii_redaction = false
+exact_cache_mb = 256
+vegas_ttft_control = true
+# batch_dir = "./.prism-batches"
+# studio_allowed_roots = ["/models", "/var/cache/prism-infer"]
+
+# [enterprise.spillover]
+# enabled = false
+# base_url = "https://fallback.internal/v1"
+# api_key_env = "PRISM_FALLBACK_KEY"
+# timeout_ms = 15000
+
+# Non-loopback listeners block mutating/scanning /admin/v1/* calls unless an `admin` API key is configured.
+# [[enterprise.api_keys]]
+# key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+# role = "inference" # inference | admin
+# scope = "default"
+# rpm_limit = 120
+# tpm_limit = 100000
+# max_concurrency = 8
+# daily_token_limit = 2000000

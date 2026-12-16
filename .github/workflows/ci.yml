@@ -1,0 +1,183 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_macos:
+        description: "Run macOS Rust and desktop-shell checks"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  rust:
+    name: Rust (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Use the repository toolchain
+        run: rustup show active-toolchain
+
+      - name: Enable lld and sccache
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld sccache
+          echo 'RUSTC_WRAPPER=sccache' >> "$GITHUB_ENV"
+          echo 'RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run Clippy across workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Check architecture boundaries
+        run: python3 scripts/check_arch.py
+
+      - name: Validate Docker engine configuration
+        run: cargo run --locked -p prism-server --bin prism -- check-config --config config/engine.docker.toml
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Setup pnpm from packageManager
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+
+      - name: Build Web UI
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @prism-infer/web build
+
+      - name: Verify embed-web-ui clippy (Linux)
+        run: cargo clippy --locked -p prism-server --features embed-web-ui --all-targets -- -D warnings
+
+  rust-macos:
+    name: Rust (macos-latest, manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos == true
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Use the repository toolchain
+        run: rustup show active-toolchain
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run Clippy across workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Check architecture boundaries
+        run: python3 scripts/check_arch.py
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Setup pnpm from packageManager
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+
+      - name: Build Web UI
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @prism-infer/web build
+
+      - name: Verify embed-web-ui and desktop-shell (macOS)
+        run: |
+          cargo clippy --locked --workspace --features prism-server/embed-web-ui,prism-desktop/desktop-shell --all-targets -- -D warnings
+          cargo test --locked --workspace --features prism-server/embed-web-ui,prism-desktop/desktop-shell --no-run
+
+  web-and-openapi:
+    name: Web Studio & OpenAPI SDK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Use the repository toolchain
+        run: rustup show active-toolchain
+
+      - name: Enable lld and sccache
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld sccache
+          echo 'RUSTC_WRAPPER=sccache' >> "$GITHUB_ENV"
+          echo 'RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Setup Node.js 24
+        if: runner.os == 'Linux'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Setup pnpm from packageManager
+        if: runner.os == 'Linux'
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+
+      - name: Install JS workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Biome lint & format check
+        run: pnpm exec biome check apps packages
+
+      - name: Sync OpenAPI schema and check for drift
+        run: |
+          pnpm run openapi:sync
+          git ls-files --error-unmatch packages/sdk/src/generated/schema.d.ts
+          test -s packages/sdk/src/generated/schema.d.ts
+          git diff --exit-code packages/sdk/src/generated/schema.d.ts
+
+      - name: Run TypeScript typecheck
+        run: pnpm -r typecheck
+
+      - name: Build Web Studio
+        run: pnpm --filter @prism-infer/web build
+
+      - name: Run JS workspace tests
+        run: pnpm -r test
+
+  docker-validate:
+    name: Docker Compose Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Validate base Docker Compose configuration
+        run: docker compose -f deploy/docker/docker-compose.yml config --quiet
+
+      - name: Validate GPU Docker Compose overlay
+        run: docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/docker-compose.gpu.yml config --quiet
+
+      - name: Check the Web build in a clean Docker context
+        run: docker build -f deploy/docker/Dockerfile --target web-builder .

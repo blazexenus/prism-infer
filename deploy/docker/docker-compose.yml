@@ -1,0 +1,32 @@
+services:
+  prism-infer:
+    image: prism-infer:cpu
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+      target: runtime-cpu
+    ports:
+      - "127.0.0.1:18100:18100"
+    environment:
+      # Set PRISM_ADMIN_API_KEY (plaintext, SHA-256 hashed in memory at startup) or
+      # PRISM_ADMIN_API_KEY_SHA256 (64-hex digest) before `docker compose up` to inject a
+      # role=admin key for non-loopback 0.0.0.0:18100 `/admin/v1/*` routes.
+      # Leaving both unset keeps `/admin/v1/*` fail-closed (HTTP 403).
+      PRISM_ADMIN_API_KEY: "${PRISM_ADMIN_API_KEY:-}"
+      PRISM_ADMIN_API_KEY_SHA256: "${PRISM_ADMIN_API_KEY_SHA256:-}"
+    volumes:
+      # Replace ../../config/engine.docker.toml with ../../config/engine.toml in production deployments.
+      - ../../config/engine.docker.toml:/etc/prism-infer/engine.toml:ro
+      - ../../models:/models:ro
+      - prism-cache:/var/cache/prism-infer
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18100/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+volumes:
+  prism-cache:

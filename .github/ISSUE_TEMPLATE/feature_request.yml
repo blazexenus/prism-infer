@@ -1,0 +1,30 @@
+name: Feature Request
+description: Propose a new capability, API endpoint, model primitive, or HAL backend improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the use case and desired scope clearly. Check `README.md` and `docs/` first to see if the capability is already on the roadmap.
+  - type: textarea
+    id: problem-statement
+    attributes:
+      label: Problem Statement
+      description: What limitation, workflow bottleneck, or missing hardware/model support does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-scope
+    attributes:
+      label: Proposed Behavior / API / Backend Scope
+      description: Describe the expected CLI flags, HTTP API/DTO changes, config fields (`engine.toml`), or HAL backend scope (`Metal` / `CUDA` / `Vulkan` / `CPU`).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds, existing commands, or alternative designs you evaluated.
+    validations:
+      required: false

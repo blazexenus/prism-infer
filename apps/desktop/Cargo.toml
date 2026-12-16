@@ -1,0 +1,47 @@
+[package]
+name = "prism-desktop"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Prism Infer Tauri 2 desktop shell with zero-port streaming HTTP-over-IPC"
+
+[features]
+default = []
+desktop-shell = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog"]
+
+[[bin]]
+name = "prism-desktop"
+path = "src/main.rs"
+required-features = ["desktop-shell"]
+
+[dependencies]
+axum.workspace = true
+dirs.workspace = true
+futures.workspace = true
+http.workspace = true
+prism-engine.workspace = true
+prism-protocol.workspace = true
+prism-server.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { workspace = true, optional = true }
+tauri-plugin-dialog = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+tauri-build = { workspace = true, optional = true }
+
+[dev-dependencies]
+http-body-util.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

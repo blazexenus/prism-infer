@@ -1,0 +1,11 @@
+msrv = "1.94.1"
+
+disallowed-methods = [
+    { path = "std::env::var", reason = "Read configuration through infra::config instead of calling std::env::var directly." },
+    { path = "std::env::var_os", reason = "Read configuration through infra::config instead of calling std::env::var_os directly." },
+    { path = "std::env::vars", reason = "Read configuration through infra::config instead of calling std::env::vars directly." },
+]
+
+disallowed-macros = [
+    { path = "serde_json::json", reason = "Use strongly typed DTO structs with serde::Serialize and utoipa::ToSchema instead of serde_json::json!." },
+]

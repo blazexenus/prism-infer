@@ -1,0 +1,4 @@
+[alias]
+tw = "test --workspace"
+cw = "check --workspace"
+nt = "nextest run --workspace"

@@ -1,0 +1,13 @@
+# Local server with no preloaded models. Add models from Studio or the CLI.
+models = []
+
+[server]
+listen = "127.0.0.1:18100"
+
+[hardware]
+accel_backend = "auto"
+prism_cache_dir = ""
+radix_l3_nvme_dir = ""
+
+[enterprise]
+exact_cache_mb = 0

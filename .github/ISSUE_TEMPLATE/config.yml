@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report (SECURITY.md)
+    url: https://github.com/blazexenus/prism-infer/blob/main/SECURITY.md
+    about: Never report security vulnerabilities in public issues. Follow SECURITY.md and GitHub Private Vulnerability Reporting.

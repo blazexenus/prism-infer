@@ -1,0 +1,38 @@
+# Build & dependency artifacts
+target/
+**/target/
+node_modules/
+**/node_modules/
+apps/web/dist/
+
+# VCS & OS metadata
+.git/
+.gitignore
+.DS_Store
+Thumbs.db
+
+# Desktop generated schemas & internal/research docs
+apps/desktop/gen/
+docs/internal/
+docs/research/
+
+# Local overrides, secrets & runtime caches
+*.local.*
+.env
+.env.*
+engine.toml
+config/engine.toml
+.prism-cache/
+.prism-batches/
+
+# Native binary & Python artifacts
+*.so
+*.dylib
+*.dll
+*.o
+*.obj
+*.exp
+*.lib
+*.pdb
+*.pyc
+__pycache__/
