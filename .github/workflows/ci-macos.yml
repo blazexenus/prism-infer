@@ -1,0 +1,81 @@
+name: CI (macOS)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "apps/desktop/**"
+      - "apps/web/**"
+      - "packages/sdk/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "scripts/check_arch.py"
+      - ".github/workflows/ci-macos.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "apps/desktop/**"
+      - "apps/web/**"
+      - "packages/sdk/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "scripts/check_arch.py"
+      - ".github/workflows/ci-macos.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
+
+jobs:
+  rust-macos:
+    name: Rust (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Use the repository toolchain
+        run: rustup show active-toolchain
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run Clippy across workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Check architecture boundaries
+        run: python3 scripts/check_arch.py
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Setup pnpm from packageManager
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+
+      - name: Build Web UI
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @prism-infer/web build
+
+      - name: Verify embed-web-ui and desktop-shell (macOS)
+        run: |
+          cargo clippy --locked --workspace --features prism-server/embed-web-ui,prism-desktop/desktop-shell --all-targets -- -D warnings
+          cargo test --locked --workspace --features prism-server/embed-web-ui,prism-desktop/desktop-shell --no-run
