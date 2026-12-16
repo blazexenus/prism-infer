@@ -5,19 +5,13 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-    inputs:
-      run_macos:
-        description: "Run macOS Rust and desktop-shell checks"
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -73,9 +67,11 @@ jobs:
         run: cargo clippy --locked -p prism-server --features embed-web-ui --all-targets -- -D warnings
 
   rust-macos:
-    name: Rust (macos-latest, manual)
-    if: github.event_name == 'workflow_dispatch' && inputs.run_macos == true
-    runs-on: macos-latest
+    name: Rust (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
