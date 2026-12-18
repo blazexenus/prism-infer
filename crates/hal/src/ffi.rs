@@ -836,7 +836,7 @@ pub fn decode_c_str(raw: &[c_char], fallback: &str) -> String {
     let bytes: Vec<u8> = raw
         .iter()
         .take_while(|&&c| c != 0)
-        .map(|&c| c as u8)
+        .map(|&c| c.to_ne_bytes()[0])
         .collect();
     if bytes.is_empty() {
         return fallback.to_owned();

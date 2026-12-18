@@ -910,7 +910,7 @@ mod tests {
         caps.bucket_m_shapes[2] = 256;
         let name = b"Mock Apple Neural Engine\0";
         for (i, &b) in name.iter().enumerate() {
-            caps.device_name[i] = b as std::ffi::c_char;
+            caps.device_name[i] = std::ffi::c_char::from_ne_bytes([b]);
         }
         0
     }

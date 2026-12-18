@@ -1613,8 +1613,8 @@ impl MetalCausalGraph {
                 "attach_qwen4_extra_ple buffer too small".to_owned(),
             ));
         }
-        let kw4 = qwen4_ple_proj_is_w4(p.key_proj, "key_proj")?;
-        let vw4 = qwen4_ple_proj_is_w4(p.value_proj, "value_proj")?;
+        let _kw4 = qwen4_ple_proj_is_w4(p.key_proj, "key_proj")?;
+        let _vw4 = qwen4_ple_proj_is_w4(p.value_proj, "value_proj")?;
         #[cfg(target_os = "macos")]
         if self.plugin.is_none() {
             let (kw, ks, _) = p.key_proj.raw_parts();
@@ -1628,10 +1628,10 @@ impl MetalCausalGraph {
                     p.conv_dilation as u32,
                     kw,
                     ks,
-                    kw4,
+                    _kw4,
                     vw,
                     vs,
-                    vw4,
+                    _vw4,
                     p.norm_key.as_ptr(),
                     p.norm_query.as_ptr(),
                     p.norm_conv.as_ptr(),
