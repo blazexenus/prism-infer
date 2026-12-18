@@ -147,7 +147,8 @@ pub fn run(hal_dir: &Path, check: bool, no_sim: bool) -> Result<(), String> {
     let section = format_c_header_section(&modules);
     if check {
         let text = std::fs::read_to_string(&spirv_header)
-            .map_err(|e| format!("failed to read {}: {e}", spirv_header.display()))?;
+            .map_err(|e| format!("failed to read {}: {e}", spirv_header.display()))?
+            .replace("\r\n", "\n");
         if !text.contains(&section) {
             return Err("vulkan_spirv_shaders.h is out of date with prism-spirv-gen ggml".to_string());
         }
@@ -207,7 +208,7 @@ mod tests {
         let existing = std::fs::read_to_string(header_path);
         assert!(existing.is_ok());
         if let Ok(text) = existing {
-            assert!(text.contains(&section));
+            assert!(text.replace("\r\n", "\n").contains(&section));
         }
     }
 

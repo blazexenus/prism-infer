@@ -89,7 +89,8 @@ pub fn run(hal_dir: &Path, check: bool, no_sim: bool) -> Result<(), String> {
             return Err(format!("missing {}", out_header.display()));
         }
         let existing = std::fs::read_to_string(&out_header)
-            .map_err(|e| format!("failed to read {}: {e}", out_header.display()))?;
+            .map_err(|e| format!("failed to read {}: {e}", out_header.display()))?
+            .replace("\r\n", "\n");
         if existing != header_text {
             return Err(
                 "vulkan_graph_spirv_shaders.h is out of date with prism-spirv-gen graph"
@@ -165,7 +166,7 @@ mod tests {
         let existing = std::fs::read_to_string(header_path);
         assert!(existing.is_ok());
         if let Ok(text) = existing {
-            assert_eq!(text, generated);
+            assert_eq!(text.replace("\r\n", "\n"), generated);
         }
     }
 

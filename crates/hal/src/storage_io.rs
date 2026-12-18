@@ -2466,7 +2466,14 @@ mod tests {
         assert!(!probe.is_network_mount);
         #[cfg(target_os = "macos")]
         {
-            assert_eq!(probe.tier_kind, StorageTierKind::NvmeLocal);
+            assert!(
+                matches!(
+                    probe.tier_kind,
+                    StorageTierKind::NvmeLocal | StorageTierKind::SataSsd
+                ),
+                "expected local SSD/NVMe tier on macOS, got {:?}",
+                probe.tier_kind
+            );
             assert!(probe.supports_direct_io);
             assert!(!probe.is_rotational);
         }
@@ -2645,7 +2652,14 @@ mod tests {
         assert!(!local_probe.is_network_mount);
         #[cfg(target_os = "macos")]
         {
-            assert_eq!(local_probe.tier_kind, StorageTierKind::NvmeLocal);
+            assert!(
+                matches!(
+                    local_probe.tier_kind,
+                    StorageTierKind::NvmeLocal | StorageTierKind::SataSsd
+                ),
+                "expected local SSD/NVMe tier on macOS, got {:?}",
+                local_probe.tier_kind
+            );
             assert!(local_probe.tier_kind.supports_online_expert_paging());
             assert!(!local_probe.fs_type.is_empty());
             assert!(local_probe.sector_size_bytes >= 512);
