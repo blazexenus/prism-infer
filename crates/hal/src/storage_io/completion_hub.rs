@@ -204,8 +204,10 @@ impl StorageBackendHandle {
 }
 
 pub(super) struct InflightOwnershipGuard {
-    pub(super) buffer_guard: Box<dyn Any + Send>,
+    // Drop `lease` before `buffer_guard` so volume scheduler slots and gates are released
+    // before observers notice the buffer ownership handle dropping.
     pub(super) lease: Option<IoLease>,
+    pub(super) buffer_guard: Box<dyn Any + Send>,
 }
 
 #[derive(Default)]

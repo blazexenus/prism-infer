@@ -575,7 +575,10 @@ fn owned_cancel_hands_off_uncompleted_buffers_to_orphan_reaper_without_uaf()
     DelayedMockState::global().write_and_complete(slow_tag, 0x7E, PRISM_STORAGE_ERR_CANCELLED);
 
     let wait_deadline = Instant::now() + Duration::from_secs(2);
-    while hub.is_tag_orphaned(slow_tag) || Arc::strong_count(&slow_buf) > 1 {
+    while hub.is_tag_orphaned(slow_tag)
+        || Arc::strong_count(&slow_buf) > 1
+        || scheduler.is_read_ahead_blocked(&vol)
+    {
         if Instant::now() >= wait_deadline {
             return Err("orphan reaper failed to retire delayed completion".into());
         }

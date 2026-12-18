@@ -1307,8 +1307,8 @@ impl VolumeIoScheduler {
     pub fn is_read_ahead_blocked(&self, volume_key: &VolumeKey) -> bool {
         let guard = self.volumes.read().unwrap_or_else(PoisonError::into_inner);
         guard.get(volume_key).is_some_and(|vol| {
-            vol.in_flight_due_parked.load(Ordering::Relaxed) > 0
-                || vol.queued_due_parked.load(Ordering::Relaxed) > 0
+            vol.in_flight_due_parked.load(Ordering::Acquire) > 0
+                || vol.queued_due_parked.load(Ordering::Acquire) > 0
         })
     }
 
