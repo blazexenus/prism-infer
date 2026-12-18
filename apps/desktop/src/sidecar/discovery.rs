@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::DesktopError;
 
+#[cfg(unix)]
 static UDS_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[must_use]

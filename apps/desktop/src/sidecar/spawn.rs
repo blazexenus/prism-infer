@@ -16,11 +16,12 @@ use super::discovery::{
     allocate_ephemeral_loopback_port, allocate_unix_socket_path, read_non_empty_env_path,
     remove_uds_if_present, resolve_sidecar_bin,
 };
+#[cfg(unix)]
+use super::GRACEFUL_STOP_TIMEOUT_SECS;
 use super::{
-    GRACEFUL_STOP_TIMEOUT_SECS, HEALTH_POLL_INTERVAL_MS, MONITOR_HEALTH_EVERY_TICKS,
-    MONITOR_INTERVAL_MS, STDERR_DRAIN_WAIT_MS, STDERR_LINE_MAX_CHARS, STDERR_TAIL_MAX_LINES,
-    SidecarStateKind, SidecarStatusSnapshot, SidecarSupervisor, SidecarUpstream,
-    generate_256bit_hex_token,
+    HEALTH_POLL_INTERVAL_MS, MONITOR_HEALTH_EVERY_TICKS, MONITOR_INTERVAL_MS,
+    STDERR_DRAIN_WAIT_MS, STDERR_LINE_MAX_CHARS, STDERR_TAIL_MAX_LINES, SidecarStateKind,
+    SidecarStatusSnapshot, SidecarSupervisor, SidecarUpstream, generate_256bit_hex_token,
 };
 
 pub(super) struct ActiveSidecar {

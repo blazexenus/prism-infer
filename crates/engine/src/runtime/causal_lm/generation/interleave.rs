@@ -563,11 +563,10 @@ impl MetalExecutionCoordinator {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn acquire_step_preserves_reset_flags_when_ffi_select_or_reset_fails()
     -> Result<(), Box<dyn std::error::Error>> {
