@@ -201,7 +201,10 @@ async fn wait_for_batch_completion(
     auth: &str,
 ) -> Result<BatchObject, Box<dyn std::error::Error>> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(10));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        ticker.tick().await;
         let (c_poll, b_txt) =
             test_http_call(addr, "GET", &format!("/v1/batches/{batch_id}"), auth, None).await?;
         assert_eq!(c_poll, 200, "unexpected poll body: {b_txt}");
@@ -212,7 +215,6 @@ async fn wait_for_batch_completion(
         if std::time::Instant::now() >= deadline {
             return Err(format!("batch did not complete: {polled:?}").into());
         }
-        tokio::task::yield_now().await;
     }
 }
 
@@ -771,7 +773,7 @@ async fn files_and_batches_enforce_tenant_isolation_and_fail_closed_remote_auth(
                     key_sha256: sha256_hex_str(key_a),
                     role: ApiKeyRole::Inference,
                     scope: "tenant-a".to_owned(),
-                    rpm_limit: 50,
+                    rpm_limit: 0,
                     tpm_limit: 100_000,
                     max_concurrency: 4,
                     daily_token_limit: 1_000_000,
@@ -780,7 +782,7 @@ async fn files_and_batches_enforce_tenant_isolation_and_fail_closed_remote_auth(
                     key_sha256: sha256_hex_str(key_b),
                     role: ApiKeyRole::Inference,
                     scope: "tenant-b".to_owned(),
-                    rpm_limit: 50,
+                    rpm_limit: 0,
                     tpm_limit: 100_000,
                     max_concurrency: 4,
                     daily_token_limit: 1_000_000,
@@ -789,7 +791,7 @@ async fn files_and_batches_enforce_tenant_isolation_and_fail_closed_remote_auth(
                     key_sha256: sha256_hex_str(key_admin),
                     role: ApiKeyRole::Admin,
                     scope: "ops-admin".to_owned(),
-                    rpm_limit: 50,
+                    rpm_limit: 0,
                     tpm_limit: 100_000,
                     max_concurrency: 4,
                     daily_token_limit: 1_000_000,
@@ -1031,7 +1033,7 @@ async fn get_batches_lists_tenant_scoped_batches_and_openapi_includes_route()
                     key_sha256: sha256_hex_str(key_a),
                     role: ApiKeyRole::Inference,
                     scope: "scope-a".to_owned(),
-                    rpm_limit: 50,
+                    rpm_limit: 0,
                     tpm_limit: 100_000,
                     max_concurrency: 4,
                     daily_token_limit: 1_000_000,
@@ -1040,7 +1042,7 @@ async fn get_batches_lists_tenant_scoped_batches_and_openapi_includes_route()
                     key_sha256: sha256_hex_str(key_b),
                     role: ApiKeyRole::Inference,
                     scope: "scope-b".to_owned(),
-                    rpm_limit: 50,
+                    rpm_limit: 0,
                     tpm_limit: 100_000,
                     max_concurrency: 4,
                     daily_token_limit: 1_000_000,
