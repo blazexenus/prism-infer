@@ -23,6 +23,7 @@ fn make_test_stub(plugin: bool, kv_slot_count: u32) -> MetalCausalGraph {
         qwen4_hc_count: 0,
         qwen4_hc_lowrank: 0,
         has_gdn: false,
+        has_sliding_window: false,
         kv_cache_dtype: PRISM_KV_DTYPE_INT8,
         kv_slot_count,
         qwen4_attached: AtomicBool::new(false),

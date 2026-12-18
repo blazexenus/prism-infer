@@ -5,16 +5,7 @@ type AnthropicMessageIn = PrismSchemas["AnthropicMessageIn"];
 type AnthropicMessagesRequest = PrismSchemas["AnthropicMessagesRequest"];
 type AnthropicToolDef = PrismSchemas["AnthropicToolDef"];
 
-import type {
-  ChatApiMode,
-  ChatAttachment,
-  ChatParams,
-  ChatToolCall,
-  ChatTurn,
-  ParsedChatChunk,
-  ParsedSseUsage,
-  ToolCallDelta,
-} from "./types.ts";
+import type { ChatApiMode, ChatAttachment, ChatParams, ChatTurn } from "./types.ts";
 
 export interface BuildChatPayloadInput {
   modelId: string;
@@ -38,11 +29,6 @@ export type ToolsValidationResult =
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function readOptionalNumber(record: Record<string, unknown>, key: string): number | null {
-  const val = record[key];
-  return typeof val === "number" && Number.isFinite(val) ? val : null;
 }
 
 function readOptionalString(record: Record<string, unknown>, key: string): string | undefined {
@@ -217,15 +203,45 @@ export function buildOpenAiChatPayload(input: BuildChatPayloadInput): OpenAiChat
         role: "user",
         content: buildOpenAiUserParts(turn.text, turn.attachments),
       });
-    } else if (turn.text) {
-      messages.push({ role: "assistant", content: turn.text });
+    } else if (turn.role === "assistant") {
+      const hasToolCalls = Boolean(turn.toolCalls && turn.toolCalls.length > 0);
+      if (hasToolCalls || turn.text || turn.reasoning) {
+        messages.push({
+          role: "assistant",
+          content: turn.text || "",
+          ...(turn.reasoning ? { reasoning_content: turn.reasoning } : {}),
+          ...(hasToolCalls && turn.toolCalls
+            ? {
+                tool_calls: turn.toolCalls.map((tc) => ({
+                  id: tc.id,
+                  type: "function",
+                  function: {
+                    name: tc.name,
+                    arguments: tc.argumentsJson,
+                  },
+                })),
+              }
+            : {}),
+        });
+      }
+    } else if (turn.role === "tool") {
+      messages.push({
+        role: "tool",
+        tool_call_id: turn.toolCallId ?? "",
+        ...(turn.toolName ? { name: turn.toolName } : {}),
+        content: turn.text,
+      });
     }
   }
 
-  messages.push({
-    role: "user",
-    content: buildOpenAiUserParts(input.userText, input.attachments),
-  });
+  const endsWithToolTurn =
+    input.history.length > 0 && input.history[input.history.length - 1]?.role === "tool";
+  if (input.userText.length > 0 || input.attachments.length > 0 || !endsWithToolTurn) {
+    messages.push({
+      role: "user",
+      content: buildOpenAiUserParts(input.userText, input.attachments),
+    });
+  }
 
   let responseFormat: ChatCompletionRequest["response_format"] = null;
   if (input.params.structuredOutputEnabled) {
@@ -314,6 +330,35 @@ function buildAnthropicUserContent(
   return { ok: true, content: blocks };
 }
 
+function parseToolUseInputObject(argumentsJson: string): unknown {
+  const trimmed = argumentsJson.trim();
+  if (!trimmed) {
+    return {};
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isRecord(parsed) ? parsed : { value: parsed };
+  } catch {
+    return { raw: argumentsJson };
+  }
+}
+
+function appendAnthropicUserBlocks(
+  messages: AnthropicMessageIn[],
+  incomingBlocks: AnthropicContentBlockIn[],
+): void {
+  const prev = messages[messages.length - 1];
+  if (prev && prev.role === "user") {
+    if (Array.isArray(prev.content)) {
+      prev.content.push(...incomingBlocks);
+      return;
+    }
+    prev.content = [{ type: "text", text: prev.content }, ...incomingBlocks];
+    return;
+  }
+  messages.push({ role: "user", content: incomingBlocks });
+}
+
 /** Build a strongly typed Anthropic `/v1/messages` payload from UI turns & parameters. */
 export function buildAnthropicMessagesPayload(
   input: BuildChatPayloadInput,
@@ -326,17 +371,61 @@ export function buildAnthropicMessagesPayload(
       if (!built.ok) {
         return built;
       }
-      messages.push({ role: "user", content: built.content });
-    } else if (turn.text) {
-      messages.push({ role: "assistant", content: turn.text });
+      if (typeof built.content === "string") {
+        messages.push({ role: "user", content: built.content });
+      } else {
+        appendAnthropicUserBlocks(messages, built.content);
+      }
+    } else if (turn.role === "assistant") {
+      const hasToolCalls = Boolean(turn.toolCalls && turn.toolCalls.length > 0);
+      if (hasToolCalls && turn.toolCalls) {
+        const blocks: AnthropicContentBlockIn[] = [];
+        if (turn.reasoning) {
+          blocks.push({ type: "thinking", thinking: turn.reasoning });
+        }
+        if (turn.text) {
+          blocks.push({ type: "text", text: turn.text });
+        }
+        for (const tc of turn.toolCalls) {
+          blocks.push({
+            type: "tool_use",
+            id: tc.id,
+            name: tc.name,
+            input: parseToolUseInputObject(tc.argumentsJson),
+          });
+        }
+        messages.push({ role: "assistant", content: blocks });
+      } else if (turn.text) {
+        messages.push({ role: "assistant", content: turn.text });
+      }
+    } else if (turn.role === "tool") {
+      appendAnthropicUserBlocks(messages, [
+        {
+          type: "tool_result",
+          tool_use_id: turn.toolCallId ?? "",
+          content: turn.text,
+        },
+      ]);
     }
   }
 
-  const currentUser = buildAnthropicUserContent(input.userText, input.attachments);
-  if (!currentUser.ok) {
-    return currentUser;
+  const endsWithToolTurn =
+    input.history.length > 0 && input.history[input.history.length - 1]?.role === "tool";
+  if (input.userText.length > 0 || input.attachments.length > 0 || !endsWithToolTurn) {
+    const currentUser = buildAnthropicUserContent(input.userText, input.attachments);
+    if (!currentUser.ok) {
+      return currentUser;
+    }
+    if (typeof currentUser.content === "string") {
+      if (messages[messages.length - 1]?.role === "user") {
+        appendAnthropicUserBlocks(messages, [{ type: "text", text: currentUser.content }]);
+      } else {
+        messages.push({ role: "user", content: currentUser.content });
+      }
+    } else {
+      appendAnthropicUserBlocks(messages, currentUser.content);
+    }
   }
-  messages.push({ role: "user", content: currentUser.content });
 
   let tools: AnthropicToolDef[] | undefined;
   if (input.params.toolsEnabled) {
@@ -367,227 +456,8 @@ export function buildAnthropicMessagesPayload(
   };
 }
 
-/** Parse one OpenAI-compatible SSE `data:` JSON payload into a normalized stream chunk. */
-export function parseOpenAiStreamChunk(rawJson: string): ParsedChatChunk | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawJson);
-  } catch {
-    return null;
-  }
-  if (!isRecord(parsed)) {
-    return null;
-  }
-
-  if (isRecord(parsed.error)) {
-    const errMsg = readOptionalString(parsed.error, "message") ?? "Stream error from engine";
-    return { error: errMsg };
-  }
-
-  let contentDelta: string | undefined;
-  let reasoningDelta: string | undefined;
-  let finishReason: string | undefined;
-  const toolCallDeltas: ToolCallDelta[] = [];
-
-  if (Array.isArray(parsed.choices) && parsed.choices.length > 0 && isRecord(parsed.choices[0])) {
-    const choice = parsed.choices[0];
-    finishReason = readOptionalString(choice, "finish_reason");
-    if (isRecord(choice.delta)) {
-      contentDelta = readOptionalString(choice.delta, "content");
-      reasoningDelta = readOptionalString(choice.delta, "reasoning_content");
-      if (Array.isArray(choice.delta.tool_calls)) {
-        for (const rawTc of choice.delta.tool_calls) {
-          if (!isRecord(rawTc)) {
-            continue;
-          }
-          const index = readOptionalNumber(rawTc, "index") ?? 0;
-          const id = readOptionalString(rawTc, "id");
-          let name: string | undefined;
-          let argumentsDelta: string | undefined;
-          if (isRecord(rawTc.function)) {
-            name = readOptionalString(rawTc.function, "name");
-            argumentsDelta = readOptionalString(rawTc.function, "arguments");
-          }
-          toolCallDeltas.push({ index, id, name, argumentsDelta });
-        }
-      }
-    }
-  }
-
-  let usage: ParsedSseUsage | undefined;
-  if (isRecord(parsed.usage)) {
-    const promptTokens = readOptionalNumber(parsed.usage, "prompt_tokens");
-    const completionTokens = readOptionalNumber(parsed.usage, "completion_tokens");
-    if (promptTokens !== null || completionTokens !== null) {
-      let cachedTokens: number | null = null;
-      if (isRecord(parsed.usage.prompt_tokens_details)) {
-        cachedTokens = readOptionalNumber(parsed.usage.prompt_tokens_details, "cached_tokens");
-      }
-      usage = {
-        promptTokens,
-        completionTokens,
-        cachedTokens,
-      };
-    }
-  }
-
-  return {
-    contentDelta,
-    reasoningDelta,
-    toolCallDeltas: toolCallDeltas.length > 0 ? toolCallDeltas : undefined,
-    finishReason,
-    usage,
-  };
-}
-
-/** Parse one Anthropic `/v1/messages` SSE JSON event (`message_start`, `content_block_*`, `message_delta`, `message_stop`). */
-export function parseAnthropicStreamEvent(
-  rawJson: string,
-  eventName?: string,
-): ParsedChatChunk | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawJson);
-  } catch {
-    return null;
-  }
-  if (!isRecord(parsed)) {
-    return null;
-  }
-
-  const eventType = readOptionalString(parsed, "type") ?? eventName;
-  if (!eventType) {
-    return null;
-  }
-
-  if (eventType === "error") {
-    const errMsg = isRecord(parsed.error)
-      ? (readOptionalString(parsed.error, "message") ?? "Anthropic stream error")
-      : "Anthropic stream error";
-    return { error: errMsg };
-  }
-
-  if (eventType === "message_start") {
-    if (isRecord(parsed.message) && isRecord(parsed.message.usage)) {
-      const inputTokens = readOptionalNumber(parsed.message.usage, "input_tokens");
-      if (inputTokens !== null) {
-        return {
-          usage: {
-            promptTokens: inputTokens,
-            completionTokens: null,
-            cachedTokens: null,
-          },
-        };
-      }
-    }
-    return null;
-  }
-
-  if (eventType === "content_block_start") {
-    const index = readOptionalNumber(parsed, "index") ?? 0;
-    if (!isRecord(parsed.content_block)) {
-      return null;
-    }
-    const blockType = readOptionalString(parsed.content_block, "type");
-    if (blockType === "tool_use") {
-      const id = readOptionalString(parsed.content_block, "id") ?? `toolu_${index}`;
-      const name = readOptionalString(parsed.content_block, "name") ?? "tool";
-      const rawInput = parsed.content_block.input;
-      const initialArgs =
-        isRecord(rawInput) && Object.keys(rawInput).length > 0
-          ? JSON.stringify(rawInput)
-          : undefined;
-      return {
-        toolCallDeltas: [{ index, id, name, argumentsDelta: initialArgs }],
-      };
-    }
-    if (blockType === "thinking") {
-      const thinking = readOptionalString(parsed.content_block, "thinking");
-      return thinking ? { reasoningDelta: thinking } : null;
-    }
-    if (blockType === "text") {
-      const text = readOptionalString(parsed.content_block, "text");
-      return text ? { contentDelta: text } : null;
-    }
-    return null;
-  }
-
-  if (eventType === "content_block_delta") {
-    const index = readOptionalNumber(parsed, "index") ?? 0;
-    if (!isRecord(parsed.delta)) {
-      return null;
-    }
-    const deltaType = readOptionalString(parsed.delta, "type");
-    if (deltaType === "text_delta") {
-      const text = readOptionalString(parsed.delta, "text");
-      return text !== undefined ? { contentDelta: text } : null;
-    }
-    if (deltaType === "thinking_delta") {
-      const thinking = readOptionalString(parsed.delta, "thinking");
-      return thinking !== undefined ? { reasoningDelta: thinking } : null;
-    }
-    if (deltaType === "input_json_delta") {
-      const partialJson = readOptionalString(parsed.delta, "partial_json");
-      return partialJson !== undefined
-        ? { toolCallDeltas: [{ index, argumentsDelta: partialJson }] }
-        : null;
-    }
-    return null;
-  }
-
-  if (eventType === "message_delta") {
-    const finishReason = isRecord(parsed.delta)
-      ? readOptionalString(parsed.delta, "stop_reason")
-      : undefined;
-    let usage: ParsedSseUsage | undefined;
-    if (isRecord(parsed.usage)) {
-      const outputTokens = readOptionalNumber(parsed.usage, "output_tokens");
-      if (outputTokens !== null) {
-        usage = {
-          promptTokens: null,
-          completionTokens: outputTokens,
-          cachedTokens: null,
-        };
-      }
-    }
-    return { finishReason, usage };
-  }
-
-  if (eventType === "message_stop") {
-    return { isMessageStop: true };
-  }
-
-  return null;
-}
-
-/** Merge streaming `tool_calls` / `tool_use` deltas into an ordered array of tool calls. */
-export function mergeToolCallDeltas(
-  existing: readonly ChatToolCall[],
-  deltas: readonly ToolCallDelta[],
-): ChatToolCall[] {
-  const next = [...existing];
-  for (const delta of deltas) {
-    const idx = Math.max(0, delta.index);
-    const pos = next.findIndex((item) => item.index === idx);
-    if (pos === -1) {
-      next.push({
-        index: idx,
-        id: delta.id ?? `call_${idx}`,
-        name: delta.name ?? "",
-        argumentsJson: delta.argumentsDelta ?? "",
-      });
-      continue;
-    }
-    const current = next[pos];
-    if (!current) {
-      continue;
-    }
-    next[pos] = {
-      index: idx,
-      id: delta.id ?? current.id,
-      name: delta.name ?? current.name,
-      argumentsJson: `${current.argumentsJson}${delta.argumentsDelta ?? ""}`,
-    };
-  }
-  return next;
-}
+export {
+  mergeToolCallDeltas,
+  parseAnthropicStreamEvent,
+  parseOpenAiStreamChunk,
+} from "./streamParsers.ts";

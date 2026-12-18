@@ -397,3 +397,254 @@ fn gemma4_gguf_rope_freqs_weight_enables_proportional_partial_rope()
     assert_eq!(cfg.rope_type.as_deref(), Some("proportional"));
     Ok(())
 }
+
+
+fn write_and_parse_gguf_arch(
+    dir: &std::path::Path,
+    filename: &str,
+    arch: &str,
+    extra_str_kvs: &[(&str, &str)],
+    extra_u32_kvs: &[(&str, u32)],
+    tensor_names: &[&str],
+) -> Result<ModelArchConfig, Box<dyn std::error::Error>> {
+    let path = dir.join(filename);
+    let kv_count = 4 + extra_str_kvs.len() + extra_u32_kvs.len();
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&(tensor_names.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&(kv_count as u64).to_le_bytes());
+    push_kv_str(&mut buf, "general.architecture", arch);
+    push_kv_u32(&mut buf, &format!("{arch}.block_count"), 2);
+    push_kv_u32(&mut buf, &format!("{arch}.embedding_length"), 64);
+    push_kv_u32(&mut buf, &format!("{arch}.attention.head_count"), 4);
+    for &(k, v) in extra_str_kvs {
+        push_kv_str(&mut buf, k, v);
+    }
+    for &(k, v) in extra_u32_kvs {
+        push_kv_u32(&mut buf, k, v);
+    }
+    for (idx, &tname) in tensor_names.iter().enumerate() {
+        push_str(&mut buf, tname);
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&4u64.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // GGML_TYPE_F32
+        buf.extend_from_slice(&((idx as u64) * 32).to_le_bytes());
+    }
+    if !tensor_names.is_empty() {
+        while !buf.len().is_multiple_of(32) {
+            buf.push(0);
+        }
+        for _ in tensor_names {
+            buf.extend(std::iter::repeat_n(0u8, 32));
+        }
+    }
+    std::fs::write(&path, &buf)?;
+    let store = GgufStore::open(&path)?;
+    Ok(ModelArchConfig::from_gguf(&store)?)
+}
+
+#[test]
+fn from_gguf_explicit_activation_metadata_takes_precedence_and_normalizes_aliases()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let cases = [
+        ("llama", "llama.feed_forward_activation", "gelu_tanh", "gelu_pytorch_tanh"),
+        ("llama", "llama.feed_forward_activation", "gelu_new", "gelu_pytorch_tanh"),
+        ("llama", "llama.feed_forward_activation", "gelu_fast", "gelu_pytorch_tanh"),
+        ("gemma3", "gemma3.activation", "swish", "silu"),
+        ("gemma3", "gemma3.activation", "swiglu", "silu"),
+        ("modernbert", "modernbert.hidden_act", "relu_squared", "relu2"),
+        ("qwen2", "qwen2.hidden_act", "relu2", "relu2"),
+        ("qwen3", "qwen3.activation", "RELU", "relu"),
+        ("mistral", "mistral.hidden_activation", "gelu", "gelu"),
+    ];
+    for (idx, (arch, key, raw_val, expected)) in cases.iter().enumerate() {
+        let cfg = write_and_parse_gguf_arch(
+            tmp.path(),
+            &format!("explicit_{idx}.gguf"),
+            arch,
+            &[(key, raw_val)],
+            &[],
+            &[],
+        )?;
+        assert_eq!(cfg.hidden_act, *expected, "case {idx} ({key}={raw_val})");
+    }
+
+    // Priority order: `{arch}.feed_forward_activation` wins over `{arch}.hidden_act`.
+    let prio_cfg = write_and_parse_gguf_arch(
+        tmp.path(),
+        "explicit_priority.gguf",
+        "llama",
+        &[
+            ("llama.feed_forward_activation", "relu_squared"),
+            ("llama.hidden_act", "gelu"),
+        ],
+        &[],
+        &[],
+    )?;
+    assert_eq!(prio_cfg.hidden_act, "relu2");
+    Ok(())
+}
+
+#[test]
+fn from_gguf_infers_hidden_act_across_standard_architectures()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let expected_cases = [
+        ("gemma", "gelu_pytorch_tanh"),
+        ("gemma2", "gelu_pytorch_tanh"),
+        ("gemma3", "gelu_pytorch_tanh"),
+        ("gemma4", "gelu_pytorch_tanh"),
+        ("modernbert", "gelu"),
+        ("xlm-roberta", "gelu"),
+        ("bert", "gelu"),
+        ("roberta", "gelu"),
+        ("nomic-bert", "gelu"),
+        ("bge", "gelu"),
+        ("gpt2", "gelu"),
+        ("falcon", "gelu"),
+        ("starcoder", "gelu"),
+        ("starcoder2", "gelu"),
+        ("phi2", "gelu"),
+        ("bloom", "gelu"),
+        ("mpt", "gelu"),
+        ("llama", "silu"),
+        ("qwen2", "silu"),
+        ("qwen3", "silu"),
+        ("qwen4", "silu"),
+        ("mistral", "silu"),
+        ("mixtral", "silu"),
+        ("deepseek2", "silu"),
+        ("command-r", "silu"),
+        ("phi3", "silu"),
+        ("yi", "silu"),
+        ("internlm2", "silu"),
+        ("olmo", "silu"),
+        ("granite", "silu"),
+    ];
+    for (idx, (arch, expected)) in expected_cases.iter().enumerate() {
+        let cfg = write_and_parse_gguf_arch(
+            tmp.path(),
+            &format!("arch_{idx}.gguf"),
+            arch,
+            &[],
+            &[],
+            &[],
+        )?;
+        assert_eq!(cfg.hidden_act, *expected, "arch={arch}");
+    }
+    Ok(())
+}
+
+#[test]
+fn from_gguf_infers_hidden_act_from_ffn_gate_tensor_structure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+
+    // Non-gated FFN tensors (ffn_up + ffn_down, no ffn_gate) -> "gelu"
+    for (idx, arch) in ["gpt2", "bert", "falcon", "phi", "llama"].iter().enumerate() {
+        let cfg = write_and_parse_gguf_arch(
+            tmp.path(),
+            &format!("nongated_{idx}.gguf"),
+            arch,
+            &[],
+            &[],
+            &["blk.0.ffn_up.weight", "blk.0.ffn_down.weight"],
+        )?;
+        assert_eq!(cfg.hidden_act, "gelu", "non-gated {arch}");
+    }
+
+    // Gated FFN tensors (ffn_gate present) -> "silu" for ambiguous & unknown archs,
+    // while ModernBERT remains "gelu" (GeGLU).
+    for (idx, (arch, expected)) in [
+        ("phi", "silu"),
+        ("falcon", "silu"),
+        ("nomic-bert", "silu"),
+        ("custom_gated_arch", "silu"),
+        ("modernbert", "gelu"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let cfg = write_and_parse_gguf_arch(
+            tmp.path(),
+            &format!("gated_{idx}.gguf"),
+            arch,
+            &[],
+            &[],
+            &[
+                "blk.0.ffn_gate.weight",
+                "blk.0.ffn_up.weight",
+                "blk.0.ffn_down.weight",
+            ],
+        )?;
+        assert_eq!(cfg.hidden_act, *expected, "gated {arch}");
+    }
+    Ok(())
+}
+
+#[test]
+fn from_gguf_fails_fast_on_unknown_activation_or_unrecognized_arch_without_gate()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+
+    // 1. Unknown explicit string activation metadata -> Fail-Fast InvalidArtifact
+    let bad_str = write_and_parse_gguf_arch(
+        tmp.path(),
+        "bad_act_str.gguf",
+        "llama",
+        &[("llama.feed_forward_activation", "mystery_act")],
+        &[],
+        &[],
+    );
+    assert!(
+        matches!(bad_str, Err(ref e) if e.to_string().contains("mystery_act")),
+        "expected Fail-Fast error for unknown activation, got {bad_str:?}"
+    );
+
+    // 2. Empty explicit string activation metadata -> Fail-Fast InvalidArtifact
+    let empty_str = write_and_parse_gguf_arch(
+        tmp.path(),
+        "bad_act_empty.gguf",
+        "qwen3",
+        &[("qwen3.hidden_act", "   ")],
+        &[],
+        &[],
+    );
+    assert!(empty_str.is_err());
+
+    // 3. Non-string activation metadata -> Fail-Fast InvalidArtifact
+    let non_str = write_and_parse_gguf_arch(
+        tmp.path(),
+        "bad_act_u32.gguf",
+        "llama",
+        &[],
+        &[("llama.activation", 7)],
+        &[],
+    );
+    assert!(non_str.is_err());
+
+    // 4. Completely unknown architecture with no ffn_gate clue -> Fail-Fast UnsupportedArchitecture
+    let unknown_no_tensors = write_and_parse_gguf_arch(
+        tmp.path(),
+        "unknown_no_tensors.gguf",
+        "totally_unknown_arch",
+        &[],
+        &[],
+        &[],
+    );
+    assert!(unknown_no_tensors.is_err());
+
+    // 5. Unknown architecture with only MoE router gate (`ffn_gate_inp`) or `ffn_up` (no MLP `ffn_gate`) -> Fail-Fast
+    let unknown_router_only = write_and_parse_gguf_arch(
+        tmp.path(),
+        "unknown_router_only.gguf",
+        "totally_unknown_arch",
+        &[],
+        &[],
+        &["blk.0.ffn_gate_inp.weight", "blk.0.ffn_up.weight"],
+    );
+    assert!(unknown_router_only.is_err());
+    Ok(())
+}

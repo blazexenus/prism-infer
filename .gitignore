@@ -18,5 +18,7 @@ engine.toml
 .prism-cache/
 node_modules/
 apps/web/dist/
+apps/web/test-results/
+apps/web/playwright-report/
 docs/internal/
 docs/research/

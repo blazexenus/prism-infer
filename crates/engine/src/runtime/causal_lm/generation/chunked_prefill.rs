@@ -10,9 +10,14 @@ use crate::scheduler::{ChunkedPrefillConfig, ChunkedPrefillController};
 
 use super::super::CausalLmModel;
 use super::super::types::Gemma4PleModel;
+use super::interleave::{StepAcquireArgs, StepPriority};
 
 pub(super) struct MetalChunkPrefillArgs<'a> {
     pub(super) graph: &'a MetalCausalGraph,
+    pub(super) req_id: u64,
+    pub(super) slot_idx: usize,
+    pub(super) priority: StepPriority,
+    pub(super) slot_dirtied: &'a mut bool,
     pub(super) tokens: &'a [u32],
     pub(super) start_pos: usize,
     pub(super) emit_final_logits: bool,
@@ -44,10 +49,10 @@ impl CausalLmModel {
 
         let ms_per_tok = (self.prefill_us_per_tok / 1_000.0).clamp(MIN_MS_PER_TOK, MAX_MS_PER_TOK);
         let raw_cap = match self.active_execution_backend() {
-            AccelBackend::Metal | AccelBackend::Cuda | AccelBackend::Rocm => 1024usize,
-            AccelBackend::Vulkan | AccelBackend::Cann => 512usize,
+            AccelBackend::Metal | AccelBackend::Cuda | AccelBackend::Rocm => 256usize,
+            AccelBackend::Vulkan | AccelBackend::Cann => 256usize,
             AccelBackend::Cpu | AccelBackend::Auto => {
-                self.gemm_crossover.saturating_mul(32).clamp(256, 512)
+                self.gemm_crossover.saturating_mul(32).clamp(64, 256)
             }
         };
         let ctx_aligned = (self.effective_max_context_len() / CHUNK_ALIGN) * CHUNK_ALIGN;
@@ -56,7 +61,18 @@ impl CausalLmModel {
         } else {
             CHUNK_ALIGN
         };
-        ChunkedPrefillConfig::new(max_prefill_chunk, initial_tpot_ms, ms_per_tok)
+        let mut cfg = ChunkedPrefillConfig::new(max_prefill_chunk, initial_tpot_ms, ms_per_tok);
+        cfg.cancel_budget_ms = Some(5.0);
+        cfg
+    }
+
+    pub(super) fn build_metal_prefill_controller(&self) -> Result<ChunkedPrefillController, InferError> {
+        let mut ctrl = ChunkedPrefillController::new(self.resolve_chunked_prefill_config())?;
+        let observed_us = self.observed_decode_tpot_us();
+        if observed_us > 0 {
+            ctrl.observe_decode_latency_ms(observed_us as f64 / 1_000.0);
+        }
+        Ok(ctrl)
     }
 
     pub(super) fn prefill_metal_chunked(
@@ -67,18 +83,31 @@ impl CausalLmModel {
         let mut offset = 0usize;
         let mut last_id = 0u32;
         while offset < args.tokens.len() {
-            if args.cancel.load(Ordering::Relaxed)
+            if args.cancel.load(Ordering::Acquire)
                 || args.stop_abort.is_some_and(|s| s.load(Ordering::Acquire))
             {
                 return Err(InferError::Cancelled);
             }
+            let step_permit = self.step_coordinator.acquire_step_token(StepAcquireArgs {
+                req_id: args.req_id,
+                slot_idx: args.slot_idx,
+                priority: args.priority,
+                urgent_cleanup: false,
+                check_stop_abort: true,
+                graph: args.graph,
+                metal_kv_prefix: &self.metal_kv_prefix,
+                metal_prefix_snapshot: &self.metal_prefix_snapshot,
+                cancel: args.cancel,
+                stop_abort: args.stop_abort,
+            })?;
             let pending = args.tokens.len() - offset;
-            let active_decode = self.active_decode_seqs();
-            let chunk_len = prefill_ctrl
-                .plan_chunk(active_decode, pending)
-                .chunk_tokens
-                .max(1)
-                .min(pending);
+            let (chunk_len, step_plan) = self.step_coordinator.plan_prefill_chunk(
+                args.req_id,
+                prefill_ctrl,
+                self.active_decode_seqs(),
+                pending,
+            )?;
+            let chunk_len = chunk_len.max(1).min(pending);
             let end = offset + chunk_len;
             let is_last_chunk = end == args.tokens.len();
             let chunk = &args.tokens[offset..end];
@@ -88,6 +117,7 @@ impl CausalLmModel {
             } else {
                 None
             };
+            *args.slot_dirtied = true;
             last_id = if let Some(ple_model) = args.ple {
                 let ple_batch =
                     build_gemma4_ple_batch(ple_model, self.arch.num_hidden_layers, chunk)?;
@@ -96,6 +126,13 @@ impl CausalLmModel {
             } else {
                 args.graph.prefill_tokens(chunk, chunk_pos, out_logits)?
             };
+            drop(step_permit);
+            self.step_coordinator.commit_prefill_chunk(
+                args.req_id,
+                step_plan,
+                chunk_len,
+                chunk_pos + chunk_len,
+            );
             offset = end;
         }
         Ok(last_id)
@@ -315,6 +352,34 @@ mod tests {
             |_| {},
         );
         assert!(matches!(cancel_res, Err(InferError::Cancelled)));
+        // Pre-admission cancellation must preserve prior completed turns' resident cache (`slot 0`).
+        assert_eq!(
+            metal_model.lookup_metal_prefix_nonblocking("chunk-salt", &prompt_tokens),
+            prompt_tokens.len().saturating_sub(1)
+        );
+
+        // In-flight cancellation after acquiring `"chunk-salt"`'s slot must scrub the dirtied slot to 0.
+        let inflight_cancel = Arc::new(AtomicBool::new(false));
+        let req_inflight = GenerateChatRequest {
+            messages: &msgs,
+            media: &[],
+            params: &params,
+            envelope: &env,
+            cancel: &inflight_cancel,
+        };
+        let prepared_inflight = metal_model.prepare_chat(&msgs, false, None, None, None)?;
+        let inflight_flag = Arc::clone(&inflight_cancel);
+        let inflight_res = metal_model.generate_prepared_chat(
+            &req_inflight,
+            None,
+            prepared_inflight,
+            None,
+            &radix,
+            move |_| {
+                inflight_flag.store(true, std::sync::atomic::Ordering::Release);
+            },
+        );
+        assert!(matches!(inflight_res, Err(InferError::Cancelled)));
         assert_eq!(metal_model.lookup_metal_prefix_nonblocking("chunk-salt", &prompt_tokens), 0);
         Ok(())
     }

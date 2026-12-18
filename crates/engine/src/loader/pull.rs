@@ -1,24 +1,35 @@
 //! Four-source model weight pull & SHA-256 verification (`ModelScope`, `HF-Mirror`, `HuggingFace`, `OfflineBundle`).
 //!
-//! Supports HTTP `Range: bytes=<offset>-` resume into `.part` temporary files with atomic rename
-//! after cryptographic SHA-256 verification, and offline bundle manifest verification.
+//! Supports HTTP `Range: bytes=<offset>-` + `If-Range` validated resume into `.part` temporary files
+//! with `.part.meta` sidecar metadata, idle read timeouts, progress callbacks, cooperative cancellation,
+//! atomic rename after cryptographic SHA-256 verification, and offline bundle manifest verification.
 
+
+mod repo;
+
+pub use repo::{
+    PullRepoOptions, PullRepoReport, PullRepoRequest, RepoPullProgress, RepoTreeEntry,
+    list_repo_tree, pull_repo_with_options, resolve_endpoint_override,
+};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
-use futures::StreamExt;
 use prism_protocol::ModelPullSource;
-use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, HeaderValue, RANGE};
-use serde::Serialize;
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_RANGE, ETAG, HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE,
+};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::InferError;
 
 const IO_BUF_BYTES: usize = 64 * 1024;
-const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_READ_IDLE_TIMEOUT_SECS: u64 = 60;
 const MODELSCOPE_BASE_URL: &str = "https://modelscope.cn";
 const HF_MIRROR_BASE_URL: &str = "https://hf-mirror.com";
 const HUGGINGFACE_BASE_URL: &str = "https://huggingface.co";
@@ -44,6 +55,41 @@ pub struct PullRequest {
     pub revision: Option<String>,
 }
 
+/// Incremental progress snapshot emitted during model artifact retrieval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PullProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+}
+
+/// Execution options controlling stream read idle timeouts, progress reporting, and cancellation.
+#[derive(Clone)]
+pub struct PullOptions {
+    pub read_idle_timeout: Duration,
+    pub progress: Option<Arc<dyn Fn(PullProgress) + Send + Sync>>,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Default for PullOptions {
+    fn default() -> Self {
+        Self {
+            read_idle_timeout: Duration::from_secs(DEFAULT_READ_IDLE_TIMEOUT_SECS),
+            progress: None,
+            cancel: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for PullOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PullOptions")
+            .field("read_idle_timeout", &self.read_idle_timeout)
+            .field("has_progress", &self.progress.is_some())
+            .field("cancel", &self.cancel)
+            .finish()
+    }
+}
+
 /// Structured report emitted on stdout as JSON after a verified pull.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PullReport {
@@ -55,6 +101,21 @@ pub struct PullReport {
     pub bytes_written: u64,
     pub resumed_from_bytes: u64,
     pub verified: bool,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PartMeta {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    total_bytes: Option<u64>,
+    url: String,
+}
+
+enum PartMetaState {
+    Absent,
+    Valid(PartMeta),
+    Corrupt,
 }
 
 /// Parses `--source` CLI value into [`ModelPullSource`].
@@ -72,7 +133,7 @@ pub fn parse_pull_source(raw: &str) -> Result<ModelPullSource, InferError> {
 
 /// Executes a pull against the default public mirror or local offline bundle.
 pub async fn pull_model_file(req: PullRequest) -> Result<PullReport, InferError> {
-    pull_model_file_with_options(req, None, None).await
+    pull_model_file_with_options(&req, None, PullOptions::default()).await
 }
 
 /// Executes a pull with an optional HTTP base URL override (primarily for tests/private mirrors).
@@ -80,7 +141,7 @@ pub async fn pull_model_file_with_base_url(
     req: PullRequest,
     base_url_override: Option<&str>,
 ) -> Result<PullReport, InferError> {
-    pull_model_file_with_options(req, base_url_override, None).await
+    pull_model_file_inner(&req, base_url_override, None, PullOptions::default()).await
 }
 
 /// Executes a pull against the default source with an optional HTTP Bearer token.
@@ -88,16 +149,37 @@ pub async fn pull_model_file_with_auth(
     req: PullRequest,
     auth_token: Option<&str>,
 ) -> Result<PullReport, InferError> {
-    pull_model_file_with_options(req, None, auth_token).await
+    pull_model_file_with_options(&req, auth_token, PullOptions::default()).await
 }
 
-/// Executes a pull with optional HTTP base URL override and HTTP Bearer authentication token.
+/// Executes a pull with optional HTTP Bearer authentication token and execution options.
 pub async fn pull_model_file_with_options(
-    req: PullRequest,
-    base_url_override: Option<&str>,
-    auth_token: Option<&str>,
+    req: &PullRequest,
+    bearer_token: Option<&str>,
+    opts: PullOptions,
 ) -> Result<PullReport, InferError> {
-    let auth_header = parse_auth_header(auth_token)?;
+    pull_model_file_inner(req, None, bearer_token, opts).await
+}
+
+/// Executes a pull with optional HTTP base URL override, Bearer token, and execution options.
+pub async fn pull_model_file_with_base_url_and_options(
+    req: &PullRequest,
+    base_url_override: Option<&str>,
+    bearer_token: Option<&str>,
+    opts: PullOptions,
+) -> Result<PullReport, InferError> {
+    pull_model_file_inner(req, base_url_override, bearer_token, opts).await
+}
+
+
+async fn pull_model_file_inner(
+    req: &PullRequest,
+    base_url_override: Option<&str>,
+    bearer_token: Option<&str>,
+    opts: PullOptions,
+) -> Result<PullReport, InferError> {
+    check_cancelled(&opts)?;
+    let auth_header = parse_auth_header(bearer_token)?;
     let rel_file = sanitize_relative_path(&req.file)?;
     let normalized_file = rel_file.to_string_lossy().replace('\\', "/");
     let expected_sha = req
@@ -120,11 +202,12 @@ pub async fn pull_model_file_with_options(
 
     match req.source {
         ModelPullSource::OfflineBundle => pull_from_offline_bundle(
-            &req,
+            req,
             &rel_file,
             &normalized_file,
             &final_path,
             expected_sha,
+            &opts,
         ),
         ModelPullSource::ModelScope
         | ModelPullSource::HfMirror
@@ -137,15 +220,36 @@ pub async fn pull_model_file_with_options(
                 base_url_override,
             )?;
             pull_from_http(
-                &req,
+                req,
                 &normalized_file,
                 &url,
                 &final_path,
                 expected_sha.as_deref(),
                 auth_header.as_ref(),
+                &opts,
             )
             .await
         }
+    }
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn check_cancelled(opts: &PullOptions) -> Result<(), InferError> {
+    if is_cancelled(opts.cancel.as_deref()) {
+        return Err(InferError::Cancelled);
+    }
+    Ok(())
+}
+
+fn emit_progress(opts: &PullOptions, downloaded_bytes: u64, total_bytes: Option<u64>) {
+    if let Some(cb) = opts.progress.as_ref() {
+        cb(PullProgress {
+            downloaded_bytes,
+            total_bytes,
+        });
     }
 }
 
@@ -198,32 +302,37 @@ fn normalize_sha256_hex(raw: &str) -> Result<String, InferError> {
     Ok(hex)
 }
 
-fn build_remote_url(
-    source: ModelPullSource,
-    repo: &str,
-    rel_file: &str,
-    revision: Option<&str>,
-    base_url_override: Option<&str>,
-) -> Result<String, InferError> {
+fn effective_revision(source: ModelPullSource, revision: Option<&str>) -> &str {
+    let default_rev = match source {
+        ModelPullSource::ModelScope => "master",
+        ModelPullSource::HfMirror | ModelPullSource::HuggingFace => "main",
+        ModelPullSource::OfflineBundle => "local",
+    };
+    revision
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_rev)
+}
+
+fn validate_repo_id(repo: &str) -> Result<&str, InferError> {
     let repo_clean = repo.trim().trim_matches('/');
     if repo_clean.is_empty() || repo_clean.contains("..") {
         return Err(InferError::InvalidRequest(format!(
             "invalid repository identifier '{repo}'"
         )));
     }
-    let default_rev = match source {
-        ModelPullSource::ModelScope => "master",
-        ModelPullSource::HfMirror | ModelPullSource::HuggingFace => "main",
-        ModelPullSource::OfflineBundle => {
-            return Err(InferError::InvalidRequest(
-                "offline source does not use remote URLs".to_owned(),
-            ));
-        }
-    };
-    let rev = revision
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_rev);
+    Ok(repo_clean)
+}
+
+fn effective_base_url(
+    source: ModelPullSource,
+    base_url_override: Option<&str>,
+) -> Result<&str, InferError> {
+    if source == ModelPullSource::OfflineBundle {
+        return Err(InferError::InvalidRequest(
+            "offline source does not use remote URLs".to_owned(),
+        ));
+    }
     let base = base_url_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -234,6 +343,19 @@ fn build_remote_url(
             ModelPullSource::OfflineBundle => "",
         })
         .trim_end_matches('/');
+    Ok(base)
+}
+
+fn build_remote_url(
+    source: ModelPullSource,
+    repo: &str,
+    rel_file: &str,
+    revision: Option<&str>,
+    base_url_override: Option<&str>,
+) -> Result<String, InferError> {
+    let repo_clean = validate_repo_id(repo)?;
+    let rev = effective_revision(source, revision);
+    let base = effective_base_url(source, base_url_override)?;
     let file_clean = rel_file.trim_start_matches('/');
     Ok(match source {
         ModelPullSource::ModelScope => {
@@ -246,10 +368,268 @@ fn build_remote_url(
     })
 }
 
+
+fn is_companion_model_file(rel_path: &str) -> bool {
+    let fname = Path::new(rel_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel_path)
+        .to_ascii_lowercase();
+    const COMPANION_NAMES: &[&str] = &[
+        "config.json",
+        "generation_config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "tokenizer.model",
+        "vocab.json",
+        "merges.txt",
+        "preprocessor_config.json",
+        "video_preprocessor_config.json",
+        "image_processor_config.json",
+        "chat_template.jinja",
+        "chat_template.json",
+        "model.safetensors.index.json",
+        "pytorch_model.bin.index.json",
+        "params.json",
+        "added_tokens.json",
+    ];
+    COMPANION_NAMES.contains(&fname.as_str()) || is_mmproj_gguf(&fname)
+}
+
+fn is_mmproj_gguf(fname_lower: &str) -> bool {
+    fname_lower.ends_with(".gguf")
+        && (fname_lower.starts_with("mmproj")
+            || fname_lower.contains("-mmproj")
+            || fname_lower.contains("_mmproj"))
+}
+
+fn is_weight_file(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.ends_with(".safetensors") || lower.ends_with(".gguf") || lower.ends_with(".prism")
+}
+
+fn glob_match_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=p.len() {
+        for j in 1..=t.len() {
+            if p[i - 1] == '*' {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            } else if p[i - 1] == '?' || p[i - 1] == t[j - 1] {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[p.len()][t.len()]
+}
+
+fn matches_file_filter(filter: &str, rel_path: &str) -> bool {
+    let pat = filter.trim();
+    if pat.is_empty() {
+        return true;
+    }
+    let fname = Path::new(rel_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel_path);
+    if pat.contains('*') || pat.contains('?') {
+        return glob_match_ci(pat, rel_path) || glob_match_ci(pat, fname);
+    }
+    let pat_lower = pat.to_ascii_lowercase();
+    fname.to_ascii_lowercase().contains(&pat_lower)
+        || rel_path.to_ascii_lowercase().contains(&pat_lower)
+}
+
+/// Filters repository tree entries down to model weights (`*.safetensors` / `*.gguf` / `*.prism`)
+/// plus companion config/tokenizer/preprocessor/`mmproj` files, validating relative paths.
+pub fn select_repo_files(
+    entries: &[RepoTreeEntry],
+    file_filter: Option<&str>,
+) -> Result<Vec<RepoTreeEntry>, InferError> {
+    let active_filter = file_filter.map(str::trim).filter(|s| !s.is_empty());
+    let mut selected = Vec::new();
+    let mut filter_matched_primary = false;
+
+    for entry in entries {
+        let Ok(clean) = sanitize_relative_path(&entry.path) else {
+            continue;
+        };
+        let normalized = clean.to_string_lossy().replace('\\', "/");
+        let is_companion = is_companion_model_file(&normalized);
+        let is_weight = is_weight_file(&normalized);
+        if !is_companion && !is_weight {
+            continue;
+        }
+        if let Some(filter) = active_filter {
+            let fname_lower = Path::new(&normalized)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&normalized)
+                .to_ascii_lowercase();
+            let is_mmproj = is_mmproj_gguf(&fname_lower);
+            if is_companion && !is_mmproj {
+                selected.push(RepoTreeEntry {
+                    path: normalized,
+                    size_bytes: entry.size_bytes,
+                });
+                continue;
+            }
+            if is_mmproj {
+                if matches_file_filter(filter, &normalized) {
+                    filter_matched_primary = true;
+                }
+                selected.push(RepoTreeEntry {
+                    path: normalized,
+                    size_bytes: entry.size_bytes,
+                });
+                continue;
+            }
+            if matches_file_filter(filter, &normalized) {
+                filter_matched_primary = true;
+                selected.push(RepoTreeEntry {
+                    path: normalized,
+                    size_bytes: entry.size_bytes,
+                });
+            }
+        } else {
+            selected.push(RepoTreeEntry {
+                path: normalized,
+                size_bytes: entry.size_bytes,
+            });
+        }
+    }
+
+    if let Some(filter) = active_filter
+        && !filter_matched_primary
+    {
+        return Err(InferError::InvalidArtifact(format!(
+            "no weight files matching '{filter}' found in repository"
+        )));
+    }
+    if selected.is_empty() {
+        return Err(InferError::InvalidArtifact(
+            "no downloadable model weights or config files found in repository".to_owned(),
+        ));
+    }
+    selected.sort_by(|a, b| a.path.cmp(&b.path));
+    selected.dedup_by(|a, b| a.path == b.path);
+    Ok(selected)
+}
+
 fn part_file_path(final_path: &Path) -> PathBuf {
     let mut os = final_path.as_os_str().to_os_string();
     os.push(".part");
     PathBuf::from(os)
+}
+
+fn part_meta_file_path(final_path: &Path) -> PathBuf {
+    let mut os = final_path.as_os_str().to_os_string();
+    os.push(".part.meta");
+    PathBuf::from(os)
+}
+
+fn read_part_meta_state(meta_path: &Path) -> PartMetaState {
+    match std::fs::read(meta_path) {
+        Ok(raw) => match serde_json::from_slice::<PartMeta>(&raw) {
+            Ok(meta) => PartMetaState::Valid(meta),
+            Err(_) => PartMetaState::Corrupt,
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => PartMetaState::Absent,
+        Err(_) => PartMetaState::Corrupt,
+    }
+}
+
+fn write_part_meta(meta_path: &Path, meta: &PartMeta) -> Result<(), InferError> {
+    let bytes = serde_json::to_vec(meta)?;
+    std::fs::write(meta_path, bytes)?;
+    Ok(())
+}
+
+fn cleanup_part_files(part_path: &Path, part_meta_path: &Path) {
+    let _ = std::fs::remove_file(part_path);
+    let _ = std::fs::remove_file(part_meta_path);
+}
+
+fn prepare_resume_state(
+    part_path: &Path,
+    part_meta_path: &Path,
+    url: &str,
+) -> (u64, Option<PartMeta>, Option<String>) {
+    let existing_len = std::fs::metadata(part_path).map_or(0, |m| m.len());
+    if existing_len == 0 {
+        let _ = std::fs::remove_file(part_meta_path);
+        return (0, None, None);
+    }
+
+    match read_part_meta_state(part_meta_path) {
+        PartMetaState::Absent => (existing_len, None, None),
+        PartMetaState::Corrupt => {
+            cleanup_part_files(part_path, part_meta_path);
+            (0, None, None)
+        }
+        PartMetaState::Valid(meta) => {
+            if meta.url != url {
+                cleanup_part_files(part_path, part_meta_path);
+                return (0, None, None);
+            }
+            let validator = meta
+                .etag
+                .as_deref()
+                .or(meta.last_modified.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(val) = validator else {
+                cleanup_part_files(part_path, part_meta_path);
+                return (0, None, None);
+            };
+            if HeaderValue::from_str(val).is_err() {
+                cleanup_part_files(part_path, part_meta_path);
+                return (0, None, None);
+            }
+            let owned = val.to_owned();
+            (existing_len, Some(meta), Some(owned))
+        }
+    }
+}
+
+fn header_str(val: Option<&HeaderValue>) -> Option<String> {
+    val?.to_str()
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn validators_match(
+    meta: &PartMeta,
+    resp_etag: Option<&str>,
+    resp_last_modified: Option<&str>,
+    resp_total: Option<u64>,
+) -> bool {
+    if let (Some(expected), Some(actual)) = (meta.etag.as_deref(), resp_etag)
+        && expected != actual
+    {
+        return false;
+    }
+    if let (Some(expected), Some(actual)) = (meta.last_modified.as_deref(), resp_last_modified)
+        && expected != actual
+    {
+        return false;
+    }
+    if let (Some(expected), Some(actual)) = (meta.total_bytes, resp_total)
+        && expected != actual
+    {
+        return false;
+    }
+    true
 }
 
 fn compute_file_sha256(path: &Path) -> Result<(String, u64), InferError> {
@@ -297,12 +677,18 @@ async fn pull_from_http(
     final_path: &Path,
     expected_sha: Option<&str>,
     auth_header: Option<&HeaderValue>,
+    opts: &PullOptions,
 ) -> Result<PullReport, InferError> {
+    let part_path = part_file_path(final_path);
+    let part_meta_path = part_meta_file_path(final_path);
+
     if let Some(expected) = expected_sha
         && final_path.is_file()
     {
         let (actual, size) = compute_file_sha256(final_path)?;
         if actual == expected {
+            cleanup_part_files(&part_path, &part_meta_path);
+            emit_progress(opts, size, Some(size));
             return Ok(PullReport {
                 source: req.source,
                 repo: req.repo.clone(),
@@ -316,79 +702,136 @@ async fn pull_from_http(
         }
     }
 
+    check_cancelled(opts)?;
     ensure_rustls_provider();
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS))
+        .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
         .build()
         .map_err(|e| InferError::InvalidArtifact(format!("failed to build HTTP client: {e}")))?;
 
-    let part_path = part_file_path(final_path);
-    let existing_len = std::fs::metadata(&part_path).map_or(0, |m| m.len());
+    let (existing_len, existing_meta, if_range_val) =
+        prepare_resume_state(&part_path, &part_meta_path, url);
 
     let mut http_req = build_get_request(&client, url, auth_header);
     if existing_len > 0 {
         http_req = http_req.header(RANGE, format!("bytes={existing_len}-"));
+        if let Some(validator) = if_range_val.as_deref() {
+            http_req = http_req.header(IF_RANGE, validator);
+        }
     }
 
-    let resp = http_req.send().await.map_err(|e| {
-        InferError::InvalidArtifact(format!("failed to download '{url}': {e}"))
-    })?;
+    check_cancelled(opts)?;
+    let resp = http_req
+        .send()
+        .await
+        .map_err(|e| InferError::InvalidArtifact(format!("failed to download '{url}': {e}")))?;
+    check_cancelled(opts)?;
+
     let status = resp.status();
+    let resp_etag = header_str(resp.headers().get(ETAG));
+    let resp_last_modified = header_str(resp.headers().get(LAST_MODIFIED));
 
     let resumed_from_bytes = if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
         && existing_len > 0
     {
         let remote_total = parse_content_range_total(resp.headers().get(CONTENT_RANGE));
-        let matches_existing = match expected_sha {
+        let matches_size = match expected_sha {
             Some(_) => remote_total.is_none_or(|t| t == existing_len),
             None => remote_total == Some(existing_len),
         };
-        if matches_existing {
+        let matches_meta = existing_meta.as_ref().is_none_or(|meta| {
+            validators_match(
+                meta,
+                resp_etag.as_deref(),
+                resp_last_modified.as_deref(),
+                remote_total,
+            )
+        });
+        if matches_size && matches_meta {
+            emit_progress(opts, existing_len, Some(existing_len));
             existing_len
         } else {
             drop(resp);
-            download_full_to_part(&client, url, &part_path, auth_header).await?;
+            download_full_to_part(
+                &client,
+                url,
+                &part_path,
+                &part_meta_path,
+                auth_header,
+                opts,
+            )
+            .await?;
             0
         }
     } else if status == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0 {
         let range_start = parse_content_range_start(resp.headers().get(CONTENT_RANGE));
-        if range_start == Some(existing_len) {
-            let mut file = OpenOptions::new().create(true).append(true).open(&part_path)?;
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk_res) = stream.next().await {
-                let chunk = chunk_res.map_err(|e| {
-                    InferError::InvalidArtifact(format!("stream read error from '{url}': {e}"))
-                })?;
-                file.write_all(&chunk)?;
-            }
-            file.flush()?;
+        let remote_total = parse_content_range_total(resp.headers().get(CONTENT_RANGE));
+        let matches_meta = existing_meta.as_ref().is_none_or(|meta| {
+            validators_match(
+                meta,
+                resp_etag.as_deref(),
+                resp_last_modified.as_deref(),
+                remote_total,
+            )
+        });
+        if range_start == Some(existing_len) && matches_meta {
+            let total_bytes = remote_total
+                .or_else(|| {
+                    resp.content_length()
+                        .map(|rem| existing_len.saturating_add(rem))
+                })
+                .or_else(|| existing_meta.as_ref().and_then(|m| m.total_bytes));
+            let updated_meta = PartMeta {
+                etag: resp_etag.or_else(|| existing_meta.as_ref().and_then(|m| m.etag.clone())),
+                last_modified: resp_last_modified
+                    .or_else(|| existing_meta.as_ref().and_then(|m| m.last_modified.clone())),
+                total_bytes,
+                url: url.to_owned(),
+            };
+            write_part_meta(&part_meta_path, &updated_meta)?;
+            emit_progress(opts, existing_len, total_bytes);
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&part_path)?;
+            stream_resp_into_file(resp, url, &mut file, existing_len, total_bytes, opts).await?;
             existing_len
         } else {
             drop(resp);
-            download_full_to_part(&client, url, &part_path, auth_header).await?;
+            download_full_to_part(
+                &client,
+                url,
+                &part_path,
+                &part_meta_path,
+                auth_header,
+                opts,
+            )
+            .await?;
             0
         }
     } else if status.is_success() {
-        stream_resp_to_new_part(resp, url, &part_path).await?;
+        stream_resp_to_new_part(resp, url, &part_path, &part_meta_path, opts).await?;
         0
     } else {
-        let _ = std::fs::remove_file(&part_path);
+        cleanup_part_files(&part_path, &part_meta_path);
         return Err(InferError::InvalidArtifact(format!(
             "download failed for '{url}': HTTP {status}"
         )));
     };
 
+    check_cancelled(opts)?;
     let (actual_sha, total_bytes) = compute_file_sha256(&part_path)?;
     if let Some(expected) = expected_sha
         && actual_sha != expected
     {
-        let _ = std::fs::remove_file(&part_path);
+        cleanup_part_files(&part_path, &part_meta_path);
         return Err(InferError::InvalidArtifact(format!(
             "sha256 mismatch for '{normalized_file}': expected {expected}, got {actual_sha}"
         )));
     }
 
     std::fs::rename(&part_path, final_path)?;
+    let _ = std::fs::remove_file(&part_meta_path);
     Ok(PullReport {
         source: req.source,
         repo: req.repo.clone(),
@@ -424,40 +867,96 @@ async fn download_full_to_part(
     client: &reqwest::Client,
     url: &str,
     part_path: &Path,
+    part_meta_path: &Path,
     auth_header: Option<&HeaderValue>,
+    opts: &PullOptions,
 ) -> Result<(), InferError> {
+    check_cancelled(opts)?;
     let resp = build_get_request(client, url, auth_header)
         .send()
         .await
         .map_err(|e| InferError::InvalidArtifact(format!("failed to download '{url}': {e}")))?;
+    check_cancelled(opts)?;
     let status = resp.status();
     if !status.is_success() {
-        let _ = std::fs::remove_file(part_path);
+        cleanup_part_files(part_path, part_meta_path);
         return Err(InferError::InvalidArtifact(format!(
             "download failed for '{url}': HTTP {status}"
         )));
     }
-    stream_resp_to_new_part(resp, url, part_path).await
+    stream_resp_to_new_part(resp, url, part_path, part_meta_path, opts).await
 }
 
 async fn stream_resp_to_new_part(
     resp: reqwest::Response,
     url: &str,
     part_path: &Path,
+    part_meta_path: &Path,
+    opts: &PullOptions,
 ) -> Result<(), InferError> {
+    let meta = PartMeta {
+        etag: header_str(resp.headers().get(ETAG)),
+        last_modified: header_str(resp.headers().get(LAST_MODIFIED)),
+        total_bytes: resp.content_length(),
+        url: url.to_owned(),
+    };
+    let total_bytes = meta.total_bytes;
     let mut file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .open(part_path)?;
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| {
-            InferError::InvalidArtifact(format!("stream read error from '{url}': {e}"))
-        })?;
-        file.write_all(&chunk)?;
+    write_part_meta(part_meta_path, &meta)?;
+    stream_resp_into_file(resp, url, &mut file, 0, total_bytes, opts).await
+}
+
+async fn stream_resp_into_file(
+    mut resp: reqwest::Response,
+    url: &str,
+    file: &mut File,
+    initial_bytes: u64,
+    total_bytes: Option<u64>,
+    opts: &PullOptions,
+) -> Result<(), InferError> {
+    let mut downloaded_bytes = initial_bytes;
+    loop {
+        if is_cancelled(opts.cancel.as_deref()) {
+            let _ = file.flush();
+            return Err(InferError::Cancelled);
+        }
+        let chunk_opt = match tokio::time::timeout(opts.read_idle_timeout, resp.chunk()).await {
+            Ok(Ok(chunk)) => chunk,
+            Ok(Err(e)) => {
+                let _ = file.flush();
+                return Err(InferError::InvalidArtifact(format!(
+                    "stream read error from '{url}': {e}"
+                )));
+            }
+            Err(_) => {
+                let _ = file.flush();
+                return Err(InferError::InvalidArtifact(format!(
+                    "stream read idle timeout after {}ms from '{url}'",
+                    opts.read_idle_timeout.as_millis()
+                )));
+            }
+        };
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+        if !chunk.is_empty() {
+            file.write_all(&chunk)?;
+            downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+            emit_progress(opts, downloaded_bytes, total_bytes);
+        }
+        if is_cancelled(opts.cancel.as_deref()) {
+            let _ = file.flush();
+            return Err(InferError::Cancelled);
+        }
     }
     file.flush()?;
+    if initial_bytes == 0 && downloaded_bytes == 0 {
+        emit_progress(opts, 0, total_bytes);
+    }
     Ok(())
 }
 
@@ -467,7 +966,9 @@ fn pull_from_offline_bundle(
     normalized_file: &str,
     final_path: &Path,
     explicit_sha: Option<String>,
+    opts: &PullOptions,
 ) -> Result<PullReport, InferError> {
+    check_cancelled(opts)?;
     let bundle_dir = Path::new(&req.repo);
     if !bundle_dir.is_dir() {
         return Err(InferError::InvalidArtifact(format!(
@@ -493,6 +994,7 @@ fn pull_from_offline_bundle(
     }
     let expected_sha = explicit_sha.or(manifest_sha);
 
+    let src_len = std::fs::metadata(&src_path).map(|m| m.len()).ok();
     let part_path = part_file_path(final_path);
     let copy_res = (|| -> Result<(String, u64), InferError> {
         let mut src = File::open(&src_path)?;
@@ -505,6 +1007,7 @@ fn pull_from_offline_bundle(
         let mut buf = vec![0u8; IO_BUF_BYTES];
         let mut total = 0u64;
         loop {
+            check_cancelled(opts)?;
             let n = src.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -512,6 +1015,7 @@ fn pull_from_offline_bundle(
             hasher.update(&buf[..n]);
             dst.write_all(&buf[..n])?;
             total = total.saturating_add(n as u64);
+            emit_progress(opts, total, src_len);
         }
         dst.flush()?;
         Ok((hex_encode(&hasher.finalize()), total))
@@ -590,542 +1094,10 @@ fn lookup_offline_manifest_sha256(
     Ok(None)
 }
 
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    async fn spawn_http_mock<F>(handler: F) -> std::io::Result<(String, tokio::task::JoinHandle<()>)>
-    where
-        F: Fn(&str, &str) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
-    {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let handler = std::sync::Arc::new(handler);
-        let join = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let handler = std::sync::Arc::clone(&handler);
-                tokio::spawn(async move {
-                    let mut buf = [0_u8; 4096];
-                    let Ok(n) = stream.read(&mut buf).await else {
-                        return;
-                    };
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let mut lines = req.lines();
-                    let first = lines.next().unwrap_or_default();
-                    let path = first.split_whitespace().nth(1).unwrap_or("/");
-                    let range_hdr = lines
-                        .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            k.trim().eq_ignore_ascii_case("range").then(|| v.trim())
-                        })
-                        .unwrap_or("");
-                    let (status, headers, body) = handler(path, range_hdr);
-                    let reason = match status {
-                        200 => "OK",
-                        206 => "Partial Content",
-                        416 => "Range Not Satisfiable",
-                        _ => "Not Found",
-                    };
-                    let mut resp = format!(
-                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                        body.len()
-                    );
-                    for (k, v) in headers {
-                        resp.push_str(&format!("{k}: {v}\r\n"));
-                    }
-                    resp.push_str("\r\n");
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    if !body.is_empty() {
-                        let _ = stream.write_all(&body).await;
-                    }
-                });
-            }
-        });
-        Ok((format!("http://{addr}"), join))
-    }
-
-    #[test]
-    fn offline_bundle_verifies_sha256sums_and_deletes_temp_on_mismatch()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let tmp = tempfile::tempdir()?;
-        let bundle = tmp.path().join("bundle");
-        let out_ok = tmp.path().join("out_ok");
-        let out_bad = tmp.path().join("out_bad");
-        std::fs::create_dir_all(&bundle)?;
-
-        let payload = b"prism-v3-offline-weights-payload";
-        let expected_sha = hex_encode(&Sha256::digest(payload));
-        std::fs::write(bundle.join("model.prism"), payload)?;
-        std::fs::write(
-            bundle.join("SHA256SUMS"),
-            format!("{expected_sha}  model.prism\n"),
-        )?;
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let report = rt.block_on(pull_model_file(PullRequest {
-            source: ModelPullSource::OfflineBundle,
-            repo: bundle.to_string_lossy().into_owned(),
-            file: "model.prism".to_owned(),
-            out_dir: out_ok.clone(),
-            sha256: None,
-            revision: None,
-        }))?;
-        assert!(report.verified);
-        assert_eq!(report.sha256, expected_sha);
-        assert_eq!(std::fs::read(out_ok.join("model.prism"))?, payload);
-
-        // Wrong explicit sha256 must fail fast and delete .part + not write final file.
-        let bad_sha = "0".repeat(64);
-        let err = rt
-            .block_on(pull_model_file(PullRequest {
-                source: ModelPullSource::OfflineBundle,
-                repo: bundle.to_string_lossy().into_owned(),
-                file: "model.prism".to_owned(),
-                out_dir: out_bad.clone(),
-                sha256: Some(bad_sha),
-                revision: None,
-            }))
-            .err()
-            .ok_or("wrong sha256 must fail")?;
-        assert!(matches!(err, InferError::InvalidArtifact(_)));
-        assert!(!out_bad.join("model.prism").exists());
-        assert!(!out_bad.join("model.prism.part").exists());
-
-        // Path traversal must be rejected.
-        let traversal = rt.block_on(pull_model_file(PullRequest {
-            source: ModelPullSource::OfflineBundle,
-            repo: bundle.to_string_lossy().into_owned(),
-            file: "../escape.prism".to_owned(),
-            out_dir: out_ok,
-            sha256: None,
-            revision: None,
-        }));
-        assert!(matches!(traversal, Err(InferError::InvalidRequest(_))));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn http_pull_supports_range_resume_and_rejects_corrupted_sha256()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let full_payload: Vec<u8> = b"0123456789abcdef-prism-modelscope-resume-test".to_vec();
-        let full_sha = hex_encode(&Sha256::digest(&full_payload));
-        let payload_for_route = full_payload.clone();
-
-        let (base_url, server) = spawn_http_mock(move |path, range| {
-            if path != "/models/org/repo/resolve/master/weights.prism" {
-                return (404, Vec::new(), Vec::new());
-            }
-            if let Some(start_str) = range
-                .strip_prefix("bytes=")
-                .and_then(|s| s.strip_suffix('-'))
-                && let Ok(offset) = start_str.parse::<usize>()
-            {
-                if offset < payload_for_route.len() {
-                    let content_range = format!(
-                        "bytes {}-{}/{}",
-                        offset,
-                        payload_for_route.len() - 1,
-                        payload_for_route.len()
-                    );
-                    return (
-                        206,
-                        vec![("Content-Range".to_owned(), content_range)],
-                        payload_for_route[offset..].to_vec(),
-                    );
-                }
-                return (
-                    416,
-                    vec![(
-                        "Content-Range".to_owned(),
-                        format!("bytes */{}", payload_for_route.len()),
-                    )],
-                    Vec::new(),
-                );
-            }
-            (200, Vec::new(), payload_for_route.clone())
-        })
-        .await?;
-
-        let tmp = tempfile::tempdir()?;
-        let out_dir = tmp.path().join("resumed");
-        std::fs::create_dir_all(&out_dir)?;
-        // Pre-seed partial .part file to force Range resume from byte 16.
-        std::fs::write(out_dir.join("weights.prism.part"), &full_payload[..16])?;
-
-        let report = pull_model_file_with_base_url(
-            PullRequest {
-                source: ModelPullSource::ModelScope,
-                repo: "org/repo".to_owned(),
-                file: "weights.prism".to_owned(),
-                out_dir: out_dir.clone(),
-                sha256: Some(full_sha.clone()),
-                revision: None,
-            },
-            Some(&base_url),
-        )
-        .await?;
-        assert!(report.verified);
-        assert_eq!(report.resumed_from_bytes, 16);
-        assert_eq!(report.bytes_written, full_payload.len() as u64);
-        assert_eq!(std::fs::read(out_dir.join("weights.prism"))?, full_payload);
-        assert!(!out_dir.join("weights.prism.part").exists());
-
-        // Corrupted expected sha256 must delete .part and leave no final file.
-        let out_bad = tmp.path().join("bad");
-        let err = pull_model_file_with_base_url(
-            PullRequest {
-                source: ModelPullSource::ModelScope,
-                repo: "org/repo".to_owned(),
-                file: "weights.prism".to_owned(),
-                out_dir: out_bad.clone(),
-                sha256: Some("f".repeat(64)),
-                revision: None,
-            },
-            Some(&base_url),
-        )
-        .await
-        .err()
-        .ok_or("mismatched sha256 must fail")?;
-        assert!(matches!(err, InferError::InvalidArtifact(_)));
-        assert!(!out_bad.join("weights.prism").exists());
-        assert!(!out_bad.join("weights.prism.part").exists());
-
-        // 416 without sha256 when Content-Range total matches existing_len -> completes cleanly.
-        let out_416_ok = tmp.path().join("r416_ok");
-        std::fs::create_dir_all(&out_416_ok)?;
-        std::fs::write(out_416_ok.join("weights.prism.part"), &full_payload)?;
-        let r416_ok = pull_model_file_with_base_url(
-            PullRequest {
-                source: ModelPullSource::ModelScope,
-                repo: "org/repo".to_owned(),
-                file: "weights.prism".to_owned(),
-                out_dir: out_416_ok.clone(),
-                sha256: None,
-                revision: None,
-            },
-            Some(&base_url),
-        )
-        .await?;
-        assert_eq!(r416_ok.resumed_from_bytes, full_payload.len() as u64);
-        assert_eq!(std::fs::read(out_416_ok.join("weights.prism"))?, full_payload);
-
-        // 416 without sha256 when .part is larger than remote Content-Range -> truncates & re-downloads.
-        let out_416_stale = tmp.path().join("r416_stale");
-        std::fs::create_dir_all(&out_416_stale)?;
-        let mut oversized = full_payload.clone();
-        oversized.extend_from_slice(b"-stale-garbage");
-        std::fs::write(out_416_stale.join("weights.prism.part"), &oversized)?;
-        let r416_stale = pull_model_file_with_base_url(
-            PullRequest {
-                source: ModelPullSource::ModelScope,
-                repo: "org/repo".to_owned(),
-                file: "weights.prism".to_owned(),
-                out_dir: out_416_stale.clone(),
-                sha256: None,
-                revision: None,
-            },
-            Some(&base_url),
-        )
-        .await?;
-        assert_eq!(r416_stale.resumed_from_bytes, 0);
-        assert_eq!(
-            std::fs::read(out_416_stale.join("weights.prism"))?,
-            full_payload
-        );
-
-        server.abort();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn http_pull_206_mismatched_content_range_truncates_and_redownloads()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let full_payload: Vec<u8> = b"abcdefghijklmnopqrstuvwxyz0123456789".to_vec();
-        let full_sha = hex_encode(&Sha256::digest(&full_payload));
-        let payload_clone = full_payload.clone();
-
-        let (base_url, server) = spawn_http_mock(move |path, range| {
-            if path != "/org/repo/resolve/main/model.prism" {
-                return (404, Vec::new(), Vec::new());
-            }
-            if !range.is_empty() {
-                return (
-                    206,
-                    vec![(
-                        "Content-Range".to_owned(),
-                        format!("bytes 0-{}/{}", payload_clone.len() - 1, payload_clone.len()),
-                    )],
-                    payload_clone.clone(),
-                );
-            }
-            (200, Vec::new(), payload_clone.clone())
-        })
-        .await?;
-
-        let tmp = tempfile::tempdir()?;
-        let out_dir = tmp.path().join("mismatch206");
-        std::fs::create_dir_all(&out_dir)?;
-        std::fs::write(out_dir.join("model.prism.part"), &full_payload[..10])?;
-
-        let report = pull_model_file_with_base_url(
-            PullRequest {
-                source: ModelPullSource::HfMirror,
-                repo: "org/repo".to_owned(),
-                file: "model.prism".to_owned(),
-                out_dir: out_dir.clone(),
-                sha256: Some(full_sha),
-                revision: None,
-            },
-            Some(&base_url),
-        )
-        .await?;
-        assert!(report.verified);
-        assert_eq!(report.resumed_from_bytes, 0);
-        assert_eq!(std::fs::read(out_dir.join("model.prism"))?, full_payload);
-
-        server.abort();
-        Ok(())
-    }
-
-    async fn spawn_http_mock_with_headers<F>(
-        handler: F,
-    ) -> std::io::Result<(String, tokio::task::JoinHandle<()>)>
-    where
-        F: Fn(&str, &str, &str) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
-    {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let handler = std::sync::Arc::new(handler);
-        let join = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let handler = std::sync::Arc::clone(&handler);
-                tokio::spawn(async move {
-                    let mut buf = [0_u8; 4096];
-                    let Ok(n) = stream.read(&mut buf).await else {
-                        return;
-                    };
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let mut lines = req.lines();
-                    let first = lines.next().unwrap_or_default();
-                    let path = first.split_whitespace().nth(1).unwrap_or("/");
-                    let mut range_hdr = "";
-                    let mut auth_hdr = "";
-                    for line in lines {
-                        if let Some((k, v)) = line.split_once(':') {
-                            if k.trim().eq_ignore_ascii_case("range") {
-                                range_hdr = v.trim();
-                            } else if k.trim().eq_ignore_ascii_case("authorization") {
-                                auth_hdr = v.trim();
-                            }
-                        }
-                    }
-                    let (status, headers, body) = handler(path, range_hdr, auth_hdr);
-                    let reason = match status {
-                        200 => "OK",
-                        206 => "Partial Content",
-                        401 => "Unauthorized",
-                        416 => "Range Not Satisfiable",
-                        _ => "Not Found",
-                    };
-                    let mut resp = format!(
-                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                        body.len()
-                    );
-                    for (k, v) in headers {
-                        resp.push_str(&format!("{k}: {v}\r\n"));
-                    }
-                    resp.push_str("\r\n");
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    if !body.is_empty() {
-                        let _ = stream.write_all(&body).await;
-                    }
-                });
-            }
-        });
-        Ok((format!("http://{addr}"), join))
-    }
-
-    #[test]
-    fn parse_pull_source_and_huggingface_url_mapping() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(parse_pull_source("huggingface")?, ModelPullSource::HuggingFace);
-        assert_eq!(parse_pull_source("hugging_face")?, ModelPullSource::HuggingFace);
-        assert_eq!(parse_pull_source("hugging-face")?, ModelPullSource::HuggingFace);
-        assert_eq!(parse_pull_source(" HF ")?, ModelPullSource::HuggingFace);
-        assert_eq!(parse_pull_source("modelscope")?, ModelPullSource::ModelScope);
-        assert_eq!(parse_pull_source("hf-mirror")?, ModelPullSource::HfMirror);
-        assert_eq!(parse_pull_source("offline")?, ModelPullSource::OfflineBundle);
-        assert!(matches!(
-            parse_pull_source("unknown-source"),
-            Err(InferError::InvalidRequest(_))
-        ));
-
-        let default_url = build_remote_url(
-            ModelPullSource::HuggingFace,
-            "Qwen/Qwen3-8B-GGUF",
-            "qwen3-8b-q4_k_m.gguf",
-            None,
-            None,
-        )?;
-        assert_eq!(
-            default_url,
-            "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/qwen3-8b-q4_k_m.gguf"
-        );
-
-        let rev_url = build_remote_url(
-            ModelPullSource::HuggingFace,
-            "/Qwen/Qwen3-8B-GGUF/",
-            "subdir/model.prism",
-            Some("v1.0.0"),
-            Some("https://mirror.example.test/"),
-        )?;
-        assert_eq!(
-            rev_url,
-            "https://mirror.example.test/Qwen/Qwen3-8B-GGUF/resolve/v1.0.0/subdir/model.prism"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn http_pull_huggingface_sends_bearer_token_without_leaking_to_report()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let full_payload: Vec<u8> = b"huggingface-private-weight-payload".to_vec();
-        let full_sha = hex_encode(&Sha256::digest(&full_payload));
-        let payload_clone = full_payload.clone();
-        let observed_auths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let observed_auths_srv = std::sync::Arc::clone(&observed_auths);
-
-        let (base_url, server) = spawn_http_mock_with_headers(move |path, range, auth| {
-            if let Ok(mut guard) = observed_auths_srv.lock() {
-                guard.push(auth.to_owned());
-            }
-            if path != "/org/private-model/resolve/main/weights.prism" {
-                return (404, Vec::new(), Vec::new());
-            }
-            if auth != "Bearer hf_secret_token_123" {
-                return (401, Vec::new(), Vec::new());
-            }
-            if !range.is_empty() {
-                return (
-                    416,
-                    vec![(
-                        "Content-Range".to_owned(),
-                        format!("bytes */{}", payload_clone.len()),
-                    )],
-                    Vec::new(),
-                );
-            }
-            (200, Vec::new(), payload_clone.clone())
-        })
-        .await?;
-
-        let tmp = tempfile::tempdir()?;
-        let out_dir = tmp.path().join("hf_ok");
-        let report = pull_model_file_with_options(
-            PullRequest {
-                source: ModelPullSource::HuggingFace,
-                repo: "org/private-model".to_owned(),
-                file: "weights.prism".to_owned(),
-                out_dir: out_dir.clone(),
-                sha256: Some(full_sha.clone()),
-                revision: None,
-            },
-            Some(&base_url),
-            Some("hf_secret_token_123"),
-        )
-        .await?;
-        assert!(report.verified);
-        assert_eq!(report.source, ModelPullSource::HuggingFace);
-        assert_eq!(report.sha256, full_sha);
-        assert_eq!(std::fs::read(out_dir.join("weights.prism"))?, full_payload);
-        let report_debug = format!("{report:?}");
-        assert!(!report_debug.contains("hf_secret_token_123"));
-        let report_json = serde_json::to_string(&report)?;
-        assert!(!report_json.contains("hf_secret_token_123"));
-
-        // Stale .part triggering 416 -> download_full_to_part must also carry Bearer token.
-        let out_retry = tmp.path().join("hf_retry");
-        std::fs::create_dir_all(&out_retry)?;
-        let mut stale = full_payload.clone();
-        stale.extend_from_slice(b"-stale");
-        std::fs::write(out_retry.join("weights.prism.part"), &stale)?;
-        let retry_report = pull_model_file_with_options(
-            PullRequest {
-                source: ModelPullSource::HuggingFace,
-                repo: "org/private-model".to_owned(),
-                file: "weights.prism".to_owned(),
-                out_dir: out_retry.clone(),
-                sha256: None,
-                revision: None,
-            },
-            Some(&base_url),
-            Some("hf_secret_token_123"),
-        )
-        .await?;
-        assert_eq!(retry_report.resumed_from_bytes, 0);
-        assert_eq!(std::fs::read(out_retry.join("weights.prism"))?, full_payload);
-
-        // Blank auth token must NOT emit Authorization header (server returns 401).
-        let out_unauth = tmp.path().join("hf_unauth");
-        let unauth_err = pull_model_file_with_options(
-            PullRequest {
-                source: ModelPullSource::HuggingFace,
-                repo: "org/private-model".to_owned(),
-                file: "weights.prism".to_owned(),
-                out_dir: out_unauth,
-                sha256: None,
-                revision: None,
-            },
-            Some(&base_url),
-            Some("   "),
-        )
-        .await
-        .err()
-        .ok_or("missing auth token must trigger 401")?;
-        assert!(matches!(unauth_err, InferError::InvalidArtifact(_)));
-
-        let auths = observed_auths
-            .lock()
-            .map_err(|_| "mutex poisoned")?
-            .clone();
-        assert_eq!(
-            auths,
-            vec![
-                "Bearer hf_secret_token_123",
-                "Bearer hf_secret_token_123",
-                "Bearer hf_secret_token_123",
-                "",
-            ]
-        );
-
-        // Invalid header chars in pull_model_file_with_auth must fail fast without leaking token.
-        let bad_token_err = pull_model_file_with_auth(
-            PullRequest {
-                source: ModelPullSource::HuggingFace,
-                repo: "org/private-model".to_owned(),
-                file: "weights.prism".to_owned(),
-                out_dir: tmp.path().join("hf_bad_hdr"),
-                sha256: None,
-                revision: None,
-            },
-            Some("bad\ntoken"),
-        )
-        .await
-        .err()
-        .ok_or("newline in token must fail")?;
-        assert!(matches!(bad_token_err, InferError::InvalidRequest(_)));
-        assert!(!bad_token_err.to_string().contains("bad\ntoken"));
-
-        server.abort();
-        Ok(())
-    }
-}
+mod tests;
+#[cfg(test)]
+mod tests_resume;
+#[cfg(test)]
+mod tests_repo;

@@ -1,5 +1,7 @@
 //! Pure monochrome B&W ANSI styling, tabular layout, and JSON output helpers for `prism` CLI.
 
+use std::path::Path;
+
 use prism_protocol::EngineRuntimeStatus;
 use serde::Serialize;
 
@@ -191,6 +193,104 @@ pub fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Walks up `path` until an existing filesystem path is found.
+#[must_use]
+pub fn nearest_existing_ancestor(path: &Path) -> Option<std::path::PathBuf> {
+    let mut cur = if path.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        path
+    };
+    loop {
+        if cur.exists() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+}
+
+/// Parses POSIX `df -k -P` stdout into `(available_bytes, total_bytes)`.
+#[must_use]
+pub fn parse_df_k_posix_output(raw: &str) -> Option<(u64, u64)> {
+    let line = raw.lines().rev().find(|l| !l.trim().is_empty())?;
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    let pct_idx = cols.iter().position(|c| c.ends_with('%'))?;
+    if pct_idx < 3 {
+        return None;
+    }
+    let avail_kib = cols[pct_idx - 1].parse::<u64>().ok()?;
+    let total_kib = cols[pct_idx - 3].parse::<u64>().ok()?;
+    Some((avail_kib.saturating_mul(1024), total_kib.saturating_mul(1024)))
+}
+
+/// Probes `(available_bytes, total_bytes)` for the filesystem hosting `path` without `unsafe`.
+#[must_use]
+pub fn sample_disk_space_bytes(path: &Path) -> Option<(u64, u64)> {
+    let target = nearest_existing_ancestor(path)?;
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("df")
+            .args(["-k", "-P"])
+            .arg(&target)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        parse_df_k_posix_output(&text)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target;
+        None
+    }
+}
+
+/// Samples current process resident set size (peak when available on Linux) in bytes without `unsafe`.
+#[must_use]
+pub fn sample_process_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        let mut vm_rss = None;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:")
+                && let Some(kib) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+            {
+                return Some(kib.saturating_mul(1024));
+            }
+            if let Some(rest) = line.strip_prefix("VmRSS:")
+                && let Some(kib) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+            {
+                vm_rss = Some(kib.saturating_mul(1024));
+            }
+        }
+        if vm_rss.is_some() {
+            return vm_rss;
+        }
+    }
+    #[cfg(unix)]
+    {
+        let pid = std::process::id().to_string();
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let kib = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        Some(kib.saturating_mul(1024))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Formats an actionable guidance message when a daemon is not listening at `host`.
 #[must_use]
 pub fn daemon_unreachable_message(host: &str, detail: &str) -> String {
@@ -241,5 +341,24 @@ mod tests {
         );
         assert!(out.contains("alpha"));
         assert!(out.contains("42"));
+    }
+
+    #[test]
+    fn disk_and_rss_probes_parse_and_sample_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+        let df_sample = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                         /dev/disk3s1 488245288 100000000 388245288 21% /\n";
+        assert_eq!(
+            parse_df_k_posix_output(df_sample),
+            Some((388_245_288 * 1024, 488_245_288 * 1024))
+        );
+        let tmp = tempfile::tempdir()?;
+        let missing_child = tmp.path().join("nested").join("not_created_yet");
+        assert_eq!(nearest_existing_ancestor(&missing_child), Some(tmp.path().to_path_buf()));
+        #[cfg(unix)]
+        {
+            assert!(sample_disk_space_bytes(tmp.path()).is_some());
+            assert!(sample_process_rss_bytes().is_some_and(|b| b > 0));
+        }
+        Ok(())
     }
 }

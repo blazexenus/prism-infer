@@ -13,13 +13,14 @@ static inline uint32_t effective_mlp_act_kind(PrismMetalModelConfig c) {
 
 #import "metal_runtime_moe_gather.h"
 
-static inline void encode_moe_experts_token(
+static inline void encode_moe_experts_token_at_off(
     id<MTLComputeCommandEncoder> enc,
     PrismMetalGraphModel* m,
     PrismMetalLayerBuffers* lb,
     id<MTLBuffer> in_buf,
     NSUInteger in_off,
-    id<MTLBuffer> out_buf
+    id<MTLBuffer> out_buf,
+    NSUInteger out_off
 ) {
     PrismMetalModelConfig c = m.cfg;
     uint32_t h = c.hidden_size;
@@ -90,7 +91,7 @@ static inline void encode_moe_experts_token(
     [enc setBuffer:(lb.moeDownS ?: m.dummyBias) offset:0 atIndex:2];
     [enc setBuffer:m.bufMoeTopIdx offset:0 atIndex:3];
     [enc setBuffer:m.bufMoeTopW offset:0 atIndex:4];
-    [enc setBuffer:out_buf offset:0 atIndex:5];
+    [enc setBuffer:out_buf offset:out_off atIndex:5];
     [enc setBytes:&dn_p length:sizeof(dn_p) atIndex:6];
     if (!dn_legacy) {
         uint32_t has_db = lb.moeDownBias ? 1u : 0u;
@@ -101,6 +102,17 @@ static inline void encode_moe_experts_token(
     uint32_t dn_rows = dn_legacy ? 8u : 4u;
     [enc dispatchThreadgroups:MTLSizeMake((h + dn_rows - 1u) / dn_rows, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static inline void encode_moe_experts_token(
+    id<MTLComputeCommandEncoder> enc,
+    PrismMetalGraphModel* m,
+    PrismMetalLayerBuffers* lb,
+    id<MTLBuffer> in_buf,
+    NSUInteger in_off,
+    id<MTLBuffer> out_buf
+) {
+    encode_moe_experts_token_at_off(enc, m, lb, in_buf, in_off, out_buf, 0u);
 }
 
 static inline void encode_add_router_linear_bias(
@@ -299,7 +311,8 @@ static inline int encode_layer_mlp_and_moe(
 
     int has_phase2c_bias = (lb.moeRouterLinearBias != nil || lb.moeGateBias != nil ||
         lb.moeUpBias != nil || lb.moeDownBias != nil || lb.moeInterleavedGateUp != 0u);
-    int can_grouped_moe = has_moe && (lb.moeExternalTiered == 0u) && !has_phase2c_bias &&
+    int can_grouped_moe = has_moe && (c.moe_num_experts <= 256u) &&
+        (lb.moeExternalTiered == 0u) && !has_phase2c_bias &&
         can_encode_grouped_moe(m, lb, batch_size, has_dense, is_gemma4_moe);
     uint32_t eff_act = effective_mlp_act_kind(c);
 

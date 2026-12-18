@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use prism_protocol::{
-    AccelBackend, ApiKeyRole, EnterpriseConfig, HardwareConfig, ModelSpec, ModelTaskKind,
-    QuantizationMode, ResidencyMode, RunMode, ServerConfig, WorkerIsolation,
+    AccelBackend, ApiKeyRole, CacheConfig, EnterpriseConfig, HardwareConfig, ModelSpec,
+    ModelTaskKind, QuantizationMode, ResidencyMode, RunMode, ServerConfig, WorkerIsolation,
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +46,8 @@ pub struct EngineConfigDoc {
     pub models: ModelsSection,
     #[serde(default)]
     pub enterprise: EnterpriseConfig,
+    #[serde(default)]
+    pub cache: CacheConfig,
 }
 
 /// Normalized TOML configuration parse result retaining whether `hardware.hal_plugin_dir` was explicitly set.
@@ -56,6 +58,7 @@ pub struct ParsedEngineToml {
     pub explicit_hal_plugin_dir: Option<PathBuf>,
     pub models: Vec<ModelSpec>,
     pub enterprise: EnterpriseConfig,
+    pub cache: CacheConfig,
 }
 
 /// Raw CLI overrides passed to `prism serve`.
@@ -74,6 +77,7 @@ pub struct ServeCliArgs {
     pub prism_cache_dir: Option<PathBuf>,
     pub prism_max_disk_gb: Option<u64>,
     pub mode: Option<String>,
+    pub cors_origins: Vec<String>,
 }
 
 /// Merged runtime serving plan produced by combining `engine.toml` and CLI flags.
@@ -86,6 +90,7 @@ pub struct ResolvedServePlan {
     pub run_mode: RunMode,
     pub models: Vec<(ModelSpec, Option<PathBuf>)>,
     pub enterprise: EnterpriseConfig,
+    pub cache: CacheConfig,
 }
 
 /// Sanitized model entry summary for `check-config` diagnostics.
@@ -129,6 +134,7 @@ pub struct ConfigCheckReport {
     pub spillover_enabled: bool,
     pub spillover_base_url_configured: bool,
     pub spillover_api_key_env_configured: bool,
+    pub cache: CacheConfig,
     pub api_keys: Vec<SanitizedApiKeySummary>,
     pub models: Vec<ConfigModelSummary>,
 }

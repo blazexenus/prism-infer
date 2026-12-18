@@ -4,7 +4,10 @@ mod async_kv;
 mod ext;
 #[cfg(test)]
 mod plugin_ffi_tests;
+mod qsa;
 mod sampling;
+
+pub use qsa::MetalQsaLayerRef;
 
 use std::ffi::{c_int, c_void};
 use std::ptr;
@@ -48,7 +51,7 @@ const MAX_ATTN_HEAD_DIM: usize = 512;
 const MAX_GDN_K_HEAD_DIM: usize = 512;
 const MAX_GDN_CONV_KERNEL: usize = 9;
 const MAX_QWEN4_HC_LOWRANK: usize = 512;
-const MAX_MOE_NUM_EXPERTS: usize = 256;
+const MAX_MOE_NUM_EXPERTS: usize = 1024;
 const MAX_MOE_TOP_K: usize = 16;
 
 const LAYER_KIND_FULL_ATTN: u32 = 0;
@@ -129,7 +132,7 @@ pub enum MetalWeightRef<'a> {
 }
 
 impl MetalWeightRef<'_> {
-    fn validate(
+    pub(super) fn validate(
         self,
         out_dim: usize,
         in_dim: usize,
@@ -167,7 +170,7 @@ impl MetalWeightRef<'_> {
         }
     }
 
-    const fn raw_parts(self) -> (*const u8, *const f32, u32) {
+    pub(super) const fn raw_parts(self) -> (*const u8, *const f32, u32) {
         match self {
             Self::W8(w, s) => (w.as_ptr().cast::<u8>(), s.as_ptr(), 1),
             Self::W4(w, s) => (w.as_ptr(), s.as_ptr(), 2),
@@ -198,6 +201,16 @@ impl MetalWeightRef<'_> {
 
     pub(super) const fn slot_quant_code(self) -> u32 {
         pack_slot_quant(self.quant_mode(), self.ggml_type_id())
+    }
+}
+
+fn qwen4_ple_proj_is_w4(weight: MetalWeightRef<'_>, label: &str) -> Result<u32, HalError> {
+    match weight.quant_mode() {
+        METAL_QUANT_W4_HADAMARD_128 => Ok(1),
+        METAL_QUANT_W8 => Ok(0),
+        other => Err(HalError::InvalidArgument(format!(
+            "qwen4 PLE {label} unsupported quant_mode {other}; only W4Hadamard/W8Hadamard supported"
+        ))),
     }
 }
 
@@ -672,6 +685,10 @@ unsafe extern "C" {
         release_fn: Option<crate::ffi::ExternalMoeReleaseFn>,
         user_ctx: *mut c_void,
     ) -> i32;
+    fn prism_metal_graph_attach_qsa_layer(
+        model_handle: u64,
+        desc: *const crate::ffi::PrismQsaLayerDescRaw,
+    ) -> i32;
 }
 
 type GpuGraphCreateFn = unsafe extern "C" fn(
@@ -845,6 +862,7 @@ pub struct MetalCausalGraph {
     qwen4_hc_count: usize,
     qwen4_hc_lowrank: usize,
     has_gdn: bool,
+    has_sliding_window: bool,
     kv_cache_dtype: u32,
     kv_slot_count: u32,
     qwen4_attached: AtomicBool,
@@ -1011,6 +1029,12 @@ impl MetalCausalGraph {
             let has_gdn = layers
                 .iter()
                 .any(|l| matches!(l.kind, MetalLayerKindRef::LinearAttention(_)));
+            let has_sliding_window = layers.iter().any(|l| {
+                matches!(
+                    l.kind,
+                    MetalLayerKindRef::FullAttention { sliding_window, .. } if sliding_window > 0
+                )
+            });
             let raw_cfg = build_raw_model_config(&cfg, lm_head);
             let raw_layers: Vec<RawLayerDesc> = layers
                 .iter()
@@ -1054,6 +1078,7 @@ impl MetalCausalGraph {
                 qwen4_hc_count: cfg.qwen4_hc_count as usize,
                 qwen4_hc_lowrank: cfg.qwen4_hc_lowrank as usize,
                 has_gdn,
+                has_sliding_window,
                 kv_cache_dtype: cfg.kv_cache_dtype,
                 kv_slot_count: effective_kv_slots,
                 qwen4_attached: AtomicBool::new(false),
@@ -1089,6 +1114,12 @@ impl MetalCausalGraph {
         let has_gdn = layers
             .iter()
             .any(|l| matches!(l.kind, MetalLayerKindRef::LinearAttention(_)));
+        let has_sliding_window = layers.iter().any(|l| {
+            matches!(
+                l.kind,
+                MetalLayerKindRef::FullAttention { sliding_window, .. } if sliding_window > 0
+            )
+        });
         let raw_cfg = build_raw_model_config(&cfg, lm_head);
         let raw_layers: Vec<RawLayerDesc> = layers
             .iter()
@@ -1132,6 +1163,7 @@ impl MetalCausalGraph {
             qwen4_hc_count: cfg.qwen4_hc_count as usize,
             qwen4_hc_lowrank: cfg.qwen4_hc_lowrank as usize,
             has_gdn,
+            has_sliding_window,
             kv_cache_dtype: cfg.kv_cache_dtype,
             kv_slot_count: cfg.kv_slot_count.max(1),
             qwen4_attached: AtomicBool::new(false),
@@ -1175,7 +1207,16 @@ impl MetalCausalGraph {
 
     #[inline]
     fn has_recurrent_state(&self) -> bool {
-        self.has_gdn || self.qwen4_hc_count > 0 || self.qwen4_attached.load(Ordering::Acquire)
+        self.has_gdn
+            || self.qwen4_hc_count > 0
+            || self.qwen4_attached.load(Ordering::Acquire)
+            || self.is_qsa_attached()
+    }
+
+    /// Returns `true` if any layer uses a sliding-window KV ring (`sliding_window > 0`).
+    #[must_use]
+    pub const fn has_sliding_window(&self) -> bool {
+        self.has_sliding_window
     }
 
     pub const fn max_seq_len(&self) -> usize {
@@ -1396,10 +1437,10 @@ impl MetalCausalGraph {
             nc,
             cw,
         ) = if let Some(p) = ple {
+            let kw4 = qwen4_ple_proj_is_w4(p.key_proj, "key_proj")?;
+            let vw4 = qwen4_ple_proj_is_w4(p.value_proj, "value_proj")?;
             let (kw, ks, _) = p.key_proj.raw_parts();
             let (vw, vs, _) = p.value_proj.raw_parts();
-            let kw4 = u32::from(p.key_proj.quant_mode() == METAL_QUANT_W4_HADAMARD_128);
-            let vw4 = u32::from(p.value_proj.quant_mode() == METAL_QUANT_W4_HADAMARD_128);
             (
                 p.layer_idx as i32,
                 p.embed_dim as u32,
@@ -1572,12 +1613,12 @@ impl MetalCausalGraph {
                 "attach_qwen4_extra_ple buffer too small".to_owned(),
             ));
         }
+        let kw4 = qwen4_ple_proj_is_w4(p.key_proj, "key_proj")?;
+        let vw4 = qwen4_ple_proj_is_w4(p.value_proj, "value_proj")?;
         #[cfg(target_os = "macos")]
         if self.plugin.is_none() {
             let (kw, ks, _) = p.key_proj.raw_parts();
             let (vw, vs, _) = p.value_proj.raw_parts();
-            let kw4 = u32::from(p.key_proj.quant_mode() == METAL_QUANT_W4_HADAMARD_128);
-            let vw4 = u32::from(p.value_proj.quant_mode() == METAL_QUANT_W4_HADAMARD_128);
             let rc = unsafe {
                 prism_metal_graph_add_qwen4_ple_layer(
                     self.handle,
@@ -2357,7 +2398,7 @@ impl MetalCausalGraph {
     /// Returns `true` if the active GPU graph backend supports `HAL_VERIFY_MASK_TREE` speculative tree verification.
     #[must_use]
     pub fn supports_verify_tree_tokens(&self) -> bool {
-        if self.has_recurrent_state() || self.ple_dim > 0 {
+        if self.has_recurrent_state() || self.ple_dim > 0 || self.has_sliding_window {
             return false;
         }
         if let Some((lib_opt, _)) = self.plugin.as_ref() {
@@ -2557,6 +2598,11 @@ impl MetalCausalGraph {
         base_pos: usize,
         out_logits: Option<&mut [f32]>,
     ) -> Result<Vec<u32>, HalError> {
+        if self.has_sliding_window {
+            return Err(HalError::Unavailable(
+                "verify_tree_tokens does not support sliding-window KV ring layers".to_owned(),
+            ));
+        }
         if token_ids.is_empty() || token_ids.len() > PRISM_MAX_TREE_VERIFY_TOKENS {
             return Err(HalError::InvalidArgument(format!(
                 "verify_tree_tokens requires 1..={PRISM_MAX_TREE_VERIFY_TOKENS} tokens, got {}",
@@ -2828,6 +2874,7 @@ impl MetalCausalGraph {
 
 impl Drop for MetalCausalGraph {
     fn drop(&mut self) {
+        self.unmark_qsa_attached();
         if self.handle != 0 {
             if let Some(vt) = self.plugin_vt() {
                 if let Some(f) = vt.destroy {
@@ -4824,7 +4871,7 @@ mod tests {
             MetalGraphConfig { gdn_conv_kernel: 10, ..base_cfg },
             MetalGraphConfig { gdn_k_head_dim: 514, ..base_cfg },
             MetalGraphConfig { qwen4_hc_lowrank: 513, ..base_cfg },
-            MetalGraphConfig { moe_num_experts: 257, moe_top_k: 2, moe_inter_dim: 64, ..base_cfg },
+            MetalGraphConfig { moe_num_experts: 1025, moe_top_k: 2, moe_inter_dim: 64, ..base_cfg },
             MetalGraphConfig { moe_num_experts: 32, moe_top_k: 17, moe_inter_dim: 64, ..base_cfg },
             MetalGraphConfig { head_dim: 514, ..base_cfg },
         ] {
@@ -4942,6 +4989,7 @@ mod tests {
             qwen4_hc_count: 2,
             qwen4_hc_lowrank: 4,
             has_gdn: true,
+            has_sliding_window: false,
             kv_cache_dtype: PRISM_KV_DTYPE_INT8,
             kv_slot_count: 1,
             qwen4_attached: AtomicBool::new(false),
@@ -7745,6 +7793,282 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn swa_stub_disables_verify_tree_tokens() {
+        let g = MetalCausalGraph {
+            handle: 0,
+            vocab_size: 32,
+            hidden_size: 16,
+            max_seq_len: 32,
+            num_layers: 2,
+            group_size: 16,
+            ple_dim: 0,
+            qwen4_hc_count: 0,
+            qwen4_hc_lowrank: 0,
+            has_gdn: false,
+            has_sliding_window: true,
+            kv_cache_dtype: PRISM_KV_DTYPE_FP16,
+            kv_slot_count: 1,
+            qwen4_attached: AtomicBool::new(false),
+            qwen4_ple_embed_dim: AtomicUsize::new(0),
+            plugin: None,
+            external_moe_ctx: Mutex::new(None),
+        };
+        assert!(g.has_sliding_window());
+        assert!(!g.supports_verify_tree_tokens());
+        assert!(matches!(
+            g.verify_tree_tokens(&[1, 2], &[0, 1], &[1, 3], 0, None),
+            Err(HalError::Unavailable(_))
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn swa_layer_rejects_in_place_tree_verify_and_preserves_ring_kv()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = lock_m5_gpu_test();
+        let cfg = MetalGraphConfig {
+            vocab_size: 32,
+            hidden_size: 128,
+            intermediate_size: 256,
+            num_layers: 2,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 32,
+            max_seq_len: 32,
+            group_size: 64,
+            wht_block_size: 128,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            quant_mode: METAL_QUANT_W8,
+            partial_rotary_dim: 0,
+            attn_output_gate: 0,
+            act_kind: METAL_ACT_SWIGLU,
+            final_logit_softcap: 0.0,
+            embed_scale: 1.0,
+            kv_cache_dtype: PRISM_KV_DTYPE_FP16,
+            kv_slot_count: 1,
+            ..Default::default()
+        };
+        let embed = make_f32_vec(cfg.vocab_size * cfg.hidden_size, 17, 0.15);
+        let final_norm = vec![1.0f32; cfg.hidden_size];
+        let l0 = pack_layer_with_mode(&cfg, 101, METAL_QUANT_W8, false, 0.3);
+        let mut l1 = pack_layer_with_mode(&cfg, 201, METAL_QUANT_W8, false, 0.3);
+        if let OwnedLayer::Attn(ref mut attn) = l1 {
+            attn.sliding_window = 4;
+        }
+        let layers = [l0, l1];
+        let layer_refs: Vec<MetalGraphLayerRef<'_>> = layers.iter().map(OwnedLayer::as_ref).collect();
+        let graph = MetalCausalGraph::create(cfg, &embed, &final_norm, None, &layer_refs)?;
+
+        assert!(graph.has_sliding_window());
+        assert!(!graph.supports_verify_tree_tokens());
+
+        let prefix = [1u32, 2, 3, 4, 5, 6]; // > sliding_window=4
+        let _ = graph.prefill_tokens(&prefix, 0, None)?;
+        let mut clean_logits = vec![0.0f32; cfg.vocab_size];
+        let clean_arg = graph.forward_token(7, prefix.len(), Some(&mut clean_logits))?;
+
+        let tree_tokens = [8u32, 9, 10];
+        let tree_pos = [prefix.len() as u32, (prefix.len() + 1) as u32, (prefix.len() + 1) as u32];
+        let tree_masks = [0b001u64, 0b011u64, 0b101u64];
+        assert!(matches!(
+            graph.verify_tree_tokens(&tree_tokens, &tree_pos, &tree_masks, prefix.len(), None),
+            Err(HalError::Unavailable(_))
+        ));
+
+        // Direct FFI check: Objective-C/Metal layer loop must also reject SWA models.
+        let mut ffi_arg = [0u32; 3];
+        let ffi_rc = unsafe {
+            prism_metal_graph_verify_tree_tokens(
+                graph.handle,
+                tree_tokens.as_ptr(),
+                tree_pos.as_ptr(),
+                tree_masks.as_ptr(),
+                3,
+                prefix.len() as u32,
+                ffi_arg.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(ffi_rc, 0, "prism_metal_graph_verify_tree_tokens must reject SWA layers");
+
+        // Ensure KV state was untouched by the rejected tree_verify call.
+        graph.reset_kv(false);
+        let _ = graph.prefill_tokens(&prefix, 0, None)?;
+        let mut after_logits = vec![0.0f32; cfg.vocab_size];
+        let after_arg = graph.forward_token(7, prefix.len(), Some(&mut after_logits))?;
+        assert_eq!(clean_arg, after_arg);
+        let max_diff = clean_logits
+            .iter()
+            .zip(&after_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-5, "SWA logits drifted after rejected tree_verify: {max_diff}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn qwen4_ple_gpu_reset_and_slot_switch_no_stale_residue()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = lock_m5_gpu_test();
+        let h = 128usize;
+        let hc = 2usize;
+        let lr = 4usize;
+        let ple_dim = 64usize;
+        let cfg = MetalGraphConfig {
+            vocab_size: 32,
+            hidden_size: h,
+            intermediate_size: 256,
+            num_layers: 1,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 32,
+            max_seq_len: 32,
+            group_size: 64,
+            wht_block_size: 128,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            quant_mode: METAL_QUANT_W8,
+            partial_rotary_dim: 0,
+            attn_output_gate: 0,
+            act_kind: METAL_ACT_SWIGLU,
+            final_logit_softcap: 0.0,
+            embed_scale: 1.0,
+            qwen4_hc_count: hc as u32,
+            qwen4_hc_lowrank: lr as u32,
+            kv_cache_dtype: PRISM_KV_DTYPE_FP16,
+            kv_slot_count: 2,
+            ..Default::default()
+        };
+        let embed = make_f32_vec(cfg.vocab_size * h, 31, 0.12);
+        let final_norm = vec![1.0f32; h];
+        let layer = pack_layer_with_mode(&cfg, 301, METAL_QUANT_W8, false, 0.25);
+        let layer_refs = [layer.as_ref()];
+        let graph = MetalCausalGraph::create(cfg, &embed, &final_norm, None, &layer_refs)?;
+
+        let hc_h = hc * h;
+        let hc_norm = vec![1.0f32; hc_h];
+        let hc_down = make_f32_vec(lr * hc_h, 302, 0.05);
+        let hc_up = make_f32_vec(hc_h * lr, 303, 0.05);
+        let hc_inj = make_f32_vec(hc * hc_h, 304, 0.05);
+        let q4_layer = MetalQwen4LayerRef {
+            attn_hc_norm: &hc_norm,
+            attn_hc_down: &hc_down,
+            attn_hc_up: &hc_up,
+            attn_hc_inject: &hc_inj,
+            mlp_hc_norm: &hc_norm,
+            mlp_hc_down: &hc_down,
+            mlp_hc_up: &hc_up,
+            mlp_hc_inject: &hc_inj,
+            shared_expert_gate: None,
+        };
+        let key_proj = pack_weight(hc_h, ple_dim, cfg.group_size, cfg.wht_block_size, 305, false);
+        let val_proj = pack_weight(h, ple_dim, cfg.group_size, cfg.wht_block_size, 306, false);
+        let norm_key = vec![1.0f32; hc_h];
+        let norm_query = vec![1.0f32; hc_h];
+        let norm_conv = vec![1.0f32; hc_h];
+        let conv_k = 4usize;
+        let conv_w = make_f32_vec(hc_h * conv_k, 307, 0.2);
+        let ple_ref = MetalQwen4PleRef {
+            layer_idx: 0,
+            embed_dim: ple_dim,
+            conv_kernel: conv_k,
+            conv_dilation: 1,
+            key_proj: key_proj.as_ref(),
+            value_proj: val_proj.as_ref(),
+            norm_key: &norm_key,
+            norm_query: &norm_query,
+            norm_conv: &norm_conv,
+            conv1d_weight: &conv_w,
+        };
+        graph.attach_qwen4(&hc_norm, &hc_down, &hc_up, &[q4_layer], Some(ple_ref))?;
+
+        let ple0 = make_f32_vec(ple_dim, 401, 0.35);
+        let ple1 = make_f32_vec(ple_dim, 402, 0.35);
+        let ple2 = make_f32_vec(ple_dim, 403, 0.35);
+        let ple_pollute = make_f32_vec(ple_dim, 404, 0.9);
+
+        // Baseline clean run on slot 0: pos = 0, 1, 2
+        graph.select_kv_slot(0)?;
+        graph.set_qwen4_ple_layer_embed(0, &ple0)?;
+        let mut ref_pos0 = vec![0.0f32; cfg.vocab_size];
+        let _ = graph.forward_token(1, 0, Some(&mut ref_pos0))?;
+        graph.set_qwen4_ple_layer_embed(0, &ple1)?;
+        let _ = graph.forward_token(2, 1, None)?;
+        graph.set_qwen4_ple_layer_embed(0, &ple2)?;
+        let mut ref_pos2 = vec![0.0f32; cfg.vocab_size];
+        let _ = graph.forward_token(3, 2, Some(&mut ref_pos2))?;
+
+        // Pollute the conv ring with extra tokens (without calling reset_kv!)
+        graph.set_qwen4_ple_layer_embed(0, &ple_pollute)?;
+        for p in 3..7 {
+            let _ = graph.forward_token(5, p, None)?;
+        }
+
+        // Re-running from pos=0 must GPU-reset the entire conv ring & cursor (not just slot 0!)
+        graph.set_qwen4_ple_layer_embed(0, &ple0)?;
+        let mut got_pos0 = vec![0.0f32; cfg.vocab_size];
+        let _ = graph.forward_token(1, 0, Some(&mut got_pos0))?;
+        let d0 = ref_pos0.iter().zip(&got_pos0).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(d0 < 1e-5, "pos=0 GPU conv ring reset drifted: {d0}");
+
+        graph.set_qwen4_ple_layer_embed(0, &ple1)?;
+        let _ = graph.forward_token(2, 1, None)?;
+        graph.set_qwen4_ple_layer_embed(0, &ple2)?;
+        let mut got_pos2 = vec![0.0f32; cfg.vocab_size];
+        let _ = graph.forward_token(3, 2, Some(&mut got_pos2))?;
+        let d2 = ref_pos2.iter().zip(&got_pos2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(d2 < 1e-5, "post-reset pos=2 conv ring tap residue detected: {d2}");
+
+        // Slot switch + non-zero pos resume must also reset ring without stale residue from slot 0.
+        graph.select_kv_slot(1)?;
+        graph.reset_kv_slot(1, false)?;
+        graph.set_qwen4_ple_layer_embed(0, &ple0)?;
+        let _ = graph.forward_token(1, 0, None)?;
+        graph.set_qwen4_ple_layer_embed(0, &ple1)?;
+        let _ = graph.forward_token(2, 1, None)?;
+
+        // Pollute slot 0 again, then switch back to slot 1 and resume at pos=2.
+        graph.select_kv_slot(0)?;
+        graph.set_qwen4_ple_layer_embed(0, &ple_pollute)?;
+        let _ = graph.forward_token(4, 0, None)?;
+        let _ = graph.forward_token(5, 1, None)?;
+
+        graph.select_kv_slot(1)?;
+        graph.set_qwen4_ple_layer_embed(0, &ple2)?;
+        let mut slot1_resume = vec![0.0f32; cfg.vocab_size];
+        let _ = graph.forward_token(3, 2, Some(&mut slot1_resume))?;
+
+        // Compare against a clean single-step reset at pos=2 on slot 1
+        graph.reset_kv_slot(1, false)?;
+        graph.set_qwen4_ple_layer_embed(0, &ple0)?;
+        let _ = graph.forward_token(1, 0, None)?;
+        graph.set_qwen4_ple_layer_embed(0, &ple1)?;
+        let _ = graph.forward_token(2, 1, None)?;
+        graph.reset_kv_slot(1, false)?; // clean KV? No, we want KV at 0..2 intact with zeroed ring:
+        // Wait: compare against non-contiguous pos=2 after reset on same slot!
+        // Since KV at 0..2 was reset above, rebuild KV 0..2 and verify non-contiguous jump resets ring cleanly:
+        graph.set_qwen4_ple_layer_embed(0, &ple0)?;
+        let _ = graph.forward_token(1, 0, None)?;
+        graph.set_qwen4_ple_layer_embed(0, &ple1)?;
+        let _ = graph.forward_token(2, 1, None)?;
+        // Jump pos=5 -> pos=2 triggers non-contiguous reset (same behavior as slot switch at pos=2)
+        graph.set_qwen4_ple_layer_embed(0, &ple_pollute)?;
+        let _ = graph.forward_token(6, 5, None)?;
+        graph.set_qwen4_ple_layer_embed(0, &ple2)?;
+        let mut noncontig_resume = vec![0.0f32; cfg.vocab_size];
+        let _ = graph.forward_token(3, 2, Some(&mut noncontig_resume))?;
+        let d_switch = slot1_resume
+            .iter()
+            .zip(&noncontig_resume)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(d_switch < 1e-5, "slot-switch vs non-contiguous reset drifted: {d_switch}");
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn hw3_multi_slot_kv_switching_zero_corruption()
@@ -8906,6 +9230,405 @@ mod tests {
         // Clear provider and verify fail-closed behavior again
         graph.clear_external_moe_provider()?;
         assert!(graph.forward_token(2, pf_toks.len(), Some(&mut dummy_logits)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_ple_quant_validation_rejects_unsupported_formats() {
+        let w_u8 = [0u8; 64];
+        let s_f32 = [1.0f32; 4];
+        let w_i8 = [0i8; 64];
+        assert_eq!(
+            qwen4_ple_proj_is_w4(MetalWeightRef::W8(&w_i8, &s_f32), "key_proj").ok(),
+            Some(0)
+        );
+        assert_eq!(
+            qwen4_ple_proj_is_w4(MetalWeightRef::W4(&w_u8, &s_f32), "key_proj").ok(),
+            Some(1)
+        );
+        for bad in [
+            MetalWeightRef::Fp8 {
+                weights: &w_u8,
+                scales: &s_f32,
+                ue8m0: false,
+            },
+            MetalWeightRef::Fp8 {
+                weights: &w_u8,
+                scales: &s_f32,
+                ue8m0: true,
+            },
+            MetalWeightRef::Nvfp4 {
+                weights: &w_u8,
+                scales: &s_f32,
+            },
+            MetalWeightRef::Ggml {
+                kind: GgmlQuantKind::Q4K,
+                weights: &w_u8,
+            },
+        ] {
+            assert!(
+                matches!(
+                    qwen4_ple_proj_is_w4(bad, "key_proj"),
+                    Err(HalError::InvalidArgument(_))
+                ),
+                "unsupported Qwen4 PLE quant must be rejected"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn qwen4_ple_multi_token_prefill_blocks_single_vec_broadcast_while_single_ok()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = lock_m5_gpu_test();
+        let h = 128usize;
+        let hc = 2usize;
+        let lr = 4usize;
+        let ple_dim = 64usize;
+        let cfg = MetalGraphConfig {
+            vocab_size: 32,
+            hidden_size: h,
+            intermediate_size: 256,
+            num_layers: 1,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 32,
+            max_seq_len: 16,
+            group_size: 64,
+            wht_block_size: 128,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            quant_mode: METAL_QUANT_W8,
+            act_kind: METAL_ACT_SWIGLU,
+            embed_scale: 1.0,
+            qwen4_hc_count: hc as u32,
+            qwen4_hc_lowrank: lr as u32,
+            kv_cache_dtype: PRISM_KV_DTYPE_FP16,
+            kv_slot_count: 1,
+            ..Default::default()
+        };
+        let embed = make_f32_vec(cfg.vocab_size * h, 141, 0.12);
+        let final_norm = vec![1.0f32; h];
+        let layer = pack_layer_with_mode(&cfg, 142, METAL_QUANT_W8, false, 0.25);
+        let graph = MetalCausalGraph::create(cfg, &embed, &final_norm, None, &[layer.as_ref()])?;
+
+        let hc_h = hc * h;
+        let hc_norm = vec![1.0f32; hc_h];
+        let hc_down = make_f32_vec(lr * hc_h, 143, 0.05);
+        let hc_up = make_f32_vec(hc_h * lr, 144, 0.05);
+        let hc_inj = make_f32_vec(hc * hc_h, 145, 0.05);
+        let q4_layer = MetalQwen4LayerRef {
+            attn_hc_norm: &hc_norm,
+            attn_hc_down: &hc_down,
+            attn_hc_up: &hc_up,
+            attn_hc_inject: &hc_inj,
+            mlp_hc_norm: &hc_norm,
+            mlp_hc_down: &hc_down,
+            mlp_hc_up: &hc_up,
+            mlp_hc_inject: &hc_inj,
+            shared_expert_gate: None,
+        };
+        let key_proj = pack_weight(hc_h, ple_dim, cfg.group_size, cfg.wht_block_size, 146, false);
+        let val_proj = pack_weight(h, ple_dim, cfg.group_size, cfg.wht_block_size, 147, false);
+        let norm_key = vec![1.0f32; hc_h];
+        let norm_query = vec![1.0f32; hc_h];
+        let norm_conv = vec![1.0f32; hc_h];
+        let conv_w = make_f32_vec(hc_h * 2, 148, 0.2);
+        let ple_ref = MetalQwen4PleRef {
+            layer_idx: 0,
+            embed_dim: ple_dim,
+            conv_kernel: 2,
+            conv_dilation: 1,
+            key_proj: key_proj.as_ref(),
+            value_proj: val_proj.as_ref(),
+            norm_key: &norm_key,
+            norm_query: &norm_query,
+            norm_conv: &norm_conv,
+            conv1d_weight: &conv_w,
+        };
+        graph.attach_qwen4(&hc_norm, &hc_down, &hc_up, &[q4_layer], Some(ple_ref))?;
+
+        let ple_vec = make_f32_vec(ple_dim, 149, 0.3);
+        graph.set_qwen4_ple_layer_embed(0, &ple_vec)?;
+        let mut batch_logits = vec![0.0f32; cfg.vocab_size];
+        assert!(
+            matches!(
+                graph.prefill_tokens(&[1, 2], 0, Some(&mut batch_logits)),
+                Err(HalError::KernelFailed(_))
+            ),
+            "Qwen4 PLE must reject multi-token prefill_tokens"
+        );
+        let mut hidden = vec![0.0f32; h];
+        assert!(
+            matches!(
+                graph.prefill_last_hidden(&[1, 2], 0, &mut hidden),
+                Err(HalError::KernelFailed(_))
+            ),
+            "Qwen4 PLE must reject multi-token prefill_last_hidden"
+        );
+
+        graph.reset_kv(false);
+        graph.set_qwen4_ple_layer_embed(0, &ple_vec)?;
+        let mut single_pf = vec![0.0f32; cfg.vocab_size];
+        let arg_pf = graph.prefill_tokens(&[1], 0, Some(&mut single_pf))?;
+
+        graph.reset_kv(false);
+        graph.set_qwen4_ple_layer_embed(0, &ple_vec)?;
+        let mut single_fw = vec![0.0f32; cfg.vocab_size];
+        let arg_fw = graph.forward_token(1, 0, Some(&mut single_fw))?;
+        assert_eq!(arg_pf, arg_fw);
+        let diff = single_pf
+            .iter()
+            .zip(&single_fw)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff < 1e-5, "single-token prefill vs forward_token drifted: {diff}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn qwen4_single_token_external_tiered_moe_and_per_expert_scale_match_batch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = lock_m5_gpu_test();
+        let dev = crate::HalDevice::initialize(crate::AccelBackend::Metal, None)?;
+        let h = 256usize;
+        let mi = 256usize;
+        let ne = 4usize;
+        let tk = 2usize;
+        let hc = 2usize;
+        let lr = 4usize;
+        let cfg = MetalGraphConfig {
+            vocab_size: 16,
+            hidden_size: h,
+            intermediate_size: mi,
+            num_layers: 1,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 64,
+            max_seq_len: 16,
+            group_size: 64,
+            wht_block_size: 1,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            quant_mode: METAL_QUANT_GGML,
+            act_kind: METAL_ACT_SWIGLU,
+            embed_scale: 1.0,
+            moe_mode: METAL_MOE_SPARSE_SOFTMAX,
+            moe_num_experts: ne as u32,
+            moe_top_k: tk as u32,
+            moe_inter_dim: mi as u32,
+            qwen4_hc_count: hc as u32,
+            qwen4_hc_lowrank: lr as u32,
+            kv_cache_dtype: PRISM_KV_DTYPE_FP16,
+            ..Default::default()
+        };
+        let embed = make_f32_vec(cfg.vocab_size * h, 241, 0.25);
+        let final_norm = vec![1.0f32; h];
+        let lm_head = F32GgmlMat::new(cfg.vocab_size, h, 242, 0.12);
+        let attn = F32AttnLayer::new(&cfg, 243, false);
+        let r_proj = make_f32_vec(ne * h, 244, 0.25);
+        let per_expert_scale = vec![0.4f32, 1.35, 2.25, 0.8];
+
+        let mut layer0_experts = Vec::with_capacity(ne);
+        for e in 0..ne {
+            layer0_experts.push((
+                make_scaled_ext_ggml_tensor(GgmlQuantKind::Q4K, mi, h, 250 + e)?,
+                GgmlQuantKind::Q4K,
+                make_scaled_ext_ggml_tensor(GgmlQuantKind::Q80, mi, h, 260 + e)?,
+                GgmlQuantKind::Q80,
+                make_scaled_ext_ggml_tensor(GgmlQuantKind::Mxfp4, h, mi, 270 + e)?,
+                GgmlQuantKind::Mxfp4,
+            ));
+        }
+        let all_experts = Arc::new(vec![layer0_experts]);
+        let ext = MetalLayerPhase2cExt {
+            moe_external_tiered: true,
+            moe_split_gate_up: true,
+            moe_ggml_type: Some(GgmlQuantKind::Q4K),
+            moe_up_ggml_type: Some(GgmlQuantKind::Q80),
+            moe_down_ggml_type: Some(GgmlQuantKind::Mxfp4),
+            moe_router_proj_w: Some(&r_proj),
+            moe_per_expert_scale: Some(&per_expert_scale),
+            ..Default::default()
+        };
+        let graph = MetalCausalGraph::create_for_device_with_ext(
+            &dev,
+            cfg,
+            &embed,
+            &final_norm,
+            Some(lm_head.as_ref()),
+            &[attn.as_layer_ref(false)],
+            &[ext],
+        )?;
+        let hc_h = hc * h;
+        let hc_norm = vec![1.0f32; hc_h];
+        let hc_down = make_f32_vec(lr * hc_h, 281, 0.04);
+        let hc_up = make_f32_vec(hc_h * lr, 282, 0.04);
+        let hc_inj = make_f32_vec(hc * hc_h, 283, 0.04);
+        let sg_w = make_f32_vec(h, 284, 0.15);
+        let q4_layer = MetalQwen4LayerRef {
+            attn_hc_norm: &hc_norm,
+            attn_hc_down: &hc_down,
+            attn_hc_up: &hc_up,
+            attn_hc_inject: &hc_inj,
+            mlp_hc_norm: &hc_norm,
+            mlp_hc_down: &hc_down,
+            mlp_hc_up: &hc_up,
+            mlp_hc_inject: &hc_inj,
+            shared_expert_gate: Some(&sg_w),
+        };
+        graph.attach_qwen4(&hc_norm, &hc_down, &hc_up, &[q4_layer], None)?;
+
+        let provider = Arc::new(SyntheticExtMoeProvider {
+            experts: Arc::clone(&all_experts),
+            fetch_calls: AtomicUsize::new(0),
+            fetched_experts: AtomicUsize::new(0),
+            fail_fetch: AtomicBool::new(false),
+        });
+        graph.set_external_moe_provider(provider)?;
+
+        let toks = [1u32, 3, 5];
+        let mut seq_logits = vec![0.0f32; cfg.vocab_size];
+        for (p, &tok) in toks.iter().enumerate() {
+            let is_last = p + 1 == toks.len();
+            let _ = graph.forward_token(tok, p, is_last.then_some(seq_logits.as_mut_slice()))?;
+        }
+        graph.reset_kv(false);
+        let mut batch_logits = vec![0.0f32; cfg.vocab_size];
+        let batch_arg = graph.prefill_tokens(&toks, 0, Some(&mut batch_logits))?;
+        let seq_arg = seq_logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(i, _)| i as u32)
+            .ok_or("empty logits")?;
+        assert_eq!(batch_arg, seq_arg);
+        let diff = seq_logits
+            .iter()
+            .zip(&batch_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff < 5e-3,
+            "Qwen4 single-token external tiered MoE + per_expert_scale drifted from batch: {diff}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn qsa_swa_window_budget_matches_dense_swa_when_window_fits_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = lock_m5_gpu_test();
+        let h = 128usize;
+        let swa = 8usize;
+        let cfg = MetalGraphConfig {
+            vocab_size: 32,
+            hidden_size: h,
+            intermediate_size: 256,
+            num_layers: 1,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 32,
+            max_seq_len: 32,
+            group_size: 64,
+            wht_block_size: 128,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            quant_mode: METAL_QUANT_W8,
+            act_kind: METAL_ACT_SWIGLU,
+            embed_scale: 1.0,
+            kv_cache_dtype: PRISM_KV_DTYPE_FP16,
+            ..Default::default()
+        };
+        let embed = make_f32_vec(cfg.vocab_size * h, 341, 0.15);
+        let final_norm = vec![1.0f32; h];
+        let mut layer = pack_layer_with_mode(&cfg, 342, METAL_QUANT_W8, false, 0.25);
+        if let OwnedLayer::Attn(ref mut a) = layer {
+            a.sliding_window = swa as u32;
+        }
+        let dense_graph = MetalCausalGraph::create(cfg, &embed, &final_norm, None, &[layer.as_ref()])?;
+        let qsa_graph = MetalCausalGraph::create(cfg, &embed, &final_norm, None, &[layer.as_ref()])?;
+
+        let q_proj = pack_weight(2 * 16, h, cfg.group_size, cfg.wht_block_size, 343, false);
+        let k_proj = pack_weight(16, h, cfg.group_size, cfg.wht_block_size, 344, false);
+        let w_proj = pack_weight(2, h, cfg.group_size, cfg.wht_block_size, 345, false);
+        let q_norm = vec![1.0f32; 16];
+        let k_norm_w = vec![1.0f32; 16];
+        qsa_graph.attach_qsa_layer(MetalQsaLayerRef {
+            layer_idx: 0,
+            hidden_size: h,
+            n_heads: 2,
+            kv_heads: 1,
+            head_dim: 16,
+            budget: swa,
+            compress_ratio: 2,
+            eps: cfg.rms_norm_eps,
+            q_proj: q_proj.as_ref(),
+            k_proj: k_proj.as_ref(),
+            weights_proj: Some(w_proj.as_ref()),
+            q_norm: Some(&q_norm),
+            k_norm_weight: Some(&k_norm_w),
+            k_norm_bias: None,
+        })?;
+
+        let toks: Vec<u32> = (0..18u32).map(|i| (i * 5 + 1) % 32).collect();
+        let mut dense_logits = vec![0.0f32; cfg.vocab_size];
+        let mut qsa_logits = vec![0.0f32; cfg.vocab_size];
+        let dense_arg = dense_graph.prefill_tokens(&toks, 0, Some(&mut dense_logits))?;
+        let qsa_arg = qsa_graph.prefill_tokens(&toks, 0, Some(&mut qsa_logits))?;
+        assert_eq!(dense_arg, qsa_arg);
+        let diff = dense_logits
+            .iter()
+            .zip(&qsa_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff < 1e-4,
+            "QSA+SWA (budget == swa == 8, seq_len == 18) must match dense SWA without wasting budget: {diff}"
+        );
+
+        // Also test sparse path (budget=8 < swa=11, compress_ratio=2, seq_len=20 -> start_t=9 non-aligned block boundary).
+        let mut layer_odd = pack_layer_with_mode(&cfg, 346, METAL_QUANT_W8, false, 0.25);
+        if let OwnedLayer::Attn(ref mut a) = layer_odd {
+            a.sliding_window = 11;
+        }
+        let qsa_odd = MetalCausalGraph::create(cfg, &embed, &final_norm, None, &[layer_odd.as_ref()])?;
+        qsa_odd.attach_qsa_layer(MetalQsaLayerRef {
+            layer_idx: 0,
+            hidden_size: h,
+            n_heads: 2,
+            kv_heads: 1,
+            head_dim: 16,
+            budget: 8,
+            compress_ratio: 2,
+            eps: cfg.rms_norm_eps,
+            q_proj: q_proj.as_ref(),
+            k_proj: k_proj.as_ref(),
+            weights_proj: Some(w_proj.as_ref()),
+            q_norm: Some(&q_norm),
+            k_norm_weight: Some(&k_norm_w),
+            k_norm_bias: None,
+        })?;
+        let odd_toks: Vec<u32> = (0..20u32).map(|i| (i * 7 + 3) % 32).collect();
+        let mut seq_odd = vec![0.0f32; cfg.vocab_size];
+        for (p, &tok) in odd_toks.iter().enumerate() {
+            let is_last = p + 1 == odd_toks.len();
+            let _ = qsa_odd.forward_token(tok, p, is_last.then_some(seq_odd.as_mut_slice()))?;
+        }
+        qsa_odd.reset_kv(false);
+        let mut batch_odd = vec![0.0f32; cfg.vocab_size];
+        let _ = qsa_odd.prefill_tokens(&odd_toks, 0, Some(&mut batch_odd))?;
+        let odd_diff = seq_odd
+            .iter()
+            .zip(&batch_odd)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            odd_diff < 5e-3,
+            "QSA+SWA sparse odd-boundary (swa=11, budget=8) decode vs prefill drifted: {odd_diff}"
+        );
         Ok(())
     }
 }

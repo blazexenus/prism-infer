@@ -252,6 +252,43 @@ impl Qwen4QsaIndexer {
     #[must_use]
     pub const fn head_dim(&self) -> usize { self.head_dim }
 
+    #[must_use]
+    pub(in crate::runtime::causal_lm) const fn hidden_size(&self) -> usize { self.hidden_size }
+
+    #[must_use]
+    pub(in crate::runtime::causal_lm) const fn q_proj(&self) -> &LinearLayer { &self.q_proj }
+
+    #[must_use]
+    pub(in crate::runtime::causal_lm) const fn k_proj(&self) -> &LinearLayer { &self.k_proj }
+
+    #[must_use]
+    pub(in crate::runtime::causal_lm) fn weights_proj(&self) -> Option<&LinearLayer> {
+        self.weights_proj.as_ref()
+    }
+
+    #[must_use]
+    pub(in crate::runtime::causal_lm) fn q_norm(&self) -> Option<&[f32]> {
+        self.q_norm.as_deref()
+    }
+
+    #[must_use]
+    pub(in crate::runtime::causal_lm) fn k_norm_weight(&self) -> Option<&[f32]> {
+        self.k_norm_weight.as_deref()
+    }
+
+    #[must_use]
+    pub(in crate::runtime::causal_lm) fn k_norm_bias(&self) -> Option<&[f32]> {
+        self.k_norm_bias.as_deref()
+    }
+
+    pub(in crate::runtime::causal_lm) fn release_resident(&mut self) {
+        self.q_proj.release_resident();
+        self.k_proj.release_resident();
+        if let Some(wp) = self.weights_proj.as_mut() {
+            wp.release_resident();
+        }
+    }
+
     /// Projects and normalizes the indexer key from `hidden` and appends it to `state`.
     pub fn append_key(
         &self,

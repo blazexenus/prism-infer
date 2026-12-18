@@ -2,7 +2,7 @@
 
 #![expect(clippy::disallowed_macros)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use prism_engine::frontend::ResponseFormatDto;
 use prism_engine::policy::exact_cache::ExactCacheSnapshot;
@@ -10,7 +10,8 @@ use prism_engine::runtime::vision::{MediaAttachment, MediaKind};
 use prism_engine::scheduler::VegasSnapshot;
 use prism_engine::scheduler::telemetry::TelemetryStructuredSummary;
 use prism_protocol::{
-    AccelBackend, EngineRuntimeStatus, PlacementTier, PrismArtifactMetaJson, ReconcileModelState,
+    AccelBackend, EngineRuntimeStatus, ModelTaskKind, PlacementTier, PrismArtifactMetaJson,
+    ReconcileModelState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -127,6 +128,12 @@ pub struct ResponseFormatSchemaDto {
     pub kind: String,
     #[serde(default)]
     pub json_schema: Option<JsonSchemaSpecSchemaDto>,
+    #[serde(default)]
+    pub regex: Option<String>,
+    #[serde(default)]
+    pub lark: Option<String>,
+    #[serde(default)]
+    pub gbnf: Option<String>,
 }
 
 /// OpenAPI schema mirror of `prism_engine::frontend::ParsedToolFunction`.
@@ -290,6 +297,21 @@ pub struct FileObject {
     pub status: String,
 }
 
+/// Response payload for `GET /v1/files`.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct FileListResponse {
+    pub object: &'static str,
+    pub data: Vec<FileObject>,
+}
+
+/// Response payload for `DELETE /v1/files/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct FileDeletedResponse {
+    pub id: String,
+    pub object: &'static str,
+    pub deleted: bool,
+}
+
 /// OpenAI `/v1/batches` line completion counts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema, schemars::JsonSchema)]
 pub struct BatchRequestCounts {
@@ -319,6 +341,13 @@ pub struct BatchObject {
     pub request_counts: BatchRequestCounts,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+}
+
+/// Response payload for `GET /v1/batches`.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BatchListResponse {
+    pub object: &'static str,
+    pub data: Vec<BatchObject>,
 }
 
 /// OpenAI `POST /v1/batches` request body.
@@ -358,6 +387,10 @@ pub struct ChatMessageDto {
     pub tool_calls: Vec<serde_json::Value>,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -539,11 +572,27 @@ pub struct ResponsesOutputContent {
     pub text: String,
 }
 
+/// Input token cache breakdown inside [`ResponsesUsageStats`].
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct ResponsesInputTokensDetails {
+    pub cached_tokens: usize,
+}
+
+/// Output token reasoning breakdown inside [`ResponsesUsageStats`].
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct ResponsesOutputTokensDetails {
+    pub reasoning_tokens: usize,
+}
+
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct ResponsesUsageStats {
     pub input_tokens: usize,
     pub output_tokens: usize,
     pub total_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens_details: Option<ResponsesInputTokensDetails>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens_details: Option<ResponsesOutputTokensDetails>,
 }
 
 /// Hardware capabilities reported by `GET /healthz`.
@@ -581,6 +630,8 @@ pub struct ModelListItem {
     pub runtime_status: EngineRuntimeStatus,
     pub placement_tier: PlacementTier,
     pub active_backend: AccelBackend,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<ModelTaskKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quant_scheme: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -821,6 +872,18 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     #[schema(inline)]
     pub prediction: Option<PredictionConfig>,
+    #[serde(default)]
+    pub prompt_cache_key: Option<String>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub logit_bias: Option<HashMap<String, f32>>,
+    #[serde(default)]
+    pub logprobs: Option<bool>,
+    #[serde(default)]
+    pub top_logprobs: Option<u8>,
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
 }
 
 /// Prompt token cache breakdown inside [`UsageStats`].
@@ -851,12 +914,37 @@ pub struct ChatAssistantMessage {
     pub tool_calls: Option<Vec<prism_engine::frontend::ParsedToolCall>>,
 }
 
+/// Top-k candidate token log-probability entry inside [`ChatTokenLogprob`].
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct ChatTopLogprob {
+    pub token: String,
+    pub logprob: f32,
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// Per-token log-probability record inside [`ChatChoiceLogprobs`].
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct ChatTokenLogprob {
+    pub token: String,
+    pub logprob: f32,
+    pub bytes: Option<Vec<u8>>,
+    pub top_logprobs: Vec<ChatTopLogprob>,
+}
+
+/// Log-probabilities container attached to [`ChatChoice`] when `logprobs=true`.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct ChatChoiceLogprobs {
+    pub content: Vec<ChatTokenLogprob>,
+}
+
 /// Single completion choice inside [`ChatCompletionResponse`].
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ChatChoice {
     pub index: usize,
     pub message: ChatAssistantMessage,
     pub finish_reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<ChatChoiceLogprobs>,
 }
 
 /// Response payload for `POST /v1/chat/completions`.
@@ -895,6 +983,16 @@ pub struct EmbeddingRequest {
     pub input: EmbeddingInput,
     #[serde(default)]
     pub dimensions: Option<usize>,
+    #[serde(default)]
+    pub encoding_format: Option<String>,
+}
+
+/// Embedding vector payload serialized as float array or IEEE-754 LE base64 string.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+pub enum EmbeddingVectorDto {
+    Float(Vec<f32>),
+    Base64(String),
 }
 
 /// Single embedding vector item inside [`EmbeddingResponse`].
@@ -902,7 +1000,7 @@ pub struct EmbeddingRequest {
 pub struct EmbeddingItem {
     pub object: &'static str,
     pub index: usize,
-    pub embedding: Vec<f32>,
+    pub embedding: EmbeddingVectorDto,
 }
 
 /// Token usage summary for embeddings and reranking.
@@ -947,6 +1045,14 @@ pub struct RerankRequest {
     pub documents: Vec<RerankDocumentInput>,
     #[serde(default)]
     pub top_n: Option<usize>,
+    #[serde(default)]
+    pub return_documents: Option<bool>,
+}
+
+/// Optional document text attached to [`RerankResultItem`] when `return_documents=true`.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct RerankDocumentText {
+    pub text: String,
 }
 
 /// Single scored document inside [`RerankResponse`].
@@ -954,6 +1060,8 @@ pub struct RerankRequest {
 pub struct RerankResultItem {
     pub index: usize,
     pub relevance_score: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document: Option<RerankDocumentText>,
 }
 
 /// Response payload for `POST /v1/rerank`.
@@ -1003,6 +1111,10 @@ pub struct ResponsesApiRequest {
     pub text: Option<ResponsesTextConfigDto>,
     #[serde(default)]
     pub reasoning: Option<ResponsesReasoningDto>,
+    #[serde(default)]
+    pub prompt_cache_key: Option<String>,
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
 }
 
 #[cfg(test)]

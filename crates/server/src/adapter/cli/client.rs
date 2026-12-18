@@ -358,6 +358,14 @@ impl PrismHttpClient {
         req: &ChatClientRequest,
         envelope: &ClientEnvelopeHeaders,
     ) -> Result<ChatClientResponse, CliError> {
+        self.chat_completion_payload(req, envelope).await
+    }
+
+    pub async fn chat_completion_payload<Req: serde::Serialize>(
+        &self,
+        req: &Req,
+        envelope: &ClientEnvelopeHeaders,
+    ) -> Result<ChatClientResponse, CliError> {
         self.post_json("/v1/chat/completions", req, Some(envelope))
             .await
     }
@@ -365,6 +373,20 @@ impl PrismHttpClient {
     pub async fn chat_completion_stream<F>(
         &self,
         req: &ChatClientRequest,
+        envelope: &ClientEnvelopeHeaders,
+        cancel: &AtomicBool,
+        on_delta: F,
+    ) -> Result<StreamChatSummary, CliError>
+    where
+        F: FnMut(StreamDelta<'_>),
+    {
+        self.chat_completion_stream_payload(req, envelope, cancel, on_delta)
+            .await
+    }
+
+    pub async fn chat_completion_stream_payload<Req: serde::Serialize, F>(
+        &self,
+        req: &Req,
         envelope: &ClientEnvelopeHeaders,
         cancel: &AtomicBool,
         mut on_delta: F,

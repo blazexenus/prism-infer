@@ -9,13 +9,19 @@ export const ROUTES: readonly RouteDescriptor[] = [
     id: "chat",
     path: "#/chat",
     label: "Chat Playground",
-    subtitle: "Ephemeral SSE testbench",
+    subtitle: "Persistent SSE & tool workbench",
   },
   {
     id: "models",
     path: "#/models",
     label: "Model Deployment",
     subtitle: "Scan, reconcile & jobs",
+  },
+  {
+    id: "batches",
+    path: "#/batches",
+    label: "Batch Jobs",
+    subtitle: "JSONL files & offline queue",
   },
   {
     id: "telemetry",

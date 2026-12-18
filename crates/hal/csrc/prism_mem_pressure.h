@@ -12,6 +12,9 @@ extern "C" {
 #define PRISM_MEM_PRESSURE_ERR_UNSUPPORTED (-2)
 #define PRISM_MEM_PRESSURE_ERR_NOMEM (-3)
 
+#define PRISM_MEM_PRESSURE_GPU_WARN_PCT 80u
+#define PRISM_MEM_PRESSURE_GPU_CRIT_PCT 90u
+
 typedef enum PrismMemoryPressureLevel {
     PRISM_MEMORY_PRESSURE_NORMAL = 0,
     PRISM_MEMORY_PRESSURE_WARNING = 1,
@@ -26,6 +29,10 @@ typedef struct PrismMemoryPressureSnapshot {
     float psi_some_avg10;
     float psi_full_avg10;
     char source_tag[32];
+    uint64_t gpu_budget_bytes;
+    uint64_t gpu_current_usage_bytes;
+    uint32_t budget_changed;
+    uint32_t reserved;
 } PrismMemoryPressureSnapshot;
 
 typedef struct PrismMemPressureHandle PrismMemPressureHandle;

@@ -23,7 +23,7 @@ use crate::runtime::tokenizer::{HfTokenizer, IncrementalUtf8Decoder};
 
 use super::super::grammar::{GrammarController, ThinkGatePhase};
 use super::super::{CausalLmModel, SamplingParams};
-use super::step_xorshift64;
+use super::metal_decode::step_xorshift64;
 
 struct AsyncDrainGuard<'a> {
     graph: &'a MetalCausalGraph,
@@ -72,7 +72,7 @@ pub fn run_metal_async_decode_step<F>(
 where
     F: FnMut(&str),
 {
-    if input.cancel.load(Ordering::Relaxed) {
+    if input.cancel.load(Ordering::Acquire) {
         return Err(InferError::Cancelled);
     }
     if input.stop_abort.is_some_and(|s| s.load(Ordering::Acquire)) {
@@ -92,7 +92,7 @@ where
         state.emitted_text.push_str(&delta);
     }
 
-    if input.cancel.load(Ordering::Relaxed) {
+    if input.cancel.load(Ordering::Acquire) {
         return Err(InferError::Cancelled);
     }
     if input.stop_abort.is_some_and(|s| s.load(Ordering::Acquire)) {

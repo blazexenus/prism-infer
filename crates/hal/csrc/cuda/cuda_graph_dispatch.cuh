@@ -981,7 +981,8 @@ static int cg_exec_external_tiered_moe_batch(
     const float* n_wht,
     uint32_t batch_size,
     float post_mlp_scalar,
-    int dense_ran
+    int dense_ran,
+    float* custom_out_dst = NULL
 ) {
     if (!m || !lb || m->capturing_graph) return -1;
     PrismMetalModelConfig c = m->cfg;
@@ -993,7 +994,10 @@ static int cg_exec_external_tiered_moe_batch(
     uint32_t no_norm_tk = (c.attn_flags & 32u) ? 1u : 0u;
 
     if (batch_size < 2u || batch_size > CUDA_GRAPH_PREFILL_CHUNK ||
-        ne == 0u || ne > 256u || tk == 0u || tk > 16u || m->ext_pool_num_slots < tk) {
+        ne == 0u || ne > 1024u || tk == 0u || tk > 16u || m->ext_pool_num_slots < tk ||
+        !m->h_moe_dispatch_counts || !m->h_moe_dispatch_offsets ||
+        !m->h_moe_dispatch_cursor || !m->h_moe_dispatch_active_experts ||
+        m->moe_dispatch_cap < ne) {
         return 0;
     }
     if (!m->ext_moe_fetch_fn || !m->h_ext_miss_ids || !m->h_ext_miss_slices) {
@@ -1013,9 +1017,15 @@ static int cg_exec_external_tiered_moe_batch(
         ck_add_bias_batch<<<(total_r + 255u) / 256u, 256, 0, m->stream>>>(
             m->buf_moe_batch_router, lb->moe_router_linear_bias, ne, batch_size);
     }
-    ck_sparse_router_topk<<<batch_size, 32, 0, m->stream>>>(
-        m->buf_moe_batch_router, lb->moe_router_bias, lb->moe_per_expert_scale,
-        m->buf_moe_batch_top_idx, m->buf_moe_batch_top_w, ne, tk, lb->eff_moe_mode, no_norm_tk);
+    if (ne > 256u) {
+        ck_sparse_router_topk_large<<<batch_size, 32, 0, m->stream>>>(
+            m->buf_moe_batch_router, lb->moe_router_bias, lb->moe_per_expert_scale,
+            m->buf_moe_batch_top_idx, m->buf_moe_batch_top_w, ne, tk, lb->eff_moe_mode, no_norm_tk);
+    } else {
+        ck_sparse_router_topk<<<batch_size, 32, 0, m->stream>>>(
+            m->buf_moe_batch_router, lb->moe_router_bias, lb->moe_per_expert_scale,
+            m->buf_moe_batch_top_idx, m->buf_moe_batch_top_w, ne, tk, lb->eff_moe_mode, no_norm_tk);
+    }
 
     size_t bt_count = (size_t)batch_size * tk;
     if (cudaMemcpyAsync(m->h_moe_batch_top_idx, m->buf_moe_batch_top_idx, bt_count * sizeof(uint32_t),
@@ -1026,10 +1036,10 @@ static int cg_exec_external_tiered_moe_batch(
         return -1;
     }
 
-    uint32_t counts[256];
-    uint32_t offsets[256];
-    uint32_t cursor[256];
-    uint32_t active_experts[256];
+    uint32_t* counts = m->h_moe_dispatch_counts;
+    uint32_t* offsets = m->h_moe_dispatch_offsets;
+    uint32_t* cursor = m->h_moe_dispatch_cursor;
+    uint32_t* active_experts = m->h_moe_dispatch_active_experts;
     memset(counts, 0, (size_t)ne * sizeof(uint32_t));
     for (size_t i = 0u; i < bt_count; ++i) {
         uint32_t eid = m->h_moe_batch_top_idx[i];
@@ -1174,7 +1184,13 @@ static int cg_exec_external_tiered_moe_batch(
                 m->buf_moe_batch_out, m->buf_moe_accum, m->buf_moe_batch_out, total);
         }
     }
-    if (lb->mlp_post_norm) {
+    if (custom_out_dst != NULL) {
+        uint32_t total = batch_size * h;
+        if (cudaMemcpyAsync(custom_out_dst, m->buf_moe_batch_out, (size_t)total * sizeof(float),
+                            cudaMemcpyDeviceToDevice, m->stream) != cudaSuccess) {
+            return -1;
+        }
+    } else if (lb->mlp_post_norm) {
         ck_rmsnorm_add_residual<<<batch_size, 256, 0, m->stream>>>(
             m->buf_moe_batch_out, lb->mlp_post_norm, m->buf_x, h, eps, post_mlp_scalar, 1u);
     } else {

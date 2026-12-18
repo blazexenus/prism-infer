@@ -44,8 +44,12 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace --locked
 
-      - name: Check architecture boundaries
-        run: python3 scripts/check_arch.py
+      - name: Check architecture boundaries and generated SPIR-V headers
+        run: |
+          cargo xtask check-arch
+          cargo xtask check-spirv
+          cargo clippy --locked --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path xtask/Cargo.toml
 
       - name: Validate Docker engine configuration
         run: cargo run --locked -p prism-server --bin prism -- check-config --config config/engine.docker.toml
@@ -66,8 +70,80 @@ jobs:
       - name: Verify embed-web-ui clippy (Linux)
         run: cargo clippy --locked -p prism-server --features embed-web-ui --all-targets -- -D warnings
 
+  rust-windows:
+    name: Rust (windows-2022)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Use the repository toolchain
+        run: |
+          rustup show active-toolchain
+          rustc -vV
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: windows-2022-ci
+
+      - name: Run Clippy across workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run Rust core crate tests
+        run: cargo test --locked -p prism-protocol -p prism-hal -p prism-engine -p prism-server --lib
+
+      - name: Check architecture boundaries and generated SPIR-V headers
+        run: |
+          cargo xtask check-arch
+          cargo xtask check-spirv
+          cargo clippy --locked --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path xtask/Cargo.toml
+
+  rust-linux-arm64:
+    name: Rust (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Use the repository toolchain
+        run: |
+          rustup show active-toolchain
+          rustc -vV
+
+      - name: Enable lld and sccache
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld sccache
+          echo 'RUSTC_WRAPPER=sccache' >> "$GITHUB_ENV"
+          echo 'RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: linux-arm64-ci
+
+      - name: Run Clippy across workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run Rust core crate tests (ARM64 NEON / CPU SIMD)
+        run: cargo test --locked -p prism-protocol -p prism-hal -p prism-engine -p prism-server --lib
+
+      - name: Check architecture boundaries and generated SPIR-V headers
+        run: |
+          cargo xtask check-arch
+          cargo xtask check-spirv
+          cargo clippy --locked --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path xtask/Cargo.toml
+
   web-and-openapi:
-    name: Web Studio & OpenAPI SDK
+    name: Web Studio, OpenAPI SDK & E2E
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -119,8 +195,22 @@ jobs:
       - name: Run JS workspace tests
         run: pnpm -r test
 
+      - name: Install Playwright Chromium for headless E2E
+        run: pnpm --filter @prism-infer/web exec playwright install --with-deps chromium
+
+      - name: Run Web Studio Playwright E2E suite
+        run: pnpm --filter @prism-infer/web test:e2e
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: web-playwright-report
+          path: apps/web/playwright-report
+          if-no-files-found: ignore
+
   docker-validate:
-    name: Docker Compose Validation
+    name: Docker Compose & Runtime Smoke Validation
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -132,5 +222,11 @@ jobs:
       - name: Validate GPU Docker Compose overlay
         run: docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/docker-compose.gpu.yml config --quiet
 
-      - name: Check the Web build in a clean Docker context
-        run: docker build -f deploy/docker/Dockerfile --target web-builder .
+      - name: Build runtime-cpu Docker image
+        run: docker build -f deploy/docker/Dockerfile --target runtime-cpu -t prism-infer:ci-smoke .
+
+      - name: Smoke-test prism doctor inside runtime-cpu container
+        run: |
+          REPORT="$(docker run --rm prism-infer:ci-smoke doctor --json)"
+          printf '%s\n' "$REPORT"
+          printf '%s' "$REPORT" | jq -e '(.selected_backend | type == "string" and length > 0) and (.backends | type == "array" and length > 0)' >/dev/null

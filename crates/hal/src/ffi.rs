@@ -318,6 +318,40 @@ pub type GraphSetExternalMoeProviderFn = unsafe extern "C" fn(
     *mut c_void,
 ) -> c_int;
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PrismQsaLayerDescRaw {
+    pub layer_idx: u32,
+    pub hidden_size: u32,
+    pub n_heads: u32,
+    pub kv_heads: u32,
+    pub head_dim: u32,
+    pub budget: u32,
+    pub compress_ratio: u32,
+    pub eps: f32,
+    pub q_w: *const u8,
+    pub q_s: *const f32,
+    pub q_quant_slot: u32,
+    pub _pad_q: u32,
+    pub k_w: *const u8,
+    pub k_s: *const f32,
+    pub k_quant_slot: u32,
+    pub _pad_k: u32,
+    pub weights_w: *const u8,
+    pub weights_s: *const f32,
+    pub weights_quant_slot: u32,
+    pub has_weights_proj: u32,
+    pub q_norm: *const f32,
+    pub q_norm_len: u32,
+    pub k_norm_weight_len: u32,
+    pub k_norm_weight: *const f32,
+    pub k_norm_bias: *const f32,
+    pub k_norm_bias_len: u32,
+    pub _pad_tail: u32,
+}
+
+pub type GraphAttachQsaLayerFn = unsafe extern "C" fn(u64, *const PrismQsaLayerDescRaw) -> i32;
+
 pub struct LoadedHalVTable {
     pub ptr: *const PrismHalVTableRaw,
     /// Optional out-of-tree Full-GPU Causal Graph vtable (`prism_hal_graph_vtable` symbol).
@@ -340,6 +374,7 @@ pub struct LoadedHalVTable {
     pub set_moe_pinned_budget_fn: Option<SetMoePinnedBudgetFn>,
     pub measure_decode_floor_gbps_fn: Option<MeasureDecodeFloorGbpsFn>,
     pub graph_set_external_moe_provider_fn: Option<GraphSetExternalMoeProviderFn>,
+    pub graph_attach_qsa_layer_fn: Option<GraphAttachQsaLayerFn>,
     /// Heap-owned merged vtable (plugin GPU kernels + CPU host-side elementwise fallbacks).
     _resolved: Option<Box<PrismHalVTableRaw>>,
     /// Keeps dynamically loaded plugin (`dlopen`) alive for the lifetime of `ptr`.
@@ -375,6 +410,7 @@ impl LoadedHalVTable {
             set_moe_pinned_budget_fn: None,
             measure_decode_floor_gbps_fn: None,
             graph_set_external_moe_provider_fn: None,
+            graph_attach_qsa_layer_fn: None,
             _resolved: None,
             _plugin_lib: None,
         }
@@ -407,6 +443,7 @@ impl LoadedHalVTable {
                 set_moe_pinned_budget_fn: None,
                 measure_decode_floor_gbps_fn: None,
                 graph_set_external_moe_provider_fn: None,
+                graph_attach_qsa_layer_fn: None,
                 _resolved: None,
                 _plugin_lib: None,
             })
@@ -757,6 +794,10 @@ impl LoadedHalVTable {
                 .get::<GraphSetExternalMoeProviderFn>(b"prism_cuda_graph_set_external_moe_provider\0")
                 .ok()
                 .map(|s| *s);
+            let graph_attach_qsa_layer_fn = lib
+                .get::<GraphAttachQsaLayerFn>(b"prism_cuda_graph_attach_qsa_layer\0")
+                .ok()
+                .map(|s| *s);
             let ptr: *const PrismHalVTableRaw = &*merged;
             Ok(Self {
                 ptr,
@@ -779,6 +820,7 @@ impl LoadedHalVTable {
                 set_moe_pinned_budget_fn,
                 measure_decode_floor_gbps_fn,
                 graph_set_external_moe_provider_fn,
+                graph_attach_qsa_layer_fn,
                 _resolved: Some(merged),
                 _plugin_lib: Some(lib),
             })

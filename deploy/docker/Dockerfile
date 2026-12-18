@@ -61,7 +61,7 @@ RUN mkdir -p /out \
 # -----------------------------------------------------------------------------
 FROM ${CUDA_DEVEL_IMAGE} AS cuda-plugin-builder
 
-ARG CUDA_ARCHS="75;80;86;89;90;120"
+ARG CUDA_ARCHS="75;80;86;89;90;120;120a"
 ARG CUDA_PLUGIN_NAME
 
 WORKDIR /workspace

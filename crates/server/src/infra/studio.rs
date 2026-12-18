@@ -6,10 +6,16 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use prism_engine::loader::prism_pack::pack_model_dir_to_prism;
-use prism_engine::loader::pull::{PullRequest, pull_model_file};
+use prism_engine::error::InferError;
+use prism_engine::loader::prism_pack::{
+    PackOptions, PackProgress, pack_model_dir_to_prism_with_options,
+};
+use prism_engine::loader::pull::{
+    DEFAULT_READ_IDLE_TIMEOUT_SECS, PullOptions, PullProgress, PullRequest,
+    pull_model_file_with_options,
+};
 use prism_engine::runtime::pool::ModelPool;
 
 use crate::app::studio::{
@@ -365,6 +371,23 @@ impl InMemoryJobRunner {
             rec.updated_at_unix_ms = unix_now_ms();
         }
     }
+
+    fn mark_job_cancelled(&self, job_id: &str) {
+        self.update_job_if_active(job_id, |rec| {
+            rec.status = StudioJobStatus::Cancelled;
+            if !rec.summary.starts_with("cancelled:") {
+                rec.summary = format!("cancelled: {}", rec.summary);
+            }
+        });
+    }
+}
+
+fn compute_progress_pct(processed: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    let raw = processed.saturating_mul(100).checked_div(total).unwrap_or(0).min(99);
+    u8::try_from(raw).unwrap_or(99)
 }
 
 impl StudioJobStore for InMemoryJobRunner {
@@ -413,12 +436,12 @@ impl StudioJobStore for InMemoryJobRunner {
         let spawn_job_id = job_id.clone();
         let join = handle.spawn(async move {
             if cancel.load(Ordering::Acquire) {
+                runner.mark_job_cancelled(&spawn_job_id);
                 runner.remove_control(&spawn_job_id);
                 return;
             }
             runner.update_job_if_active(&spawn_job_id, |rec| {
                 rec.status = StudioJobStatus::Running;
-                rec.progress_pct = Some(5);
             });
             let pull_req = PullRequest {
                 source: req.source,
@@ -428,7 +451,23 @@ impl StudioJobStore for InMemoryJobRunner {
                 sha256: req.sha256,
                 revision: req.revision,
             };
-            match pull_model_file(pull_req).await {
+            let progress_runner = runner.clone();
+            let progress_job_id = spawn_job_id.clone();
+            let pull_opts = PullOptions {
+                read_idle_timeout: Duration::from_secs(DEFAULT_READ_IDLE_TIMEOUT_SECS),
+                progress: Some(Arc::new(move |prog: PullProgress| {
+                    progress_runner.update_job_if_active(&progress_job_id, |rec| {
+                        rec.bytes_processed = Some(prog.downloaded_bytes);
+                        if let Some(total) = prog.total_bytes {
+                            rec.total_bytes = Some(total);
+                            rec.progress_pct =
+                                Some(compute_progress_pct(prog.downloaded_bytes, total));
+                        }
+                    });
+                })),
+                cancel: Some(Arc::clone(&cancel)),
+            };
+            match pull_model_file_with_options(&pull_req, None, pull_opts).await {
                 Ok(report) => {
                     if !cancel.load(Ordering::Acquire) {
                         runner.update_job_if_active(&spawn_job_id, |rec| {
@@ -444,8 +483,13 @@ impl StudioJobStore for InMemoryJobRunner {
                         });
                     }
                 }
+                Err(InferError::Cancelled) => {
+                    runner.mark_job_cancelled(&spawn_job_id);
+                }
                 Err(err) => {
-                    if !cancel.load(Ordering::Acquire) {
+                    if cancel.load(Ordering::Acquire) {
+                        runner.mark_job_cancelled(&spawn_job_id);
+                    } else {
                         runner.update_job_if_active(&spawn_job_id, |rec| {
                             rec.status = StudioJobStatus::Failed;
                             rec.error = Some(err.to_string());
@@ -491,34 +535,50 @@ impl StudioJobStore for InMemoryJobRunner {
         let pool = Arc::clone(&self.pool);
         let spawn_job_id = job_id.clone();
         let cancel_blocking = Arc::clone(&cancel);
-        let join = handle.spawn(async move {
+        handle.spawn(async move {
             if cancel.load(Ordering::Acquire) {
+                runner.mark_job_cancelled(&spawn_job_id);
                 runner.remove_control(&spawn_job_id);
                 return;
             }
             runner.update_job_if_active(&spawn_job_id, |rec| {
                 rec.status = StudioJobStatus::Running;
-                rec.progress_pct = Some(5);
             });
+            let progress_runner = runner.clone();
+            let progress_job_id = spawn_job_id.clone();
             let pack_res = tokio::task::spawn_blocking(move || {
-                if cancel_blocking.load(Ordering::Acquire) {
-                    return Err(prism_engine::error::InferError::Cancelled);
-                }
-                pack_model_dir_to_prism(
+                let pack_opts = PackOptions {
+                    progress: Some(Arc::new(move |prog: PackProgress| {
+                        progress_runner.update_job_if_active(&progress_job_id, |rec| {
+                            rec.bytes_processed = Some(prog.bytes_processed);
+                            rec.total_bytes = Some(prog.total_bytes);
+                            rec.progress_pct = Some(compute_progress_pct(
+                                prog.bytes_processed,
+                                prog.total_bytes,
+                            ));
+                        });
+                    })),
+                    cancel: Some(cancel_blocking),
+                };
+                pack_model_dir_to_prism_with_options(
                     pool.device(),
                     &model_dir_path,
                     &out_path_buf,
                     req.quantization,
+                    pack_opts,
                 )
             })
             .await;
 
-            if !cancel.load(Ordering::Acquire) {
-                match pack_res {
-                    Ok(Ok(meta)) => {
+            match pack_res {
+                Ok(Ok(meta)) => {
+                    if !cancel.load(Ordering::Acquire) {
                         runner.update_job_if_active(&spawn_job_id, |rec| {
                             rec.status = StudioJobStatus::Completed;
                             rec.progress_pct = Some(100);
+                            if rec.total_bytes.is_some() {
+                                rec.bytes_processed = rec.total_bytes;
+                            }
                             rec.output_path = Some(output_path_str);
                             rec.summary = format!(
                                 "packed .prism v{} ({}, {} tensors)",
@@ -526,13 +586,24 @@ impl StudioJobStore for InMemoryJobRunner {
                             );
                         });
                     }
-                    Ok(Err(err)) => {
+                }
+                Ok(Err(InferError::Cancelled)) => {
+                    runner.mark_job_cancelled(&spawn_job_id);
+                }
+                Ok(Err(err)) => {
+                    if cancel.load(Ordering::Acquire) {
+                        runner.mark_job_cancelled(&spawn_job_id);
+                    } else {
                         runner.update_job_if_active(&spawn_job_id, |rec| {
                             rec.status = StudioJobStatus::Failed;
                             rec.error = Some(err.to_string());
                         });
                     }
-                    Err(join_err) => {
+                }
+                Err(join_err) => {
+                    if cancel.load(Ordering::Acquire) {
+                        runner.mark_job_cancelled(&spawn_job_id);
+                    } else {
                         runner.update_job_if_active(&spawn_job_id, |rec| {
                             rec.status = StudioJobStatus::Failed;
                             rec.error = Some(format!("pack worker join error: {join_err}"));
@@ -542,7 +613,6 @@ impl StudioJobStore for InMemoryJobRunner {
             }
             runner.remove_control(&spawn_job_id);
         });
-        self.attach_abort_handle(&job_id, join.abort_handle());
 
         Ok(initial)
     }
@@ -589,48 +659,4 @@ fn unix_now_ms() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use prism_hal::HalDevice;
-    use prism_protocol::{AccelBackend, HardwareConfig, ModelPullSource};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn cancel_job_handles_running_pull_idempotency_and_not_found()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let device = HalDevice::initialize(AccelBackend::Cpu, None)?;
-        let pool = Arc::new(ModelPool::new(device, HardwareConfig::default()));
-        let runner = InMemoryJobRunner::new(pool);
-
-        // 1. Unknown job returns NotFound
-        let missing = runner.cancel_job("job-does-not-exist");
-        assert!(matches!(missing, Err(ServerError::NotFound { .. })));
-
-        // 2. Active pull job transitions cleanly to Cancelled and aborts background task
-        let tmp = tempfile::tempdir()?;
-        let started = runner.start_pull_job(StartPullJobRequest {
-            source: ModelPullSource::ModelScope,
-            repo: "Qwen/Qwen3-0.6B-Test".to_owned(),
-            file: "weights.safetensors".to_owned(),
-            out_dir: tmp.path().to_string_lossy().into_owned(),
-            sha256: None,
-            revision: None,
-        })?;
-        assert_eq!(started.progress_pct, Some(0));
-
-        let cancelled = runner.cancel_job(&started.id)?;
-        assert_eq!(cancelled.status, StudioJobStatus::Cancelled);
-        assert!(cancelled.summary.starts_with("cancelled:"));
-
-        // 3. Idempotent cancel on already terminal Cancelled job
-        let cancelled_again = runner.cancel_job(&started.id)?;
-        assert_eq!(cancelled_again.status, StudioJobStatus::Cancelled);
-        assert_eq!(cancelled_again.summary, cancelled.summary);
-
-        // Give tokio a yield so aborted task finishes cleanup cleanly
-        tokio::task::yield_now().await;
-        let fetched = runner.get_job(&started.id).ok_or("missing cancelled job")?;
-        assert_eq!(fetched.status, StudioJobStatus::Cancelled);
-        Ok(())
-    }
-}
+mod tests;

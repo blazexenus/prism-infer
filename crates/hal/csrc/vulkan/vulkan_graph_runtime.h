@@ -15,6 +15,7 @@
 
 #include "../prism_hal_metal_graph.h"
 #include "vulkan_graph_spirv_shaders.h"
+#include "vulkan_graph_fp16_kv_shaders.h"
 
 #define PRISM_VK_GRAPH_MAX_MODELS              32u
 #define PRISM_VK_GRAPH_MAX_PREFILL_CHUNK       32u
@@ -29,6 +30,8 @@
 #define PRISM_VK_GRAPH_SLOT_GATE 9u
 #define PRISM_VK_GRAPH_SLOT_UP   10u
 #define PRISM_VK_GRAPH_SLOT_DOWN 11u
+
+#include "vulkan_graph_validate.h"
 
 #define PRISM_VK_GRAPH_PIPE_EMBED_F16    0u
 #define PRISM_VK_GRAPH_PIPE_RMSNORM      1u
@@ -68,6 +71,8 @@ typedef struct VkGraphLayer {
     float layer_scalar;
     float attn_scale;
     uint32_t rope_flags;
+    uint32_t q_norm_mod_rows;
+    uint32_t k_norm_mod_rows;
 
     VkGraphBuf input_norm;
     VkGraphBuf post_attn_norm;
@@ -93,6 +98,8 @@ typedef struct VkGraphLayer {
     VkGraphBuf kv_k_scale;
     VkGraphBuf kv_v_i8;
     VkGraphBuf kv_v_scale;
+    VkGraphBuf kv_k_f16;
+    VkGraphBuf kv_v_f16;
 
     VkDescriptorSet ds_input_norm;
     VkDescriptorSet ds_q;
@@ -116,6 +123,12 @@ typedef struct VkGraphLayer {
 } VkGraphLayer;
 
 typedef struct VkGraphModel {
+    PrismVkMutex model_lock;
+    int model_lock_init;
+    uint32_t ref_count;
+    int destroying;
+    int gpu_submitted_pending;
+    int kv_is_fp16;
     uint32_t slot_idx;
     PrismMetalModelConfig cfg;
     float eff_embed_scale;
@@ -124,6 +137,9 @@ typedef struct VkGraphModel {
     uint32_t max_q_dim;
     uint32_t max_kv_dim;
     uint32_t max_inter_dim;
+    uint64_t quant_prefill_gemv_fallback_calls;
+    uint64_t quant_prefill_gemv_fallback_tokens;
+    int quant_prefill_gemv_fallback_logged;
 
     VkGraphBuf* all_bufs;
     uint32_t num_bufs;
@@ -170,7 +186,6 @@ typedef struct VkGraphModel {
     uint32_t num_decode_cmds;
     VkCommandBuffer prefill_cmds[2];
     VkCommandBuffer copy_logits_cmd;
-    VkCommandBuffer copy_hidden_cmd;
     VkCommandBuffer reset_kv_cmd;
     VkCommandBuffer secure_zero_cmd;
     VkFence fence;
@@ -181,16 +196,21 @@ typedef struct VkGraphPipelineCache {
     VkDevice cached_device;
     VkDescriptorSetLayout dsl_2;
     VkDescriptorSetLayout dsl_3;
+    VkDescriptorSetLayout dsl_5;
     VkDescriptorSetLayout dsl_7;
     VkDescriptorSetLayout dsl_9;
     VkPipelineLayout pl_embed;
     VkPipelineLayout pl_rmsnorm;
     VkPipelineLayout pl_rope;
+    VkPipelineLayout pl_rope_f16;
     VkPipelineLayout pl_attn;
+    VkPipelineLayout pl_attn_f16;
     VkPipelineLayout pl_act;
     VkPipelineLayout pl_elem;
     VkPipelineLayout pl_argmax;
     VkPipeline pipes[PRISM_VK_SPV_GRAPH_MODULE_COUNT];
+    VkPipeline pipe_rope_kv_f16;
+    VkPipeline pipe_gqa_attn_kv_f16;
 } VkGraphPipelineCache;
 
 static VkGraphPipelineCache g_vk_graph;
@@ -297,70 +317,6 @@ static uint16_t vk_graph_f32_to_f16(float f) {
     return (uint16_t)(sign | ((uint32_t)new_exp << 10) | half_mant);
 }
 
-static int vk_ggml_std_type_to_abi(uint32_t ggml_type, uint32_t* out_abi) {
-    uint32_t abi = 0xFFFFFFFFu;
-    switch (ggml_type) {
-        case 0u:  abi = 6u;  break; /* F32 */
-        case 1u:  abi = 0u;  break; /* F16 */
-        case 2u:  abi = 2u;  break; /* Q4_0 */
-        case 3u:  abi = 14u; break; /* Q4_1 */
-        case 6u:  abi = 7u;  break; /* Q5_0 */
-        case 7u:  abi = 8u;  break; /* Q5_1 */
-        case 8u:  abi = 3u;  break; /* Q8_0 */
-        case 10u: abi = 15u; break; /* Q2_K */
-        case 11u: abi = 9u;  break; /* Q3_K */
-        case 12u: abi = 4u;  break; /* Q4_K */
-        case 13u: abi = 10u; break; /* Q5_K */
-        case 14u: abi = 5u;  break; /* Q6_K */
-        case 16u: abi = 16u; break; /* IQ2_XXS */
-        case 17u: abi = 17u; break; /* IQ2_XS */
-        case 18u: abi = 18u; break; /* IQ3_XXS */
-        case 19u: abi = 19u; break; /* IQ1_S */
-        case 20u: abi = 11u; break; /* IQ4_NL */
-        case 21u: abi = 20u; break; /* IQ3_S */
-        case 22u: abi = 21u; break; /* IQ2_S */
-        case 23u: abi = 12u; break; /* IQ4_XS */
-        case 29u: abi = 22u; break; /* IQ1_M */
-        case 30u: abi = 1u;  break; /* BF16 */
-        case 34u: abi = 23u; break; /* TQ1_0 */
-        case 35u: abi = 24u; break; /* TQ2_0 */
-        case 39u: abi = 13u; break; /* MXFP4 */
-        default: return 0;
-    }
-    if (abi >= PRISM_VK_GGML_KIND_COUNT) return 0;
-    *out_abi = abi;
-    return 1;
-}
-
-static int vk_graph_resolve_ggml_geom(
-    uint32_t out_dim,
-    uint32_t in_dim,
-    uint32_t std_ggml_type,
-    uint32_t* out_abi,
-    uint8_t* out_pipe_idx,
-    uint32_t* out_row_bytes,
-    size_t* out_total_bytes
-) {
-    if (out_dim == 0u || in_dim == 0u) return 0;
-    uint32_t abi = 0u;
-    if (!vk_ggml_std_type_to_abi(std_ggml_type, &abi)) return 0;
-    const VkGgmlFormatMeta meta = k_vk_ggml_meta[abi];
-    if (meta.block_elems == 0u || meta.block_bytes == 0u || meta.pipe_idx >= PRISM_VK_GGML_PIPE_COUNT) {
-        return 0;
-    }
-    if ((in_dim % (uint32_t)meta.block_elems) != 0u) return 0;
-    uint64_t nb = (uint64_t)in_dim / (uint64_t)meta.block_elems;
-    uint64_t row_bytes64 = nb * (uint64_t)meta.block_bytes;
-    if (row_bytes64 == 0u || row_bytes64 > 0xFFFFFFFFull) return 0;
-    uint64_t total_bytes64 = (uint64_t)out_dim * row_bytes64;
-    if (total_bytes64 == 0u || total_bytes64 > 0xFFFFFFFFull) return 0;
-    *out_abi = abi;
-    *out_pipe_idx = meta.pipe_idx;
-    *out_row_bytes = (uint32_t)row_bytes64;
-    *out_total_bytes = (size_t)total_bytes64;
-    return 1;
-}
-
 static void vk_graph_destroy_pipelines_unlocked(void) {
     if (g_vk_graph.cached_device != VK_NULL_HANDLE &&
         g_vk_graph.cached_device == g_vk.device &&
@@ -371,23 +327,31 @@ static void vk_graph_destroy_pipelines_unlocked(void) {
                     g_vk.api.destroy_pipeline(g_vk.device, g_vk_graph.pipes[i], NULL);
                 }
             }
+            if (g_vk_graph.pipe_rope_kv_f16 != VK_NULL_HANDLE) {
+                g_vk.api.destroy_pipeline(g_vk.device, g_vk_graph.pipe_rope_kv_f16, NULL);
+            }
+            if (g_vk_graph.pipe_gqa_attn_kv_f16 != VK_NULL_HANDLE) {
+                g_vk.api.destroy_pipeline(g_vk.device, g_vk_graph.pipe_gqa_attn_kv_f16, NULL);
+            }
         }
         if (g_vk.api.destroy_pipeline_layout) {
-            VkPipelineLayout pls[7] = {
+            VkPipelineLayout pls[9] = {
                 g_vk_graph.pl_embed, g_vk_graph.pl_rmsnorm, g_vk_graph.pl_rope,
-                g_vk_graph.pl_attn, g_vk_graph.pl_act, g_vk_graph.pl_elem, g_vk_graph.pl_argmax
+                g_vk_graph.pl_rope_f16, g_vk_graph.pl_attn, g_vk_graph.pl_attn_f16,
+                g_vk_graph.pl_act, g_vk_graph.pl_elem, g_vk_graph.pl_argmax
             };
-            for (size_t i = 0u; i < 7u; ++i) {
+            for (size_t i = 0u; i < 9u; ++i) {
                 if (pls[i] != VK_NULL_HANDLE) {
                     g_vk.api.destroy_pipeline_layout(g_vk.device, pls[i], NULL);
                 }
             }
         }
         if (g_vk.api.destroy_descriptor_set_layout) {
-            VkDescriptorSetLayout dsls[4] = {
-                g_vk_graph.dsl_2, g_vk_graph.dsl_3, g_vk_graph.dsl_7, g_vk_graph.dsl_9
+            VkDescriptorSetLayout dsls[5] = {
+                g_vk_graph.dsl_2, g_vk_graph.dsl_3, g_vk_graph.dsl_5,
+                g_vk_graph.dsl_7, g_vk_graph.dsl_9
             };
-            for (size_t i = 0u; i < 4u; ++i) {
+            for (size_t i = 0u; i < 5u; ++i) {
                 if (dsls[i] != VK_NULL_HANDLE) {
                     g_vk.api.destroy_descriptor_set_layout(g_vk.device, dsls[i], NULL);
                 }
@@ -457,12 +421,15 @@ static int vk_graph_ensure_pipelines_unlocked(void) {
 
     if (vk_graph_create_dsl_and_pl(2u, &g_vk_graph.dsl_2) != 0 ||
         vk_graph_create_dsl_and_pl(3u, &g_vk_graph.dsl_3) != 0 ||
+        vk_graph_create_dsl_and_pl(5u, &g_vk_graph.dsl_5) != 0 ||
         vk_graph_create_dsl_and_pl(7u, &g_vk_graph.dsl_7) != 0 ||
         vk_graph_create_dsl_and_pl(9u, &g_vk_graph.dsl_9) != 0 ||
         vk_graph_create_pl(g_vk.dsl_q, 20u, &g_vk_graph.pl_embed) != 0 ||
         vk_graph_create_pl(g_vk_graph.dsl_3, 24u, &g_vk_graph.pl_rmsnorm) != 0 ||
         vk_graph_create_pl(g_vk_graph.dsl_9, 32u, &g_vk_graph.pl_rope) != 0 ||
+        vk_graph_create_pl(g_vk_graph.dsl_7, 32u, &g_vk_graph.pl_rope_f16) != 0 ||
         vk_graph_create_pl(g_vk_graph.dsl_7, 32u, &g_vk_graph.pl_attn) != 0 ||
+        vk_graph_create_pl(g_vk_graph.dsl_5, 32u, &g_vk_graph.pl_attn_f16) != 0 ||
         vk_graph_create_pl(g_vk_graph.dsl_3, 16u, &g_vk_graph.pl_act) != 0 ||
         vk_graph_create_pl(g_vk_graph.dsl_2, 24u, &g_vk_graph.pl_elem) != 0 ||
         vk_graph_create_pl(g_vk_graph.dsl_2, 8u, &g_vk_graph.pl_argmax) != 0) {
@@ -487,6 +454,13 @@ static int vk_graph_ensure_pipelines_unlocked(void) {
             vk_graph_destroy_pipelines_unlocked();
             return -1;
         }
+    }
+    if (vk_create_compute_pipeline_unlocked(
+            &kPrismSpirvGraphFp16KvModules[0], g_vk_graph.pl_rope_f16, &g_vk_graph.pipe_rope_kv_f16) != 0 ||
+        vk_create_compute_pipeline_unlocked(
+            &kPrismSpirvGraphFp16KvModules[1], g_vk_graph.pl_attn_f16, &g_vk_graph.pipe_gqa_attn_kv_f16) != 0) {
+        vk_graph_destroy_pipelines_unlocked();
+        return -1;
     }
     g_vk_graph.initialized = 1;
     return 0;
@@ -637,7 +611,10 @@ static int vk_graph_upload_embed_f16_unlocked(
         if (g_vk.api.end_command_buffer(g_vk.cmd_buf) != VK_SUCCESS) return -1;
         if (g_vk.api.reset_fences(g_vk.device, 1u, &g_vk.fence) != VK_SUCCESS) return -1;
         VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0u, NULL, NULL, 1u, &g_vk.cmd_buf, 0u, NULL };
-        if (g_vk.api.queue_submit(g_vk.queue, 1u, &si, g_vk.fence) != VK_SUCCESS) return -1;
+        vk_queue_lock();
+        int32_t qrc = g_vk.api.queue_submit(g_vk.queue, 1u, &si, g_vk.fence);
+        vk_queue_unlock();
+        if (qrc != VK_SUCCESS) return -1;
         int32_t wr = g_vk.api.wait_for_fences(g_vk.device, 1u, &g_vk.fence, VK_TRUE, PRISM_VK_GRAPH_FENCE_TIMEOUT_NS);
         if (wr != VK_SUCCESS) {
             vk_recover_wait_failure_unlocked(wr);
@@ -748,10 +725,11 @@ static void vk_graph_cmd_rmsnorm(
     uint32_t num_rows,
     uint32_t dim,
     float eps,
+    uint32_t w_mod_rows,
     uint32_t row_stride
 ) {
     uint32_t pc[6] = {
-        num_rows, dim, vk_graph_f32_bits(eps), 0u, row_stride, 0u
+        num_rows, dim, vk_graph_f32_bits(eps), w_mod_rows, row_stride, 0u
     };
     g_vk.api.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk_graph.pipes[PRISM_VK_GRAPH_PIPE_RMSNORM]);
     g_vk.api.cmd_bind_descriptor_sets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk_graph.pl_rmsnorm, 0u, 1u, &ds, 0u, NULL);
@@ -760,7 +738,29 @@ static void vk_graph_cmd_rmsnorm(
     vk_graph_cmd_barrier_compute(cb);
 }
 
+static void vk_graph_record_quant_prefill_fallback_locked(
+    VkGraphModel* m,
+    const VkGraphWeightOp* op,
+    uint32_t batch_size
+) {
+    m->quant_prefill_gemv_fallback_calls += 1ull;
+    m->quant_prefill_gemv_fallback_tokens += (uint64_t)batch_size;
+    if (!m->quant_prefill_gemv_fallback_logged) {
+        m->quant_prefill_gemv_fallback_logged = 1;
+        fprintf(
+            stderr,
+            "[prism-hal-vulkan] quant prefill fallback to 1D GEMV (model_slot=%u, quant=%s, abi_kind=%u, batch_size=%u, out_dim=%u, in_dim=%u): Vulkan graph accelerates batch>=4 prefill via 2D tiled SGEMM only for F32 weights (abi_kind=6); quantized weights fall back to 1D GGML GEMV per token, which may affect TTFT.\n",
+            (unsigned)m->slot_idx,
+            vk_ggml_abi_name(op->abi_kind),
+            (unsigned)op->abi_kind,
+            (unsigned)batch_size,
+            (unsigned)op->out_dim,
+            (unsigned)op->in_dim);
+    }
+}
+
 static void vk_graph_cmd_gemv(
+    VkGraphModel* m,
     VkCommandBuffer cb,
     const VkGraphWeightOp* op,
     VkDescriptorSet ds,
@@ -786,6 +786,9 @@ static void vk_graph_cmd_gemv(
             vk_graph_cmd_barrier_compute(cb);
             return;
         }
+    }
+    if (batch_size >= 4u && op->abi_kind != 6u) {
+        vk_graph_record_quant_prefill_fallback_locked(m, op, batch_size);
     }
     uint32_t max_rows = vk_effective_max_dispatch_rows_unlocked();
     g_vk.api.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.ggml_pipelines[op->pipe_idx]);
@@ -840,7 +843,7 @@ static void vk_graph_cmd_act_mul(
 }
 
 static void vk_graph_cmd_layer(
-    const VkGraphModel* m,
+    VkGraphModel* m,
     VkCommandBuffer cb,
     uint32_t layer_idx,
     uint32_t batch_size
@@ -854,27 +857,37 @@ static void vk_graph_cmd_layer(
     uint32_t kv_dim = nkv * hd;
     float eps = m->cfg.rms_norm_eps;
 
-    vk_graph_cmd_rmsnorm(cb, lb->ds_input_norm, batch_size, h, eps, h);
+    vk_graph_cmd_rmsnorm(cb, lb->ds_input_norm, batch_size, h, eps, 0u, h);
 
-    vk_graph_cmd_gemv(cb, &lb->q, lb->ds_q, batch_size);
-    vk_graph_cmd_gemv(cb, &lb->k, lb->ds_k, batch_size);
-    vk_graph_cmd_gemv(cb, &lb->v, lb->ds_v, batch_size);
+    vk_graph_cmd_gemv(m, cb, &lb->q, lb->ds_q, batch_size);
+    vk_graph_cmd_gemv(m, cb, &lb->k, lb->ds_k, batch_size);
+    vk_graph_cmd_gemv(m, cb, &lb->v, lb->ds_v, batch_size);
 
     if (lb->ds_q_b != VK_NULL_HANDLE) vk_graph_cmd_elem_ops(cb, lb->ds_q_b, batch_size, q_dim, 1u, 0.0f, 0.0f, 0u);
     if (lb->ds_k_b != VK_NULL_HANDLE) vk_graph_cmd_elem_ops(cb, lb->ds_k_b, batch_size, kv_dim, 1u, 0.0f, 0.0f, 0u);
     if (lb->ds_v_b != VK_NULL_HANDLE) vk_graph_cmd_elem_ops(cb, lb->ds_v_b, batch_size, kv_dim, 1u, 0.0f, 0.0f, 0u);
 
-    if (lb->ds_q_norm != VK_NULL_HANDLE) vk_graph_cmd_rmsnorm(cb, lb->ds_q_norm, batch_size * nq, hd, eps, 0u);
-    if (lb->ds_k_norm != VK_NULL_HANDLE) vk_graph_cmd_rmsnorm(cb, lb->ds_k_norm, batch_size * nkv, hd, eps, 0u);
+    if (lb->ds_q_norm != VK_NULL_HANDLE) {
+        vk_graph_cmd_rmsnorm(cb, lb->ds_q_norm, batch_size * nq, hd, eps, lb->q_norm_mod_rows, 0u);
+    }
+    if (lb->ds_k_norm != VK_NULL_HANDLE) {
+        vk_graph_cmd_rmsnorm(cb, lb->ds_k_norm, batch_size * nkv, hd, eps, lb->k_norm_mod_rows, 0u);
+    }
 
     {
         uint32_t rope_pc[8] = {
             nq, nkv, hd, lb->rot_dim, lb->rope_flags,
             vk_graph_f32_bits(eps), m->cfg.max_seq_len, 0u
         };
-        g_vk.api.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk_graph.pipes[PRISM_VK_GRAPH_PIPE_ROPE_KV8]);
-        g_vk.api.cmd_bind_descriptor_sets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk_graph.pl_rope, 0u, 1u, &lb->ds_rope, 0u, NULL);
-        g_vk.api.cmd_push_constants(cb, g_vk_graph.pl_rope, VK_SHADER_STAGE_COMPUTE_BIT, 0u, 32u, rope_pc);
+        VkPipeline rope_pipe = m->kv_is_fp16
+            ? g_vk_graph.pipe_rope_kv_f16
+            : g_vk_graph.pipes[PRISM_VK_GRAPH_PIPE_ROPE_KV8];
+        VkPipelineLayout rope_pl = m->kv_is_fp16
+            ? g_vk_graph.pl_rope_f16
+            : g_vk_graph.pl_rope;
+        g_vk.api.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, rope_pipe);
+        g_vk.api.cmd_bind_descriptor_sets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, rope_pl, 0u, 1u, &lb->ds_rope, 0u, NULL);
+        g_vk.api.cmd_push_constants(cb, rope_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, 32u, rope_pc);
         g_vk.api.cmd_dispatch(cb, nq + nkv, batch_size, 1u);
         vk_graph_cmd_barrier_compute(cb);
     }
@@ -886,29 +899,39 @@ static void vk_graph_cmd_layer(
             vk_graph_f32_bits(lb->attn_scale), vk_graph_f32_bits(softcap),
             m->cfg.max_seq_len, 0u
         };
-        g_vk.api.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk_graph.pipes[PRISM_VK_GRAPH_PIPE_GQA_ATTN_KV8]);
-        g_vk.api.cmd_bind_descriptor_sets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk_graph.pl_attn, 0u, 1u, &lb->ds_attn, 0u, NULL);
-        g_vk.api.cmd_push_constants(cb, g_vk_graph.pl_attn, VK_SHADER_STAGE_COMPUTE_BIT, 0u, 32u, attn_pc);
+        VkPipeline attn_pipe = m->kv_is_fp16
+            ? g_vk_graph.pipe_gqa_attn_kv_f16
+            : g_vk_graph.pipes[PRISM_VK_GRAPH_PIPE_GQA_ATTN_KV8];
+        VkPipelineLayout attn_pl = m->kv_is_fp16
+            ? g_vk_graph.pl_attn_f16
+            : g_vk_graph.pl_attn;
+        g_vk.api.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, attn_pipe);
+        g_vk.api.cmd_bind_descriptor_sets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, attn_pl, 0u, 1u, &lb->ds_attn, 0u, NULL);
+        g_vk.api.cmd_push_constants(cb, attn_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, 32u, attn_pc);
         g_vk.api.cmd_dispatch(cb, nq, batch_size, 1u);
         vk_graph_cmd_barrier_compute(cb);
     }
 
-    vk_graph_cmd_gemv(cb, &lb->o, lb->ds_o, batch_size);
+    vk_graph_cmd_gemv(m, cb, &lb->o, lb->ds_o, batch_size);
     if (lb->ds_o_b != VK_NULL_HANDLE) vk_graph_cmd_elem_ops(cb, lb->ds_o_b, batch_size, h, 1u, 0.0f, 0.0f, 0u);
-    if (lb->ds_attn_post_norm != VK_NULL_HANDLE) vk_graph_cmd_rmsnorm(cb, lb->ds_attn_post_norm, batch_size, h, eps, h);
+    if (lb->ds_attn_post_norm != VK_NULL_HANDLE) {
+        vk_graph_cmd_rmsnorm(cb, lb->ds_attn_post_norm, batch_size, h, eps, 0u, h);
+    }
     vk_graph_cmd_elem_ops(cb, m->ds_res_add, batch_size, h, 0u, 1.0f, 1.0f, 0u);
 
-    vk_graph_cmd_rmsnorm(cb, lb->ds_post_attn_norm, batch_size, h, eps, h);
-    vk_graph_cmd_gemv(cb, &lb->gate, lb->ds_gate, batch_size);
-    vk_graph_cmd_gemv(cb, &lb->up, lb->ds_up, batch_size);
+    vk_graph_cmd_rmsnorm(cb, lb->ds_post_attn_norm, batch_size, h, eps, 0u, h);
+    vk_graph_cmd_gemv(m, cb, &lb->gate, lb->ds_gate, batch_size);
+    vk_graph_cmd_gemv(m, cb, &lb->up, lb->ds_up, batch_size);
     vk_graph_cmd_act_mul(m, cb, batch_size * lb->inter_dim);
-    vk_graph_cmd_gemv(cb, &lb->down, lb->ds_down, batch_size);
-    if (lb->ds_mlp_post_norm != VK_NULL_HANDLE) vk_graph_cmd_rmsnorm(cb, lb->ds_mlp_post_norm, batch_size, h, eps, h);
+    vk_graph_cmd_gemv(m, cb, &lb->down, lb->ds_down, batch_size);
+    if (lb->ds_mlp_post_norm != VK_NULL_HANDLE) {
+        vk_graph_cmd_rmsnorm(cb, lb->ds_mlp_post_norm, batch_size, h, eps, 0u, h);
+    }
     vk_graph_cmd_elem_ops(cb, m->ds_res_add, batch_size, h, 0u, lb->layer_scalar, lb->layer_scalar, 0u);
 }
 
 static void vk_graph_cmd_head(
-    const VkGraphModel* m,
+    VkGraphModel* m,
     VkCommandBuffer cb,
     uint32_t prefill_last_row,
     int is_prefill,
@@ -920,9 +943,9 @@ static void vk_graph_cmd_head(
 
     if (is_prefill) {
         vk_graph_cmd_elem_ops(cb, m->ds_extract_last, 1u, h, 3u, 0.0f, 0.0f, prefill_last_row);
-        vk_graph_cmd_rmsnorm(cb, m->ds_final_norm_prefill, 1u, h, eps, h);
+        vk_graph_cmd_rmsnorm(cb, m->ds_final_norm_prefill, 1u, h, eps, 0u, h);
     } else {
-        vk_graph_cmd_rmsnorm(cb, m->ds_final_norm_decode, 1u, h, eps, h);
+        vk_graph_cmd_rmsnorm(cb, m->ds_final_norm_decode, 1u, h, eps, 0u, h);
     }
 
     if (hidden_only) {
@@ -938,7 +961,7 @@ static void vk_graph_cmd_head(
         return;
     }
 
-    vk_graph_cmd_gemv(cb, &m->lm_head, m->ds_lm_head, 1u);
+    vk_graph_cmd_gemv(m, cb, &m->lm_head, m->ds_lm_head, 1u);
     if (m->cfg.final_logit_softcap > 0.0f) {
         vk_graph_cmd_elem_ops(cb, m->ds_softcap, 1u, v, 2u, m->cfg.final_logit_softcap, 0.0f, 0u);
     }
@@ -953,15 +976,25 @@ static void vk_graph_cmd_head(
     }
 }
 
-static int vk_graph_submit_and_wait_unlocked(const VkGraphModel* m, VkCommandBuffer cb) {
+static int vk_graph_submit_and_wait_model_locked(VkGraphModel* m, VkCommandBuffer cb) {
     if (g_vk.api.reset_fences(g_vk.device, 1u, &m->fence) != VK_SUCCESS) return -1;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0u, NULL, NULL, 1u, &cb, 0u, NULL };
-    if (g_vk.api.queue_submit(g_vk.queue, 1u, &si, m->fence) != VK_SUCCESS) return -1;
-    int32_t wr = g_vk.api.wait_for_fences(g_vk.device, 1u, &m->fence, VK_TRUE, PRISM_VK_GRAPH_FENCE_TIMEOUT_NS);
-    if (wr != VK_SUCCESS) {
-        vk_recover_wait_failure_unlocked(wr);
+    m->gpu_submitted_pending = 1;
+    vk_queue_lock();
+    int32_t qrc = g_vk.api.queue_submit(g_vk.queue, 1u, &si, m->fence);
+    vk_queue_unlock();
+    if (qrc != VK_SUCCESS) {
+        m->gpu_submitted_pending = 0;
         return -1;
     }
+    int32_t wr = g_vk.api.wait_for_fences(g_vk.device, 1u, &m->fence, VK_TRUE, PRISM_VK_GRAPH_FENCE_TIMEOUT_NS);
+    if (wr != VK_SUCCESS) {
+        vk_dev_lock();
+        vk_recover_wait_failure_unlocked(wr);
+        vk_dev_unlock();
+        return -1;
+    }
+    m->gpu_submitted_pending = 0;
     return 0;
 }
 
@@ -985,6 +1018,23 @@ static size_t vk_graph_scratch_buf_list(const VkGraphModel* m, const VkGraphBuf*
     return 16u;
 }
 
+static size_t vk_graph_layer_kv_buf_list(
+    int kv_is_fp16,
+    const VkGraphLayer* lb,
+    const VkGraphBuf* out[4]
+) {
+    if (kv_is_fp16) {
+        out[0] = &lb->kv_k_f16;
+        out[1] = &lb->kv_v_f16;
+        return 2u;
+    }
+    out[0] = &lb->kv_k_i8;
+    out[1] = &lb->kv_k_scale;
+    out[2] = &lb->kv_v_i8;
+    out[3] = &lb->kv_v_scale;
+    return 4u;
+}
+
 static int vk_graph_record_zero_cmd_unlocked(
     const VkGraphModel* m,
     VkCommandBuffer cb,
@@ -994,11 +1044,9 @@ static int vk_graph_record_zero_cmd_unlocked(
     if (g_vk.api.begin_command_buffer(cb, &bi) != VK_SUCCESS) return -1;
     uint32_t nl = m->cfg.num_layers;
     for (uint32_t l = 0u; l < nl; ++l) {
-        const VkGraphLayer* lb = &m->layers[l];
-        const VkGraphBuf* kv_bufs[4] = {
-            &lb->kv_k_i8, &lb->kv_k_scale, &lb->kv_v_i8, &lb->kv_v_scale
-        };
-        for (size_t k = 0u; k < 4u; ++k) {
+        const VkGraphBuf* kv_bufs[4];
+        size_t n_kv = vk_graph_layer_kv_buf_list(m->kv_is_fp16, &m->layers[l], kv_bufs);
+        for (size_t k = 0u; k < n_kv; ++k) {
             if (kv_bufs[k]->buf != VK_NULL_HANDLE && kv_bufs[k]->size > 0u) {
                 g_vk.api.cmd_fill_buffer(cb, kv_bufs[k]->buf, 0u, VK_WHOLE_SIZE, 0u);
             }
@@ -1031,11 +1079,9 @@ static int vk_graph_record_zero_cmd_unlocked(
 static void vk_graph_volatile_zero_host_unlocked(const VkGraphModel* m) {
     uint32_t nl = m->cfg.num_layers;
     for (uint32_t l = 0u; l < nl; ++l) {
-        const VkGraphLayer* lb = &m->layers[l];
-        const VkGraphBuf* kv_bufs[4] = {
-            &lb->kv_k_i8, &lb->kv_k_scale, &lb->kv_v_i8, &lb->kv_v_scale
-        };
-        for (size_t k = 0u; k < 4u; ++k) {
+        const VkGraphBuf* kv_bufs[4];
+        size_t n_kv = vk_graph_layer_kv_buf_list(m->kv_is_fp16, &m->layers[l], kv_bufs);
+        for (size_t k = 0u; k < n_kv; ++k) {
             vk_graph_volatile_zero(kv_bufs[k]->mapped, kv_bufs[k]->size);
         }
     }
@@ -1091,14 +1137,19 @@ static int vk_graph_record_static_cmds_unlocked(VkGraphModel* m) {
     return 0;
 }
 
-static void vk_graph_free_model_unlocked(VkGraphModel* m) {
+static void vk_graph_free_model(VkGraphModel* m) {
     if (!m) return;
     if (g_vk.device != VK_NULL_HANDLE) {
-        if (g_vk.queue != VK_NULL_HANDLE && g_vk.api.queue_wait_idle) {
-            (void)g_vk.api.queue_wait_idle(g_vk.queue);
-        }
-        if (g_vk.api.device_wait_idle) {
-            (void)g_vk.api.device_wait_idle(g_vk.device);
+        if (m->gpu_submitted_pending) {
+            vk_queue_lock();
+            if (g_vk.queue != VK_NULL_HANDLE && g_vk.api.queue_wait_idle) {
+                (void)g_vk.api.queue_wait_idle(g_vk.queue);
+            }
+            if (g_vk.api.device_wait_idle) {
+                (void)g_vk.api.device_wait_idle(g_vk.device);
+            }
+            vk_queue_unlock();
+            m->gpu_submitted_pending = 0;
         }
         if (m->fence != VK_NULL_HANDLE && g_vk.api.destroy_fence) {
             g_vk.api.destroy_fence(g_vk.device, m->fence, NULL);
@@ -1134,159 +1185,38 @@ static void vk_graph_free_model_unlocked(VkGraphModel* m) {
             }
         }
     }
+    if (m->model_lock_init) {
+        vk_mutex_destroy(&m->model_lock);
+        m->model_lock_init = 0;
+    }
     free(m->all_bufs);
     free(m->layers);
     free(m);
 }
 
-static VkGraphModel* vk_graph_lookup_unlocked(uint64_t model_handle) {
+static VkGraphModel* vk_graph_acquire_model(uint64_t model_handle) {
     if (model_handle == 0u || model_handle > PRISM_VK_GRAPH_MAX_MODELS) return NULL;
-    return g_vk_graph_models[model_handle - 1u];
+    vk_models_lock();
+    VkGraphModel* m = g_vk_graph_models[model_handle - 1u];
+    if (!m || m->destroying) {
+        vk_models_unlock();
+        return NULL;
+    }
+    m->ref_count += 1u;
+    vk_models_unlock();
+    vk_mutex_lock(&m->model_lock);
+    return m;
 }
 
-static int vk_graph_validate_and_precompute(
-    const PrismMetalModelConfig* cfg,
-    const float* embed_tokens,
-    const float* final_norm,
-    const uint8_t* lm_head_w,
-    uint32_t lm_head_quant_mode,
-    const PrismMetalLayerDesc* layers,
-    uint32_t max_wg_x,
-    uint32_t* out_max_q_dim,
-    uint32_t* out_max_kv_dim,
-    uint32_t* out_max_inter,
-    uint32_t* out_max_prefill_chunk
-) {
-    if (!cfg || !layers || !embed_tokens || !final_norm) return 0;
-    if (cfg->num_layers == 0u || cfg->vocab_size == 0u || cfg->hidden_size == 0u ||
-        cfg->intermediate_size == 0u || cfg->max_seq_len == 0u || cfg->num_q_heads == 0u) {
-        return 0;
+static void vk_graph_release_model(VkGraphModel* m) {
+    if (!m) return;
+    vk_mutex_unlock(&m->model_lock);
+    vk_models_lock();
+    uint32_t remaining = (m->ref_count > 0u) ? --m->ref_count : 0u;
+    vk_models_unlock();
+    if (remaining == 0u) {
+        vk_graph_free_model(m);
     }
-    if ((cfg->hidden_size & 1u) != 0u) return 0;
-    if (cfg->head_dim == 0u || cfg->head_dim > 256u || (cfg->head_dim & 3u) != 0u) return 0;
-    if (cfg->moe_num_experts > 0u || cfg->ple_dim > 0u ||
-        cfg->qwen4_hc_count > 0u || cfg->attn_output_gate != 0u) {
-        return 0;
-    }
-    if (cfg->act_kind > PRISM_METAL_ACT_GEGLU) return 0;
-    if (!isfinite(cfg->rms_norm_eps) || cfg->rms_norm_eps < 0.0f ||
-        !isfinite(cfg->swiglu_limit) || !isfinite(cfg->rope_attn_factor) ||
-        !isfinite(cfg->embed_scale) || !isfinite(cfg->attn_logit_softcap) ||
-        !isfinite(cfg->final_logit_softcap)) {
-        return 0;
-    }
-    if (cfg->rope_attn_factor > 0.0f && fabsf(cfg->rope_attn_factor - 1.0f) > 1e-5f) {
-        return 0;
-    }
-    if (cfg->rope_inv_freq_len > 0u && !cfg->rope_inv_freq_global && !cfg->rope_inv_freq_local) {
-        return 0;
-    }
-
-    uint32_t eff_wg_x = (max_wg_x > 0u) ? max_wg_x : 65535u;
-    if ((((cfg->hidden_size >> 1) + 31u) / 32u) > eff_wg_x) return 0;
-    if (cfg->final_logit_softcap > 0.0f && ((cfg->vocab_size + 31u) / 32u) > eff_wg_x) return 0;
-    if ((uint64_t)cfg->vocab_size * (uint64_t)(cfg->hidden_size >> 1) > 0xFFFFFFFFull) return 0;
-
-    {
-        uint32_t lm_abi = 0u, lm_rb = 0u;
-        uint8_t lm_pipe = 0u;
-        size_t lm_bytes = 0u;
-        if (lm_head_w != NULL) {
-            if (lm_head_quant_mode != PRISM_METAL_QUANT_GGML) return 0;
-            if (!vk_graph_resolve_ggml_geom(
-                    cfg->vocab_size, cfg->hidden_size, cfg->lm_head_ggml_type,
-                    &lm_abi, &lm_pipe, &lm_rb, &lm_bytes)) {
-                return 0;
-            }
-        } else {
-            if (!vk_graph_resolve_ggml_geom(
-                    cfg->vocab_size, cfg->hidden_size, 1u /* F16 tied */,
-                    &lm_abi, &lm_pipe, &lm_rb, &lm_bytes)) {
-                return 0;
-            }
-        }
-    }
-
-    uint32_t max_q_dim = 0u, max_kv_dim = 0u, max_inter = cfg->intermediate_size;
-    for (uint32_t l = 0u; l < cfg->num_layers; ++l) {
-        const PrismMetalLayerDesc* ld = &layers[l];
-        if (ld->layer_kind != PRISM_METAL_LAYER_FULL_ATTN || ld->kv_source_layer >= 0) return 0;
-        if (!ld->input_norm || !ld->post_attn_norm) return 0;
-        if (!isfinite(ld->rope_theta) || !isfinite(ld->layer_scalar)) return 0;
-
-        uint32_t l_kv_heads = ld->num_kv_heads ? ld->num_kv_heads : cfg->num_kv_heads;
-        uint32_t l_head_dim = ld->head_dim ? ld->head_dim : cfg->head_dim;
-        uint32_t l_inter = ld->inter_dim ? ld->inter_dim : cfg->intermediate_size;
-        if (l_kv_heads == 0u || (cfg->num_q_heads % l_kv_heads) != 0u || l_inter == 0u) return 0;
-        if (l_head_dim == 0u || l_head_dim > 256u || (l_head_dim & 3u) != 0u) return 0;
-        if ((uint64_t)cfg->max_seq_len * (uint64_t)l_kv_heads * (uint64_t)l_head_dim > 0xFFFFFFFFull) {
-            return 0;
-        }
-
-        uint32_t raw_rot = (ld->partial_rotary_dim == PRISM_METAL_PARTIAL_ROTARY_INHERIT)
-            ? cfg->partial_rotary_dim : ld->partial_rotary_dim;
-        if (raw_rot != PRISM_METAL_PARTIAL_ROTARY_NOPE) {
-            uint32_t eff_rot = (raw_rot > 0u) ? raw_rot : l_head_dim;
-            if (eff_rot > l_head_dim || (eff_rot & 1u) != 0u) return 0;
-            if (cfg->rope_inv_freq_len > 0u) {
-                const float* tbl = (ld->sliding_window > 0u) ? cfg->rope_inv_freq_local : cfg->rope_inv_freq_global;
-                if (tbl != NULL && cfg->rope_inv_freq_len < (eff_rot >> 1)) return 0;
-            }
-        }
-
-        uint32_t q_dim = cfg->num_q_heads * l_head_dim;
-        uint32_t kv_dim = l_kv_heads * l_head_dim;
-        if (q_dim > max_q_dim) max_q_dim = q_dim;
-        if (kv_dim > max_kv_dim) max_kv_dim = kv_dim;
-        if (l_inter > max_inter) max_inter = l_inter;
-
-        const uint32_t slots[7] = {
-            PRISM_VK_GRAPH_SLOT_Q, PRISM_VK_GRAPH_SLOT_K, PRISM_VK_GRAPH_SLOT_V,
-            PRISM_VK_GRAPH_SLOT_O, PRISM_VK_GRAPH_SLOT_GATE, PRISM_VK_GRAPH_SLOT_UP,
-            PRISM_VK_GRAPH_SLOT_DOWN
-        };
-        const void* ptrs[7] = {
-            ld->q_w, ld->k_w, ld->v_w, ld->o_w, ld->gate_w, ld->up_w, ld->down_w
-        };
-        const uint32_t odims[7] = { q_dim, kv_dim, kv_dim, cfg->hidden_size, l_inter, l_inter, cfg->hidden_size };
-        const uint32_t idims[7] = { cfg->hidden_size, cfg->hidden_size, cfg->hidden_size, q_dim, cfg->hidden_size, cfg->hidden_size, l_inter };
-        for (size_t s = 0u; s < 7u; ++s) {
-            uint32_t sq = ld->slot_quant_types[slots[s]];
-            uint32_t abi = 0u, rb = 0u;
-            uint8_t pipe = 0u;
-            size_t tot = 0u;
-            if (!ptrs[s] || !PRISM_METAL_SLOT_IS_SET(sq) ||
-                PRISM_METAL_SLOT_MODE(sq) != PRISM_METAL_QUANT_GGML) {
-                return 0;
-            }
-            if (!vk_graph_resolve_ggml_geom(
-                    odims[s], idims[s], PRISM_METAL_SLOT_GGML_TYPE(sq),
-                    &abi, &pipe, &rb, &tot)) {
-                return 0;
-            }
-        }
-    }
-
-    uint32_t max_elem_dim = cfg->hidden_size;
-    if (max_q_dim > max_elem_dim) max_elem_dim = max_q_dim;
-    if (max_inter > max_elem_dim) max_elem_dim = max_inter;
-    if (((max_elem_dim + 31u) / 32u) > eff_wg_x) return 0;
-
-    uint32_t chunk = (vk_select_gemm_pipeline_unlocked(4u, 16u, 16u) != VK_NULL_HANDLE)
-        ? PRISM_VK_GRAPH_MAX_PREFILL_CHUNK_TILED
-        : PRISM_VK_GRAPH_MAX_PREFILL_CHUNK;
-    while (chunk > 1u) {
-        uint64_t elem_wg = ((uint64_t)chunk * (uint64_t)max_elem_dim + 31ull) / 32ull;
-        uint64_t norm_wg = (uint64_t)chunk * (uint64_t)cfg->num_q_heads;
-        if (elem_wg <= (uint64_t)eff_wg_x && norm_wg <= (uint64_t)eff_wg_x) break;
-        chunk >>= 1;
-    }
-
-    *out_max_q_dim = max_q_dim;
-    *out_max_kv_dim = max_kv_dim;
-    *out_max_inter = max_inter;
-    *out_max_prefill_chunk = chunk;
-    return 1;
 }
 
 static uint64_t vk_graph_create(
@@ -1299,9 +1229,9 @@ static uint64_t vk_graph_create(
     const PrismMetalLayerDesc* layers
 ) {
     (void)lm_head_s;
-    vk_lock();
+    vk_dev_lock();
     if (vk_ensure_ready_unlocked() != PRISM_HAL_OK || vk_graph_ensure_pipelines_unlocked() != 0) {
-        vk_unlock();
+        vk_dev_unlock();
         return 0u;
     }
 
@@ -1309,25 +1239,40 @@ static uint64_t vk_graph_create(
     if (!vk_graph_validate_and_precompute(
             cfg, embed_tokens, final_norm, lm_head_w, lm_head_quant_mode, layers,
             g_vk.max_workgroup_count_x, &max_q_dim, &max_kv_dim, &max_inter, &max_prefill_chunk)) {
-        vk_unlock();
+        vk_dev_unlock();
         return 0u;
     }
 
-    uint32_t slot = PRISM_VK_GRAPH_MAX_MODELS;
+    vk_models_lock();
+    int has_free_slot = 0;
     for (uint32_t i = 0u; i < PRISM_VK_GRAPH_MAX_MODELS; ++i) {
-        if (!g_vk_graph_models[i]) { slot = i; break; }
+        if (!g_vk_graph_models[i]) { has_free_slot = 1; break; }
     }
-    if (slot == PRISM_VK_GRAPH_MAX_MODELS) {
-        vk_unlock();
+    vk_models_unlock();
+    if (!has_free_slot) {
+        vk_dev_unlock();
         return 0u;
     }
+
+    VkBufSlot* iq_slot = vk_find_slot_unlocked(g_vk.iq_table_handle);
+    if (!iq_slot) {
+        vk_dev_unlock();
+        return 0u;
+    }
+    VkGraphBuf iq_wrap = { iq_slot->buffer, iq_slot->memory, iq_slot->byte_len, NULL };
 
     VkGraphModel* m = (VkGraphModel*)calloc(1u, sizeof(VkGraphModel));
     if (!m) {
-        vk_unlock();
+        vk_dev_unlock();
         return 0u;
     }
-    m->slot_idx = slot;
+    if (vk_mutex_init(&m->model_lock) != 0) {
+        free(m);
+        vk_dev_unlock();
+        return 0u;
+    }
+    m->model_lock_init = 1;
+    m->kv_is_fp16 = (cfg->kv_cache_dtype == PRISM_KV_DTYPE_FP16) ? 1 : 0;
     m->cfg = *cfg;
     m->eff_embed_scale = (cfg->embed_scale > 0.0f) ? cfg->embed_scale : 1.0f;
     m->eff_act_kind = ((cfg->attn_flags & PRISM_ATTN_FLAG_GPT_OSS_SWIGLU) != 0u &&
@@ -1338,8 +1283,8 @@ static uint64_t vk_graph_create(
     m->max_inter_dim = max_inter;
     m->layers = (VkGraphLayer*)calloc(cfg->num_layers, sizeof(VkGraphLayer));
     if (!m->layers) {
-        vk_graph_free_model_unlocked(m);
-        vk_unlock();
+        vk_graph_free_model(m);
+        vk_dev_unlock();
         return 0u;
     }
 
@@ -1348,16 +1293,18 @@ static uint64_t vk_graph_create(
     uint32_t chunk = m->max_prefill_chunk;
     if (vk_graph_upload_embed_f16_unlocked(m, embed_tokens, v, h) != 0 ||
         vk_graph_alloc_buf_unlocked(m, (size_t)h * sizeof(float), 0, final_norm, (size_t)h * sizeof(float), &m->final_norm) != 0) {
-        vk_graph_free_model_unlocked(m);
-        vk_unlock();
+        vk_graph_free_model(m);
+        vk_dev_unlock();
         return 0u;
     }
 
     if (lm_head_w != NULL) {
+        uint32_t lm_ggml_type = 0u;
         m->lm_head_tied = 0;
-        if (vk_graph_upload_weight_op(m, lm_head_w, v, h, cfg->lm_head_ggml_type, &m->lm_head) != 0) {
-            vk_graph_free_model_unlocked(m);
-            vk_unlock();
+        if (!vk_graph_resolve_lm_head_ggml_type(cfg, lm_head_quant_mode, &lm_ggml_type) ||
+            vk_graph_upload_weight_op(m, lm_head_w, v, h, lm_ggml_type, &m->lm_head) != 0) {
+            vk_graph_free_model(m);
+            vk_dev_unlock();
             return 0u;
         }
     } else {
@@ -1369,8 +1316,8 @@ static uint64_t vk_graph_create(
         if (!vk_graph_resolve_ggml_geom(
                 v, h, 1u, &m->lm_head.abi_kind, &m->lm_head.pipe_idx,
                 &m->lm_head.row_bytes, &tied_bytes)) {
-            vk_graph_free_model_unlocked(m);
-            vk_unlock();
+            vk_graph_free_model(m);
+            vk_dev_unlock();
             return 0u;
         }
     }
@@ -1391,8 +1338,8 @@ static uint64_t vk_graph_create(
         vk_graph_alloc_buf_unlocked(m, 16u, 1, NULL, 0u, &m->argmax_stage) != 0 ||
         vk_graph_alloc_buf_unlocked(m, (size_t)v * sizeof(float), 1, NULL, 0u, &m->logits_stage) != 0 ||
         vk_graph_alloc_buf_unlocked(m, (size_t)h * sizeof(float), 1, NULL, 0u, &m->hidden_stage) != 0) {
-        vk_graph_free_model_unlocked(m);
-        vk_unlock();
+        vk_graph_free_model(m);
+        vk_dev_unlock();
         return 0u;
     }
 
@@ -1419,7 +1366,13 @@ static uint64_t vk_graph_create(
 
         uint32_t q_dim = cfg->num_q_heads * lb->head_dim;
         uint32_t kv_dim = lb->num_kv_heads * lb->head_dim;
-        size_t hd_bytes = (size_t)lb->head_dim * sizeof(float);
+        uint32_t qn_elems = ld->q_norm_len ? ld->q_norm_len : lb->head_dim;
+        uint32_t kn_elems = ld->k_norm_len ? ld->k_norm_len : lb->head_dim;
+        lb->q_norm_mod_rows = (qn_elems == q_dim && q_dim != lb->head_dim) ? cfg->num_q_heads : 0u;
+        lb->k_norm_mod_rows = (kn_elems == kv_dim && kv_dim != lb->head_dim) ? lb->num_kv_heads : 0u;
+
+        size_t q_norm_bytes = (size_t)qn_elems * sizeof(float);
+        size_t k_norm_bytes = (size_t)kn_elems * sizeof(float);
         size_t h_bytes = (size_t)h * sizeof(float);
         size_t q_bytes = (size_t)q_dim * sizeof(float);
         size_t kv_bytes = (size_t)kv_dim * sizeof(float);
@@ -1428,22 +1381,22 @@ static uint64_t vk_graph_create(
             vk_graph_alloc_buf_unlocked(m, h_bytes, 0, ld->post_attn_norm, h_bytes, &lb->post_attn_norm) != 0 ||
             (ld->attn_post_norm && vk_graph_alloc_buf_unlocked(m, h_bytes, 0, ld->attn_post_norm, h_bytes, &lb->attn_post_norm) != 0) ||
             (ld->mlp_post_norm && vk_graph_alloc_buf_unlocked(m, h_bytes, 0, ld->mlp_post_norm, h_bytes, &lb->mlp_post_norm) != 0) ||
-            (ld->q_norm && vk_graph_alloc_buf_unlocked(m, hd_bytes, 0, ld->q_norm, hd_bytes, &lb->q_norm) != 0) ||
-            (ld->k_norm && vk_graph_alloc_buf_unlocked(m, hd_bytes, 0, ld->k_norm, hd_bytes, &lb->k_norm) != 0) ||
+            (ld->q_norm && vk_graph_alloc_buf_unlocked(m, q_norm_bytes, 0, ld->q_norm, q_norm_bytes, &lb->q_norm) != 0) ||
+            (ld->k_norm && vk_graph_alloc_buf_unlocked(m, k_norm_bytes, 0, ld->k_norm, k_norm_bytes, &lb->k_norm) != 0) ||
             (ld->q_b && vk_graph_alloc_buf_unlocked(m, q_bytes, 0, ld->q_b, q_bytes, &lb->q_b) != 0) ||
             (ld->k_b && vk_graph_alloc_buf_unlocked(m, kv_bytes, 0, ld->k_b, kv_bytes, &lb->k_b) != 0) ||
             (ld->v_b && vk_graph_alloc_buf_unlocked(m, kv_bytes, 0, ld->v_b, kv_bytes, &lb->v_b) != 0) ||
             (ld->o_b && vk_graph_alloc_buf_unlocked(m, h_bytes, 0, ld->o_b, h_bytes, &lb->o_b) != 0)) {
-            vk_graph_free_model_unlocked(m);
-            vk_unlock();
+            vk_graph_free_model(m);
+            vk_dev_unlock();
             return 0u;
         }
 
         if (lb->rot_dim == 0u) {
             float dummy_freq = 1.0f;
             if (vk_graph_alloc_buf_unlocked(m, sizeof(float), 0, &dummy_freq, sizeof(float), &lb->inv_freq) != 0) {
-                vk_graph_free_model_unlocked(m);
-                vk_unlock();
+                vk_graph_free_model(m);
+                vk_dev_unlock();
                 return 0u;
             }
         } else {
@@ -1465,8 +1418,8 @@ static uint64_t vk_graph_create(
             }
             if (vk_graph_alloc_buf_unlocked(
                     m, (size_t)half_r * sizeof(float), 0, src_freqs, (size_t)half_r * sizeof(float), &lb->inv_freq) != 0) {
-                vk_graph_free_model_unlocked(m);
-                vk_unlock();
+                vk_graph_free_model(m);
+                vk_dev_unlock();
                 return 0u;
             }
         }
@@ -1478,25 +1431,36 @@ static uint64_t vk_graph_create(
             vk_graph_upload_weight_op(m, ld->gate_w, lb->inter_dim, h, PRISM_METAL_SLOT_GGML_TYPE(ld->slot_quant_types[PRISM_VK_GRAPH_SLOT_GATE]), &lb->gate) != 0 ||
             vk_graph_upload_weight_op(m, ld->up_w, lb->inter_dim, h, PRISM_METAL_SLOT_GGML_TYPE(ld->slot_quant_types[PRISM_VK_GRAPH_SLOT_UP]), &lb->up) != 0 ||
             vk_graph_upload_weight_op(m, ld->down_w, h, lb->inter_dim, PRISM_METAL_SLOT_GGML_TYPE(ld->slot_quant_types[PRISM_VK_GRAPH_SLOT_DOWN]), &lb->down) != 0) {
-            vk_graph_free_model_unlocked(m);
-            vk_unlock();
+            vk_graph_free_model(m);
+            vk_dev_unlock();
             return 0u;
         }
 
-        size_t kv_i8_bytes = (size_t)cfg->max_seq_len * (size_t)kv_dim;
-        size_t kv_sc_bytes = (size_t)cfg->max_seq_len * (size_t)lb->num_kv_heads * sizeof(float);
-        if (vk_graph_alloc_buf_unlocked(m, kv_i8_bytes, 0, NULL, 0u, &lb->kv_k_i8) != 0 ||
-            vk_graph_alloc_buf_unlocked(m, kv_sc_bytes, 0, NULL, 0u, &lb->kv_k_scale) != 0 ||
-            vk_graph_alloc_buf_unlocked(m, kv_i8_bytes, 0, NULL, 0u, &lb->kv_v_i8) != 0 ||
-            vk_graph_alloc_buf_unlocked(m, kv_sc_bytes, 0, NULL, 0u, &lb->kv_v_scale) != 0) {
-            vk_graph_free_model_unlocked(m);
-            vk_unlock();
-            return 0u;
+        if (m->kv_is_fp16) {
+            size_t kv_f16_bytes = (size_t)cfg->max_seq_len * (size_t)kv_dim * sizeof(uint16_t);
+            if (vk_graph_alloc_buf_unlocked(m, kv_f16_bytes, 0, NULL, 0u, &lb->kv_k_f16) != 0 ||
+                vk_graph_alloc_buf_unlocked(m, kv_f16_bytes, 0, NULL, 0u, &lb->kv_v_f16) != 0) {
+                vk_graph_free_model(m);
+                vk_dev_unlock();
+                return 0u;
+            }
+        } else {
+            size_t kv_i8_bytes = (size_t)cfg->max_seq_len * (size_t)kv_dim;
+            size_t kv_sc_bytes = (size_t)cfg->max_seq_len * (size_t)lb->num_kv_heads * sizeof(float);
+            if (vk_graph_alloc_buf_unlocked(m, kv_i8_bytes, 0, NULL, 0u, &lb->kv_k_i8) != 0 ||
+                vk_graph_alloc_buf_unlocked(m, kv_sc_bytes, 0, NULL, 0u, &lb->kv_k_scale) != 0 ||
+                vk_graph_alloc_buf_unlocked(m, kv_i8_bytes, 0, NULL, 0u, &lb->kv_v_i8) != 0 ||
+                vk_graph_alloc_buf_unlocked(m, kv_sc_bytes, 0, NULL, 0u, &lb->kv_v_scale) != 0) {
+                vk_graph_free_model(m);
+                vk_dev_unlock();
+                return 0u;
+            }
         }
     }
+    vk_dev_unlock();
 
-    VkBufSlot* iq_slot = vk_find_slot_unlocked(g_vk.iq_table_handle);
-    VkGraphBuf iq_wrap = { iq_slot->buffer, iq_slot->memory, iq_slot->byte_len, NULL };
+    /* Phase 2: prepare descriptors and record static command buffers under per-model lock. */
+    vk_mutex_lock(&m->model_lock);
 
     {
         uint32_t max_sets = nl * 20u + 16u;
@@ -1518,14 +1482,14 @@ static uint64_t vk_graph_create(
         if (g_vk.api.create_descriptor_pool(g_vk.device, &dp_ci, NULL, &m->desc_pool) != VK_SUCCESS ||
             g_vk.api.create_command_pool(g_vk.device, &cp_ci, NULL, &m->cmd_pool) != VK_SUCCESS ||
             g_vk.api.create_fence(g_vk.device, &f_ci, NULL, &m->fence) != VK_SUCCESS) {
-            vk_graph_free_model_unlocked(m);
-            vk_unlock();
+            vk_mutex_unlock(&m->model_lock);
+            vk_graph_free_model(m);
             return 0u;
         }
         cb_ai.commandPool = m->cmd_pool;
         if (g_vk.api.allocate_command_buffers(g_vk.device, &cb_ai, cbs) != VK_SUCCESS) {
-            vk_graph_free_model_unlocked(m);
-            vk_unlock();
+            vk_mutex_unlock(&m->model_lock);
+            vk_graph_free_model(m);
             return 0u;
         }
         m->decode_cmds[0] = cbs[0];
@@ -1546,8 +1510,8 @@ static uint64_t vk_graph_create(
         vk_graph_alloc_ds(m->desc_pool, g_vk.dsl_q, &m->ds_lm_head) != 0 ||
         vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_2, &m->ds_softcap) != 0 ||
         vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_2, &m->ds_argmax) != 0) {
-        vk_graph_free_model_unlocked(m);
-        vk_unlock();
+        vk_mutex_unlock(&m->model_lock);
+        vk_graph_free_model(m);
         return 0u;
     }
 
@@ -1574,103 +1538,137 @@ static uint64_t vk_graph_create(
 
     for (uint32_t l = 0u; l < nl; ++l) {
         VkGraphLayer* lb = &m->layers[l];
+        VkDescriptorSetLayout rope_dsl = m->kv_is_fp16 ? g_vk_graph.dsl_7 : g_vk_graph.dsl_9;
+        VkDescriptorSetLayout attn_dsl = m->kv_is_fp16 ? g_vk_graph.dsl_5 : g_vk_graph.dsl_7;
         if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_3, &lb->ds_input_norm) != 0 ||
             vk_graph_alloc_and_bind_gemv_ds(m->desc_pool, &m->act_xb, &lb->q.w, &m->act_q, &iq_wrap, &lb->ds_q) != 0 ||
             vk_graph_alloc_and_bind_gemv_ds(m->desc_pool, &m->act_xb, &lb->k.w, &m->act_k, &iq_wrap, &lb->ds_k) != 0 ||
             vk_graph_alloc_and_bind_gemv_ds(m->desc_pool, &m->act_xb, &lb->v.w, &m->act_v, &iq_wrap, &lb->ds_v) != 0 ||
-            vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_9, &lb->ds_rope) != 0 ||
-            vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_7, &lb->ds_attn) != 0 ||
+            vk_graph_alloc_ds(m->desc_pool, rope_dsl, &lb->ds_rope) != 0 ||
+            vk_graph_alloc_ds(m->desc_pool, attn_dsl, &lb->ds_attn) != 0 ||
             vk_graph_alloc_and_bind_gemv_ds(m->desc_pool, &m->act_attn, &lb->o.w, &m->act_xb, &iq_wrap, &lb->ds_o) != 0 ||
             vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_3, &lb->ds_post_attn_norm) != 0 ||
             vk_graph_alloc_and_bind_gemv_ds(m->desc_pool, &m->act_xb, &lb->gate.w, &m->act_g, &iq_wrap, &lb->ds_gate) != 0 ||
             vk_graph_alloc_and_bind_gemv_ds(m->desc_pool, &m->act_xb, &lb->up.w, &m->act_u, &iq_wrap, &lb->ds_up) != 0 ||
             vk_graph_alloc_and_bind_gemv_ds(m->desc_pool, &m->act_mlp, &lb->down.w, &m->act_xb, &iq_wrap, &lb->ds_down) != 0) {
-            vk_graph_free_model_unlocked(m);
-            vk_unlock();
+            vk_mutex_unlock(&m->model_lock);
+            vk_graph_free_model(m);
             return 0u;
         }
         const VkGraphBuf* b_in[3] = { &m->act_x, &lb->input_norm, &m->act_xb };
         const VkGraphBuf* b_pn[3] = { &m->act_x, &lb->post_attn_norm, &m->act_xb };
-        const VkGraphBuf* b_rp[9] = {
-            &m->act_q, &m->act_k, &m->act_v, &lb->inv_freq,
-            &lb->kv_k_i8, &lb->kv_k_scale, &lb->kv_v_i8, &lb->kv_v_scale, &m->step_params
-        };
-        const VkGraphBuf* b_at[7] = {
-            &m->act_q, &lb->kv_k_i8, &lb->kv_k_scale, &lb->kv_v_i8, &lb->kv_v_scale,
-            &m->act_attn, &m->step_params
-        };
         vk_graph_bind_set_bufs(lb->ds_input_norm, b_in, 3u);
         vk_graph_bind_set_bufs(lb->ds_post_attn_norm, b_pn, 3u);
-        vk_graph_bind_set_bufs(lb->ds_rope, b_rp, 9u);
-        vk_graph_bind_set_bufs(lb->ds_attn, b_at, 7u);
+
+        if (m->kv_is_fp16) {
+            const VkGraphBuf* b_rp_f16[7] = {
+                &m->act_q, &m->act_k, &m->act_v, &lb->inv_freq,
+                &lb->kv_k_f16, &lb->kv_v_f16, &m->step_params
+            };
+            const VkGraphBuf* b_at_f16[5] = {
+                &m->act_q, &lb->kv_k_f16, &lb->kv_v_f16, &m->act_attn, &m->step_params
+            };
+            vk_graph_bind_set_bufs(lb->ds_rope, b_rp_f16, 7u);
+            vk_graph_bind_set_bufs(lb->ds_attn, b_at_f16, 5u);
+        } else {
+            const VkGraphBuf* b_rp[9] = {
+                &m->act_q, &m->act_k, &m->act_v, &lb->inv_freq,
+                &lb->kv_k_i8, &lb->kv_k_scale, &lb->kv_v_i8, &lb->kv_v_scale, &m->step_params
+            };
+            const VkGraphBuf* b_at[7] = {
+                &m->act_q, &lb->kv_k_i8, &lb->kv_k_scale, &lb->kv_v_i8, &lb->kv_v_scale,
+                &m->act_attn, &m->step_params
+            };
+            vk_graph_bind_set_bufs(lb->ds_rope, b_rp, 9u);
+            vk_graph_bind_set_bufs(lb->ds_attn, b_at, 7u);
+        }
 
         if (lb->q_b.buf != VK_NULL_HANDLE) {
-            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_2, &lb->ds_q_b) != 0) { vk_graph_free_model_unlocked(m); vk_unlock(); return 0u; }
+            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_2, &lb->ds_q_b) != 0) { vk_mutex_unlock(&m->model_lock); vk_graph_free_model(m); return 0u; }
             const VkGraphBuf* bs[2] = { &m->act_q, &lb->q_b }; vk_graph_bind_set_bufs(lb->ds_q_b, bs, 2u);
         }
         if (lb->k_b.buf != VK_NULL_HANDLE) {
-            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_2, &lb->ds_k_b) != 0) { vk_graph_free_model_unlocked(m); vk_unlock(); return 0u; }
+            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_2, &lb->ds_k_b) != 0) { vk_mutex_unlock(&m->model_lock); vk_graph_free_model(m); return 0u; }
             const VkGraphBuf* bs[2] = { &m->act_k, &lb->k_b }; vk_graph_bind_set_bufs(lb->ds_k_b, bs, 2u);
         }
         if (lb->v_b.buf != VK_NULL_HANDLE) {
-            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_2, &lb->ds_v_b) != 0) { vk_graph_free_model_unlocked(m); vk_unlock(); return 0u; }
+            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_2, &lb->ds_v_b) != 0) { vk_mutex_unlock(&m->model_lock); vk_graph_free_model(m); return 0u; }
             const VkGraphBuf* bs[2] = { &m->act_v, &lb->v_b }; vk_graph_bind_set_bufs(lb->ds_v_b, bs, 2u);
         }
         if (lb->o_b.buf != VK_NULL_HANDLE) {
-            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_2, &lb->ds_o_b) != 0) { vk_graph_free_model_unlocked(m); vk_unlock(); return 0u; }
+            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_2, &lb->ds_o_b) != 0) { vk_mutex_unlock(&m->model_lock); vk_graph_free_model(m); return 0u; }
             const VkGraphBuf* bs[2] = { &m->act_xb, &lb->o_b }; vk_graph_bind_set_bufs(lb->ds_o_b, bs, 2u);
         }
         if (lb->q_norm.buf != VK_NULL_HANDLE) {
-            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_3, &lb->ds_q_norm) != 0) { vk_graph_free_model_unlocked(m); vk_unlock(); return 0u; }
+            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_3, &lb->ds_q_norm) != 0) { vk_mutex_unlock(&m->model_lock); vk_graph_free_model(m); return 0u; }
             const VkGraphBuf* bs[3] = { &m->act_q, &lb->q_norm, &m->act_q }; vk_graph_bind_set_bufs(lb->ds_q_norm, bs, 3u);
         }
         if (lb->k_norm.buf != VK_NULL_HANDLE) {
-            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_3, &lb->ds_k_norm) != 0) { vk_graph_free_model_unlocked(m); vk_unlock(); return 0u; }
+            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_3, &lb->ds_k_norm) != 0) { vk_mutex_unlock(&m->model_lock); vk_graph_free_model(m); return 0u; }
             const VkGraphBuf* bs[3] = { &m->act_k, &lb->k_norm, &m->act_k }; vk_graph_bind_set_bufs(lb->ds_k_norm, bs, 3u);
         }
         if (lb->attn_post_norm.buf != VK_NULL_HANDLE) {
-            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_3, &lb->ds_attn_post_norm) != 0) { vk_graph_free_model_unlocked(m); vk_unlock(); return 0u; }
+            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_3, &lb->ds_attn_post_norm) != 0) { vk_mutex_unlock(&m->model_lock); vk_graph_free_model(m); return 0u; }
             const VkGraphBuf* bs[3] = { &m->act_xb, &lb->attn_post_norm, &m->act_xb }; vk_graph_bind_set_bufs(lb->ds_attn_post_norm, bs, 3u);
         }
         if (lb->mlp_post_norm.buf != VK_NULL_HANDLE) {
-            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_3, &lb->ds_mlp_post_norm) != 0) { vk_graph_free_model_unlocked(m); vk_unlock(); return 0u; }
+            if (vk_graph_alloc_ds(m->desc_pool, g_vk_graph.dsl_3, &lb->ds_mlp_post_norm) != 0) { vk_mutex_unlock(&m->model_lock); vk_graph_free_model(m); return 0u; }
             const VkGraphBuf* bs[3] = { &m->act_xb, &lb->mlp_post_norm, &m->act_xb }; vk_graph_bind_set_bufs(lb->ds_mlp_post_norm, bs, 3u);
         }
     }
 
     if (vk_graph_record_static_cmds_unlocked(m) != 0 ||
-        vk_graph_submit_and_wait_unlocked(m, m->reset_kv_cmd) != 0) {
-        vk_graph_free_model_unlocked(m);
-        vk_unlock();
+        vk_graph_submit_and_wait_model_locked(m, m->reset_kv_cmd) != 0) {
+        vk_mutex_unlock(&m->model_lock);
+        vk_graph_free_model(m);
         return 0u;
     }
+    vk_mutex_unlock(&m->model_lock);
 
+    vk_models_lock();
+    uint32_t slot = PRISM_VK_GRAPH_MAX_MODELS;
+    for (uint32_t i = 0u; i < PRISM_VK_GRAPH_MAX_MODELS; ++i) {
+        if (!g_vk_graph_models[i]) { slot = i; break; }
+    }
+    if (slot == PRISM_VK_GRAPH_MAX_MODELS) {
+        vk_models_unlock();
+        vk_graph_free_model(m);
+        return 0u;
+    }
+    m->slot_idx = slot;
+    m->ref_count = 1u;
     g_vk_graph_models[slot] = m;
-    vk_unlock();
+    vk_models_unlock();
     return (uint64_t)(slot + 1u);
 }
 
 static void vk_graph_destroy(uint64_t model_handle) {
-    vk_lock();
-    VkGraphModel* m = vk_graph_lookup_unlocked(model_handle);
+    if (model_handle == 0u || model_handle > PRISM_VK_GRAPH_MAX_MODELS) return;
+    vk_models_lock();
+    VkGraphModel* m = g_vk_graph_models[model_handle - 1u];
+    uint32_t remaining = 1u;
     if (m) {
         g_vk_graph_models[model_handle - 1u] = NULL;
-        vk_graph_free_model_unlocked(m);
+        m->destroying = 1;
+        remaining = (m->ref_count > 0u) ? --m->ref_count : 0u;
     }
-    vk_unlock();
+    vk_models_unlock();
+    if (m && remaining == 0u) {
+        vk_graph_free_model(m);
+    }
 }
 
 static void vk_graph_reset_kv(uint64_t model_handle, int secure_zero) {
-    vk_lock();
-    VkGraphModel* m = vk_graph_lookup_unlocked(model_handle);
-    if (m && g_vk.ready) {
+    VkGraphModel* m = vk_graph_acquire_model(model_handle);
+    if (!m) return;
+    if (vk_atomic_load_int(&g_vk.ready)) {
         VkCommandBuffer cb = (secure_zero != 0) ? m->secure_zero_cmd : m->reset_kv_cmd;
-        (void)vk_graph_submit_and_wait_unlocked(m, cb);
+        (void)vk_graph_submit_and_wait_model_locked(m, cb);
         if (secure_zero != 0) {
             vk_graph_volatile_zero_host_unlocked(m);
         }
     }
-    vk_unlock();
+    vk_graph_release_model(m);
 }
 
 static int vk_graph_forward_token_locked(
@@ -1680,7 +1678,7 @@ static int vk_graph_forward_token_locked(
     float* out_logits,
     uint32_t* out_argmax
 ) {
-    if (!g_vk.ready || token_id >= m->cfg.vocab_size || pos >= m->cfg.max_seq_len) return -1;
+    if (!vk_atomic_load_int(&g_vk.ready) || token_id >= m->cfg.vocab_size || pos >= m->cfg.max_seq_len) return -1;
     uint32_t* sp = (uint32_t*)m->step_params.mapped;
     if (!sp) return -1;
     sp[0] = token_id;
@@ -1689,7 +1687,7 @@ static int vk_graph_forward_token_locked(
     sp[3] = 1u;
 
     for (uint32_t c = 0u; c < m->num_decode_cmds; ++c) {
-        if (vk_graph_submit_and_wait_unlocked(m, m->decode_cmds[c]) != 0) return -1;
+        if (vk_graph_submit_and_wait_model_locked(m, m->decode_cmds[c]) != 0) return -1;
     }
     if (out_argmax != NULL) {
         if (!m->argmax_stage.mapped) return -1;
@@ -1697,7 +1695,7 @@ static int vk_graph_forward_token_locked(
     }
     if (out_logits != NULL) {
         if (!m->logits_stage.mapped) return -1;
-        if (vk_graph_submit_and_wait_unlocked(m, m->copy_logits_cmd) != 0) return -1;
+        if (vk_graph_submit_and_wait_model_locked(m, m->copy_logits_cmd) != 0) return -1;
         memcpy(out_logits, m->logits_stage.mapped, (size_t)m->cfg.vocab_size * sizeof(float));
     }
     return 0;
@@ -1710,10 +1708,9 @@ static int vk_graph_forward_token(
     float* out_logits,
     uint32_t* out_argmax
 ) {
-    vk_lock();
-    VkGraphModel* m = vk_graph_lookup_unlocked(model_handle);
+    VkGraphModel* m = vk_graph_acquire_model(model_handle);
     int rc = m ? vk_graph_forward_token_locked(m, token_id, pos, out_logits, out_argmax) : -1;
-    vk_unlock();
+    vk_graph_release_model(m);
     return rc;
 }
 
@@ -1726,7 +1723,7 @@ static int vk_graph_prefill_impl_locked(
     uint32_t* out_last_argmax,
     float* out_last_hidden
 ) {
-    if (!g_vk.ready || !token_ids || num_tokens == 0u ||
+    if (!vk_atomic_load_int(&g_vk.ready) || !token_ids || num_tokens == 0u ||
         start_pos > m->cfg.max_seq_len || num_tokens > (m->cfg.max_seq_len - start_pos)) {
         return -1;
     }
@@ -1789,7 +1786,7 @@ static int vk_graph_prefill_impl_locked(
                 }
             }
             if (g_vk.api.end_command_buffer(cb) != VK_SUCCESS ||
-                vk_graph_submit_and_wait_unlocked(m, cb) != 0) {
+                vk_graph_submit_and_wait_model_locked(m, cb) != 0) {
                 return -1;
             }
         }
@@ -1820,11 +1817,10 @@ static int vk_graph_prefill_tokens(
     float* out_last_logits,
     uint32_t* out_last_argmax
 ) {
-    vk_lock();
-    VkGraphModel* m = vk_graph_lookup_unlocked(model_handle);
+    VkGraphModel* m = vk_graph_acquire_model(model_handle);
     int rc = m ? vk_graph_prefill_impl_locked(
         m, token_ids, num_tokens, start_pos, out_last_logits, out_last_argmax, NULL) : -1;
-    vk_unlock();
+    vk_graph_release_model(m);
     return rc;
 }
 
@@ -1836,12 +1832,26 @@ static int vk_graph_prefill_last_hidden(
     float* out_last_hidden
 ) {
     if (!out_last_hidden) return -1;
-    vk_lock();
-    VkGraphModel* m = vk_graph_lookup_unlocked(model_handle);
+    VkGraphModel* m = vk_graph_acquire_model(model_handle);
     int rc = m ? vk_graph_prefill_impl_locked(
         m, token_ids, num_tokens, start_pos, NULL, NULL, out_last_hidden) : -1;
-    vk_unlock();
+    vk_graph_release_model(m);
     return rc;
+}
+
+PRISM_VK_EXPORT int prism_vk_graph_diag_quant_prefill_fallbacks(
+    uint64_t model_handle,
+    uint64_t* out_calls,
+    uint64_t* out_tokens
+) {
+    if (out_calls) *out_calls = 0ull;
+    if (out_tokens) *out_tokens = 0ull;
+    VkGraphModel* m = vk_graph_acquire_model(model_handle);
+    if (!m) return -1;
+    if (out_calls) *out_calls = m->quant_prefill_gemv_fallback_calls;
+    if (out_tokens) *out_tokens = m->quant_prefill_gemv_fallback_tokens;
+    vk_graph_release_model(m);
+    return 0;
 }
 
 static int vk_graph_attach_ple(

@@ -6,28 +6,160 @@
 
 mod tool_grammar;
 
-pub use tool_grammar::ToolChoiceConstraint;
+pub use tool_grammar::{ToolChoiceConstraint, build_tool_call_lark_grammar};
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use llguidance::api::TopLevelGrammar;
+use llguidance::api::{GrammarInit, ParserLimits, TopLevelGrammar};
 use minijinja::syntax::SyntaxConfig;
 use minijinja::{Environment, Error as MiniJinjaError, ErrorKind as MiniJinjaErrorKind, Value};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::InferError;
-use crate::runtime::tokenizer::ChatMessageInput;
+use crate::runtime::tokenizer::{ChatMessageInput, StructuredChatMessage};
 
-/// OpenAI `response_format` subset supported by L1.
-#[derive(Debug, Clone, Deserialize)]
+/// OpenAI `response_format` subset and free-grammar extensions (`regex`, `lark`, `gbnf`) supported by L1.
+#[derive(Debug, Clone)]
 pub struct ResponseFormatDto {
-    #[serde(rename = "type")]
     pub kind: String,
-    #[serde(default)]
     pub json_schema: Option<JsonSchemaSpecDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponseFormatWire {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    json_schema: Option<JsonSchemaSpecDto>,
+    #[serde(default)]
+    regex: Option<String>,
+    #[serde(default)]
+    lark: Option<String>,
+    #[serde(default)]
+    gbnf: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ResponseFormatDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = ResponseFormatWire::deserialize(deserializer)?;
+        let json_schema = match wire.kind.as_str() {
+            "regex" => wire
+                .regex
+                .map(|r| JsonSchemaSpecDto {
+                    name: "regex".to_owned(),
+                    schema: serde_json::Value::String(r),
+                    strict: None,
+                })
+                .or(wire.json_schema),
+            "lark" => wire
+                .lark
+                .map(|l| JsonSchemaSpecDto {
+                    name: "lark".to_owned(),
+                    schema: serde_json::Value::String(l),
+                    strict: None,
+                })
+                .or(wire.json_schema),
+            "gbnf" => wire
+                .gbnf
+                .map(|g| JsonSchemaSpecDto {
+                    name: "gbnf".to_owned(),
+                    schema: serde_json::Value::String(g),
+                    strict: None,
+                })
+                .or(wire.json_schema),
+            _ => wire.json_schema,
+        };
+        Ok(Self {
+            kind: wire.kind,
+            json_schema,
+        })
+    }
+}
+
+impl ResponseFormatDto {
+    #[must_use]
+    pub fn text() -> Self {
+        Self {
+            kind: "text".to_owned(),
+            json_schema: None,
+        }
+    }
+
+    #[must_use]
+    pub fn json_object() -> Self {
+        Self {
+            kind: "json_object".to_owned(),
+            json_schema: None,
+        }
+    }
+
+    #[must_use]
+    pub fn json_schema(spec: JsonSchemaSpecDto) -> Self {
+        Self {
+            kind: "json_schema".to_owned(),
+            json_schema: Some(spec),
+        }
+    }
+
+    #[must_use]
+    pub fn regex(pattern: impl Into<String>) -> Self {
+        Self {
+            kind: "regex".to_owned(),
+            json_schema: Some(JsonSchemaSpecDto {
+                name: "regex".to_owned(),
+                schema: serde_json::Value::String(pattern.into()),
+                strict: None,
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn lark(grammar: impl Into<String>) -> Self {
+        Self {
+            kind: "lark".to_owned(),
+            json_schema: Some(JsonSchemaSpecDto {
+                name: "lark".to_owned(),
+                schema: serde_json::Value::String(grammar.into()),
+                strict: None,
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn gbnf(grammar: impl Into<String>) -> Self {
+        Self {
+            kind: "gbnf".to_owned(),
+            json_schema: Some(JsonSchemaSpecDto {
+                name: "gbnf".to_owned(),
+                schema: serde_json::Value::String(grammar.into()),
+                strict: None,
+            }),
+        }
+    }
+
+    fn grammar_text(&self, field: &str) -> Result<&str, InferError> {
+        let raw = self
+            .json_schema
+            .as_ref()
+            .and_then(|s| s.schema.as_str())
+            .ok_or_else(|| {
+                InferError::InvalidRequest(format!(
+                    "response_format.type='{field}' requires a non-empty '{field}' string"
+                ))
+            })?;
+        if raw.is_empty() {
+            return Err(InferError::InvalidRequest(format!(
+                "response_format.{field} must not be empty"
+            )));
+        }
+        Ok(raw)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -37,6 +169,201 @@ pub struct JsonSchemaSpecDto {
     pub schema: serde_json::Value,
     #[serde(default)]
     pub strict: Option<bool>,
+}
+
+/// Translates a llama.cpp-style GBNF grammar into `llguidance` Lark syntax.
+pub fn gbnf_to_lark(gbnf: &str) -> Result<String, InferError> {
+    let mut rules: Vec<(String, String)> = Vec::new();
+    for raw_line in gbnf.lines() {
+        let stripped = strip_gbnf_line_comment(raw_line);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((name, rhs)) = split_gbnf_rule_header(trimmed) {
+            rules.push((name.to_owned(), rhs.to_owned()));
+        } else if let Some((_, last_rhs)) = rules.last_mut() {
+            last_rhs.push(' ');
+            last_rhs.push_str(trimmed);
+        } else {
+            return Err(InferError::InvalidRequest(
+                "invalid GBNF grammar: expected `<rule> ::= ...`".to_owned(),
+            ));
+        }
+    }
+    if rules.is_empty() {
+        return Err(InferError::InvalidRequest(
+            "GBNF grammar must not be empty".to_owned(),
+        ));
+    }
+    let has_root = rules.iter().any(|(name, _)| name == "root" || name == "start");
+    if !has_root {
+        return Err(InferError::InvalidRequest(
+            "GBNF grammar must define a 'root' rule".to_owned(),
+        ));
+    }
+
+    let mut lark = String::new();
+    for (idx, (name, rhs)) in rules.iter().enumerate() {
+        if idx > 0 {
+            lark.push('\n');
+        }
+        let lark_name = map_gbnf_rule_name(name);
+        let lark_rhs = translate_gbnf_body(rhs)?;
+        if lark_rhs.trim().is_empty() {
+            return Err(InferError::InvalidRequest(format!(
+                "GBNF rule '{name}' has an empty body"
+            )));
+        }
+        lark.push_str(&lark_name);
+        lark.push_str(": ");
+        lark.push_str(&lark_rhs);
+    }
+    Ok(lark)
+}
+
+fn map_gbnf_rule_name(name: &str) -> String {
+    if name == "root" || name == "start" {
+        return "start".to_owned();
+    }
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push_str("r_");
+    for ch in name.chars() {
+        if ch == '-' {
+            out.push('_');
+        } else {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn strip_gbnf_line_comment(line: &str) -> &str {
+    let mut in_str = false;
+    let mut in_class = false;
+    let mut escape = false;
+    for (idx, ch) in line.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_str {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if in_class {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == ']' {
+                in_class = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '[' => in_class = true,
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn split_gbnf_rule_header(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+    {
+        i += 1;
+    }
+    let name = &line[..i];
+    let rest = line[i..].trim_start();
+    let rhs = rest.strip_prefix("::=")?;
+    Some((name, rhs.trim()))
+}
+
+fn translate_gbnf_body(rhs: &str) -> Result<String, InferError> {
+    let mut out = String::with_capacity(rhs.len() + 8);
+    let chars: Vec<char> = rhs.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '"' {
+            out.push('"');
+            i += 1;
+            let mut closed = false;
+            while i < chars.len() {
+                let c = chars[i];
+                out.push(c);
+                i += 1;
+                if c == '\\' && i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                } else if c == '"' {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return Err(InferError::InvalidRequest(
+                    "unterminated string literal in GBNF grammar".to_owned(),
+                ));
+            }
+            continue;
+        }
+        if ch == '[' {
+            out.push_str("/[");
+            i += 1;
+            let mut closed = false;
+            while i < chars.len() {
+                let c = chars[i];
+                i += 1;
+                if c == '\\' && i < chars.len() {
+                    out.push('\\');
+                    out.push(chars[i]);
+                    i += 1;
+                } else if c == ']' {
+                    closed = true;
+                    break;
+                } else if c == '/' {
+                    out.push_str("\\/");
+                } else {
+                    out.push(c);
+                }
+            }
+            if !closed {
+                return Err(InferError::InvalidRequest(
+                    "unterminated character class `[...]` in GBNF grammar".to_owned(),
+                ));
+            }
+            out.push_str("]/");
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            i += 1;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '-')
+            {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            out.push_str(&map_gbnf_rule_name(&ident));
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    Ok(out)
 }
 
 /// Validated `llguidance` grammar handle with `<think>` two-phase delayed activation state.
@@ -58,7 +385,7 @@ impl StructuredGrammarPlan {
         let Some(rf) = response_format else {
             return Ok(None);
         };
-        let mut schema_value = match rf.kind.as_str() {
+        let grammar = match rf.kind.as_str() {
             "text" => return Ok(None),
             "json_object" => {
                 let mut obj = serde_json::Map::new();
@@ -66,12 +393,15 @@ impl StructuredGrammarPlan {
                     "type".to_owned(),
                     serde_json::Value::String("object".to_owned()),
                 );
-                serde_json::Value::Object(obj)
+                let mut schema_value = serde_json::Value::Object(obj);
+                inject_default_x_guidance(&mut schema_value);
+                TopLevelGrammar::from_json_schema(schema_value)
             }
             "json_schema" => {
                 let spec = rf.json_schema.as_ref().ok_or_else(|| {
                     InferError::InvalidRequest(
-                        "response_format.type='json_schema' requires json_schema.schema".to_owned(),
+                        "response_format.type='json_schema' requires json_schema.schema"
+                            .to_owned(),
                     )
                 })?;
                 if !spec.schema.is_object() {
@@ -79,7 +409,28 @@ impl StructuredGrammarPlan {
                         "response_format.json_schema.schema must be a JSON object".to_owned(),
                     ));
                 }
-                spec.schema.clone()
+                let mut schema_value = spec.schema.clone();
+                inject_default_x_guidance(&mut schema_value);
+                TopLevelGrammar::from_json_schema(schema_value)
+            }
+            "regex" => {
+                let pattern = rf.grammar_text("regex")?;
+                let grammar = TopLevelGrammar::from_regex(pattern);
+                validate_llguidance_grammar(&grammar, "regex")?;
+                grammar
+            }
+            "lark" => {
+                let lark = rf.grammar_text("lark")?;
+                let grammar = TopLevelGrammar::from_lark(lark.to_owned());
+                validate_llguidance_grammar(&grammar, "lark")?;
+                grammar
+            }
+            "gbnf" => {
+                let gbnf = rf.grammar_text("gbnf")?;
+                let lark = gbnf_to_lark(gbnf)?;
+                let grammar = TopLevelGrammar::from_lark(lark);
+                validate_llguidance_grammar(&grammar, "gbnf")?;
+                grammar
             }
             other => {
                 return Err(InferError::InvalidRequest(format!(
@@ -88,23 +439,9 @@ impl StructuredGrammarPlan {
             }
         };
 
-        // Disable unconstrained whitespace loops (`\n  \n  ...`) under greedy decoding unless
-        // the caller explicitly configured `x-guidance`.
-        if let Some(obj) = schema_value.as_object_mut()
-            && !obj.contains_key("x-guidance")
-        {
-            let mut xg = serde_json::Map::new();
-            xg.insert(
-                "whitespace_flexible".to_owned(),
-                serde_json::Value::Bool(false),
-            );
-            obj.insert("x-guidance".to_owned(), serde_json::Value::Object(xg));
-        }
-
-        let grammar = TopLevelGrammar::from_json_schema(schema_value);
         // Validate grammar serializes cleanly for llguidance runtime.
         serde_json::to_string(&grammar).map_err(|e| {
-            InferError::InvalidRequest(format!("invalid llguidance json_schema: {e}"))
+            InferError::InvalidRequest(format!("invalid llguidance grammar: {e}"))
         })?;
 
         let delay_until_think_close = matches!(explicit_thinking, Some(true));
@@ -115,6 +452,33 @@ impl StructuredGrammarPlan {
             auto_disable_thinking,
         }))
     }
+}
+
+fn inject_default_x_guidance(schema_value: &mut serde_json::Value) {
+    // Disable unconstrained whitespace loops (`\n  \n  ...`) under greedy decoding unless
+    // the caller explicitly configured `x-guidance`.
+    if let Some(obj) = schema_value.as_object_mut()
+        && !obj.contains_key("x-guidance")
+    {
+        let mut xg = serde_json::Map::new();
+        xg.insert(
+            "whitespace_flexible".to_owned(),
+            serde_json::Value::Bool(false),
+        );
+        obj.insert("x-guidance".to_owned(), serde_json::Value::Object(xg));
+    }
+}
+
+fn validate_llguidance_grammar(grammar: &TopLevelGrammar, kind: &str) -> Result<(), InferError> {
+    if let Some(err) = GrammarInit::Serialized(grammar.clone())
+        .validate(None, ParserLimits::default())
+        .into_error()
+    {
+        return Err(InferError::InvalidRequest(format!(
+            "invalid llguidance {kind} grammar: {err}"
+        )));
+    }
+    Ok(())
 }
 
 /// Official `minijinja` HuggingFace `chat_template` renderer.
@@ -227,8 +591,21 @@ impl ChatTemplateRenderer {
         tools: Option<&[serde_json::Value]>,
         enable_thinking: Option<bool>,
     ) -> String {
+        let structured: Vec<StructuredChatMessage> =
+            messages.iter().map(StructuredChatMessage::from).collect();
+        self.render_structured_messages(&structured, tools, enable_thinking)
+    }
+
+    /// Renders structured chat messages, injecting non-empty `name`, `tool_call_id`,
+    /// `reasoning_content`, and `tool_calls` fields into each `minijinja` message dict.
+    pub fn render_structured_messages(
+        &self,
+        messages: &[StructuredChatMessage],
+        tools: Option<&[serde_json::Value]>,
+        enable_thinking: Option<bool>,
+    ) -> String {
         if let Some(tpl) = &self.template {
-            match self.render_minijinja(tpl, messages, tools, enable_thinking) {
+            match self.render_minijinja_structured(tpl, messages, tools, enable_thinking) {
                 Ok(mut rendered) => {
                     if enable_thinking == Some(false) {
                         if rendered.ends_with("<think>\n") {
@@ -254,10 +631,23 @@ impl ChatTemplateRenderer {
         render_chatml_fallback(messages, enable_thinking)
     }
 
+    #[cfg(test)]
     fn render_minijinja(
         &self,
         tpl: &str,
         messages: &[ChatMessageInput],
+        tools: Option<&[serde_json::Value]>,
+        enable_thinking: Option<bool>,
+    ) -> Result<String, Arc<minijinja::Error>> {
+        let structured: Vec<StructuredChatMessage> =
+            messages.iter().map(StructuredChatMessage::from).collect();
+        self.render_minijinja_structured(tpl, &structured, tools, enable_thinking)
+    }
+
+    fn render_minijinja_structured(
+        &self,
+        tpl: &str,
+        messages: &[StructuredChatMessage],
         tools: Option<&[serde_json::Value]>,
         enable_thinking: Option<bool>,
     ) -> Result<String, Arc<minijinja::Error>> {
@@ -297,6 +687,19 @@ impl ChatTemplateRenderer {
                 let mut map = BTreeMap::new();
                 map.insert("role".to_owned(), Value::from(m.role.as_str()));
                 map.insert("content".to_owned(), Value::from(m.content.as_str()));
+                if let Some(name) = m.name.as_deref().filter(|s| !s.is_empty()) {
+                    map.insert("name".to_owned(), Value::from(name));
+                }
+                if let Some(call_id) = m.tool_call_id.as_deref().filter(|s| !s.is_empty()) {
+                    map.insert("tool_call_id".to_owned(), Value::from(call_id));
+                }
+                if let Some(rc) = m.reasoning_content.as_deref().filter(|s| !s.is_empty()) {
+                    map.insert("reasoning_content".to_owned(), Value::from(rc));
+                }
+                if let Some(tc) = m.tool_calls.as_deref().filter(|v| !v.is_empty()) {
+                    let vals: Vec<Value> = tc.iter().map(json_to_minijinja_value).collect();
+                    map.insert("tool_calls".to_owned(), Value::from(vals));
+                }
                 Value::from(map)
             })
             .collect();
@@ -420,7 +823,7 @@ fn json_to_minijinja_value(v: &serde_json::Value) -> Value {
 
 fn render_gemma4_fallback(
     bos_token: &str,
-    messages: &[ChatMessageInput],
+    messages: &[StructuredChatMessage],
     enable_thinking: Option<bool>,
 ) -> String {
     let mut out = String::new();
@@ -462,7 +865,7 @@ fn render_gemma4_fallback(
 }
 
 fn render_chatml_fallback(
-    messages: &[ChatMessageInput],
+    messages: &[StructuredChatMessage],
     enable_thinking: Option<bool>,
 ) -> String {
     let mut out = String::new();
@@ -1328,5 +1731,145 @@ mod tests {
         assert_eq!(d1.reasoning_content + &d2.reasoning_content + &tail.reasoning_content, "23*19=437");
         assert_eq!(d1.content + &d2.content + &tail.content, "444");
         assert!(parser.thinking_closed());
+    }
+    #[test]
+    fn free_grammar_response_formats_compile_and_enforce_constraints()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use llguidance::toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
+        use llguidance::{Matcher, ParserFactory};
+
+        struct ByteTokEnv(TokTrie);
+        impl TokenizerEnv for ByteTokEnv {
+            fn tok_trie(&self) -> &TokTrie {
+                &self.0
+            }
+            fn tokenize_bytes(&self, s: &[u8]) -> Vec<TokenId> {
+                s.iter().map(|&b| TokenId::from(b)).collect()
+            }
+            fn tokenize_is_canonical(&self) -> bool {
+                true
+            }
+        }
+
+        let mut words: Vec<Vec<u8>> = (0u8..=255).map(|b| vec![b]).collect();
+        let eos = words.len() as TokenId;
+        let mut eos_word = b"<|eos|>".to_vec();
+        eos_word.insert(0, TokTrie::SPECIAL_TOKEN_MARKER);
+        words.push(eos_word);
+        let info = TokRxInfo::new(words.len() as u32, eos);
+        let tok_env: TokEnv = Arc::new(ByteTokEnv(TokTrie::from(&info, &words)));
+        let factory = ParserFactory::new_simple(&tok_env)
+            .unwrap_or_else(|e| panic!("ParserFactory::new_simple failed: {e}"));
+
+        let accepts = |plan: &StructuredGrammarPlan, text: &str| -> bool {
+            let mut matcher = Matcher::new(factory.create_parser(plan.grammar.clone()));
+            if matcher.get_error().is_some() {
+                return false;
+            }
+            let toks: Vec<TokenId> = text.as_bytes().iter().map(|&b| TokenId::from(b)).collect();
+            let Ok(consumed) = matcher.try_consume_tokens(&toks) else {
+                return false;
+            };
+            consumed == toks.len() && matcher.is_accepting().unwrap_or(false)
+        };
+
+        // 1) Regex via JSON wire format
+        let regex_rf: ResponseFormatDto =
+            serde_json::from_str(r#"{"type":"regex","regex":"[a-z]+-[0-9]{2}"}"#)?;
+        let regex_plan = StructuredGrammarPlan::from_request(Some(&regex_rf), None)?
+            .ok_or("expected regex plan")?;
+        assert!(accepts(&regex_plan, "ok-42"));
+        assert!(!accepts(&regex_plan, "OK-42"));
+        assert!(!accepts(&regex_plan, "ok-4"));
+
+        // 2) Lark via JSON wire format
+        let lark_rf: ResponseFormatDto = serde_json::from_str(
+            r#"{"type":"lark","lark":"start: \"YES\" | \"NO\""}"#,
+        )?;
+        let lark_plan = StructuredGrammarPlan::from_request(Some(&lark_rf), None)?
+            .ok_or("expected lark plan")?;
+        assert!(accepts(&lark_plan, "YES"));
+        assert!(!accepts(&lark_plan, "MAYBE"));
+
+        // 3) GBNF via JSON wire format (with hyphenated rule & char class)
+        let gbnf_rf: ResponseFormatDto = serde_json::from_str(
+            r#"{"type":"gbnf","gbnf":"root ::= \"id:\" ws [0-9]+\nws ::= \" \""}"#,
+        )?;
+        let gbnf_plan = StructuredGrammarPlan::from_request(Some(&gbnf_rf), None)?
+            .ok_or("expected gbnf plan")?;
+        assert!(accepts(&gbnf_plan, "id: 123"));
+        assert!(!accepts(&gbnf_plan, "id: abc"));
+
+        // 4) Invalid inputs fail fast at L1
+        assert!(StructuredGrammarPlan::from_request(Some(&ResponseFormatDto::regex("[unclosed")), None).is_err());
+        assert!(StructuredGrammarPlan::from_request(Some(&ResponseFormatDto::regex("")), None).is_err());
+        assert!(StructuredGrammarPlan::from_request(Some(&ResponseFormatDto::lark("not_start: \"a\"")), None).is_err());
+        assert!(StructuredGrammarPlan::from_request(Some(&ResponseFormatDto::gbnf("missing_root ::= \"a\"")), None).is_err());
+        assert!(StructuredGrammarPlan::from_request(Some(&ResponseFormatDto::gbnf("root ::= \"unterminated")), None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn structured_messages_inject_tool_call_id_and_reasoning_content_into_jinja()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::runtime::tokenizer::{HfTokenizer, StructuredChatMessage};
+
+        let tpl = concat!(
+            "{% for m in messages %}",
+            "<|im_start|>{{ m.role }}",
+            "{% if m.name is defined %} name={{ m.name }}{% endif %}",
+            "{% if m.tool_call_id is defined %} call_id={{ m.tool_call_id }}{% endif %}",
+            "\n",
+            "{% if m.reasoning_content is defined %}<think>{{ m.reasoning_content }}</think>{% endif %}",
+            "{{ m.content }}",
+            "{% if m.tool_calls is defined %} calls={{ m.tool_calls | length }}:{{ m.tool_calls[0].function.name }}{% endif %}",
+            "<|im_end|>\n",
+            "{% endfor %}",
+        );
+        let renderer = ChatTemplateRenderer::from_template_str(tpl);
+        let tc: serde_json::Value = serde_json::from_str(
+            r#"{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}"#,
+        )?;
+        let msgs = vec![
+            StructuredChatMessage {
+                role: "assistant".to_owned(),
+                content: String::new(),
+                name: None,
+                tool_call_id: None,
+                reasoning_content: Some("need weather".to_owned()),
+                tool_calls: Some(vec![tc]),
+            },
+            StructuredChatMessage {
+                role: "tool".to_owned(),
+                content: "{\"temp\":22}".to_owned(),
+                name: Some("get_weather".to_owned()),
+                tool_call_id: Some("call_1".to_owned()),
+                reasoning_content: Some(String::new()),
+                tool_calls: None,
+            },
+        ];
+
+        let rendered = renderer.render_structured_messages(&msgs, None, None);
+        assert!(rendered.contains("<think>need weather</think>"), "got: {rendered}");
+        assert!(rendered.contains("calls=1:get_weather"), "got: {rendered}");
+        assert!(rendered.contains("name=get_weather call_id=call_1"), "got: {rendered}");
+        assert!(!rendered.contains("<think></think>"), "empty reasoning_content leaked: {rendered}");
+
+        // Also verify HfTokenizer::apply_chat_template_structured path.
+        let tok_dir = tempfile::tempdir()?;
+        let tok_json = r#"{
+            "model": {
+                "type": "BPE",
+                "vocab": {"<unk>": 0, "a": 1},
+                "merges": []
+            }
+        }"#;
+        std::fs::write(tok_dir.path().join("tokenizer.json"), tok_json)?;
+        std::fs::write(tok_dir.path().join("chat_template.jinja"), tpl)?;
+        let tok = HfTokenizer::from_model_dir(tok_dir.path())?;
+        let via_tok = tok.apply_chat_template_structured(&msgs, None, None);
+        assert_eq!(via_tok, rendered);
+        Ok(())
     }
 }

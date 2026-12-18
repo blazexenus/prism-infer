@@ -1,20 +1,52 @@
 import type { PrismFetch } from "@prism-infer/sdk";
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import type {
   ConnectionMode,
   DesktopHardwarePreferences,
   DesktopPreferences,
   DesktopRuntimeState,
-  HttpIpcFrame,
-  HttpIpcRequest,
   LocalHttpBridgeStatus,
   ThemePreference,
 } from "./types.ts";
 
 const FALLBACK_ORIGIN = "http://prism.local";
-const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 
-let requestSequence = 0;
+export type SidecarStatusKind = "starting" | "running" | "crashed" | "stopped";
+
+export interface SidecarStatusSnapshot {
+  status: SidecarStatusKind;
+  pid: number | null;
+  baseUrl: string | null;
+  udsPath: string | null;
+  restartCount: number;
+  lastExitCode: number | null;
+  lastExitReason: string | null;
+  stderrTail: string[];
+  hardwareRestartRequired: boolean;
+  externalBridgeBearerKey?: string | null;
+}
+
+export interface SidecarConnectionInfo {
+  baseUrl: string;
+  sessionToken: string;
+  status: SidecarStatusKind;
+  restartCount: number;
+  lastExitReason: string | null;
+  externalBridgeBearerKey?: string | null;
+  udsPath?: string | null;
+  connectionMode?: ConnectionMode;
+  remoteProxyBaseUrl?: string | null;
+}
+
+export interface TauriSidecarFetchOptions {
+  getConnection?: () => Promise<SidecarConnectionInfo>;
+  invalidateConnection?: () => void;
+  fetchImpl?: typeof globalThis.fetch;
+  recordScanDir?: (dir: string) => void;
+}
+
+let cachedConnection: SidecarConnectionInfo | null = null;
+let inFlightConnection: Promise<SidecarConnectionInfo> | null = null;
 
 /** Detect whether the frontend is executing inside the Tauri 2 desktop shell. */
 export function isTauriRuntime(): boolean {
@@ -33,15 +65,7 @@ function createAbortError(reason?: unknown): Error {
   return err;
 }
 
-function nextRequestId(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  requestSequence += 1;
-  return `ipc-${Date.now()}-${requestSequence}`;
-}
-
-function toRelativeIpcUri(rawUrl: string): string {
+function toRelativePath(rawUrl: string): string {
   const baseOrigin =
     typeof window !== "undefined" && window.location?.origin
       ? window.location.origin
@@ -51,218 +75,229 @@ function toRelativeIpcUri(rawUrl: string): string {
   return relative.startsWith("/") ? relative : `/${relative}`;
 }
 
-function collectHeaderPairs(
+function buildMergedHeaders(
   baseHeaders: Headers | undefined,
   overrideHeaders: HeadersInit | undefined,
-): [string, string][] {
+  sessionToken: string,
+): Headers {
   const merged = new Headers(baseHeaders);
   if (overrideHeaders) {
-    const incoming = new Headers(overrideHeaders);
-    incoming.forEach((value, key) => {
+    new Headers(overrideHeaders).forEach((value, key) => {
       merged.set(key, value);
     });
   }
-  const pairs: [string, string][] = [];
-  merged.forEach((value, key) => {
-    pairs.push([key, value]);
-  });
-  return pairs;
+  if (sessionToken && !merged.has("authorization")) {
+    merged.set("Authorization", `Bearer ${sessionToken}`);
+  }
+  return merged;
 }
 
-async function readBodyBytes(
-  method: string,
-  input: Request | URL | string,
-  init?: RequestInit,
-): Promise<number[]> {
-  if (init?.body !== undefined && init.body !== null) {
-    const buf = await new Response(init.body).arrayBuffer();
-    return Array.from(new Uint8Array(buf));
+function resolveTargetBase(conn: SidecarConnectionInfo): string {
+  if (conn.connectionMode === "remote_daemon") {
+    const proxyBase = conn.remoteProxyBaseUrl?.trim().replace(/\/+$/, "");
+    if (!proxyBase) {
+      throw new Error("Remote daemon loopback proxy URL is unavailable.");
+    }
+    return proxyBase;
   }
-  if (input instanceof Request && input.body !== null && method !== "GET" && method !== "HEAD") {
-    const buf = await input.clone().arrayBuffer();
-    return Array.from(new Uint8Array(buf));
+
+  const base = conn.baseUrl.trim().replace(/\/+$/, "");
+  if (conn.status !== "running" || !base) {
+    const reason = conn.lastExitReason ? `: ${conn.lastExitReason}` : "";
+    throw new Error(`Prism sidecar is ${conn.status}${reason}`);
   }
-  return [];
+  return base;
+}
+
+function isReadableStreamBody(body: BodyInit | null | undefined): boolean {
+  return typeof ReadableStream !== "undefined" && body instanceof ReadableStream;
+}
+
+function tryExtractScanDirFromBody(body: BodyInit | null | undefined): string | null {
+  if (typeof body === "string") {
+    try {
+      const parsed = JSON.parse(body) as { dir?: unknown };
+      return typeof parsed.dir === "string" && parsed.dir.trim() ? parsed.dir.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+    try {
+      const bytes =
+        body instanceof ArrayBuffer
+          ? new Uint8Array(body)
+          : new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+      const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { dir?: unknown };
+      return typeof parsed.dir === "string" && parsed.dir.trim() ? parsed.dir.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** Clear the in-memory sidecar connection cache (tokens are never stored in web storage). */
+export function invalidateSidecarConnectionCache(): void {
+  cachedConnection = null;
+}
+
+/** Fetch read-only loopback connection metadata & ephemeral 256-bit session token from Tauri. */
+export async function getSidecarConnection(forceRefresh = false): Promise<SidecarConnectionInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error("Sidecar connection requested outside Tauri desktop runtime.");
+  }
+  if (!forceRefresh && cachedConnection && cachedConnection.status === "running") {
+    return cachedConnection;
+  }
+  if (!forceRefresh && inFlightConnection) {
+    return inFlightConnection;
+  }
+  const pending = invoke<SidecarConnectionInfo>("prism_get_sidecar_connection")
+    .then((info) => {
+      cachedConnection = info.status === "running" ? info : null;
+      return info;
+    })
+    .finally(() => {
+      if (inFlightConnection === pending) {
+        inFlightConnection = null;
+      }
+    });
+  inFlightConnection = pending;
+  return pending;
 }
 
 /**
- * Adapts standard Web `fetch` calls to Tauri 2 streaming `prism_http_ipc` + `Channel<HttpIpcFrame>`,
- * forwarding `AbortSignal` cancellations immediately to `prism_http_abort`.
+ * Direct WebView-to-Sidecar native `fetch` transport.
+ *
+ * Streams `FormData`, `Blob`, `Uint8Array`, and `ReadableStream` SSE directly over loopback
+ * HTTP with in-memory `Authorization: Bearer <sessionToken>` (zero JSON `number[]` serialization).
  */
-export function createTauriIpcFetch(): PrismFetch {
-  const tauriFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    if (!isTauriRuntime()) {
-      throw new Error("Tauri IPC transport invoked outside Tauri desktop runtime.");
+export function createTauriIpcFetch(options: TauriSidecarFetchOptions = {}): PrismFetch {
+  const readConn = options.getConnection ?? (() => getSidecarConnection(false));
+  const refreshConn = options.invalidateConnection ?? (() => invalidateSidecarConnectionCache());
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const recordScanDir =
+    options.recordScanDir ??
+    ((dir: string) => {
+      if (isTauriRuntime()) {
+        void invoke<void>("prism_record_scan_dir", { dir }).catch(() => undefined);
+      }
+    });
+
+  const tauriDirectFetch = async (
+    input: RequestInfo | URL,
+    init?: RequestInit,
+  ): Promise<Response> => {
+    if (!options.getConnection && !isTauriRuntime()) {
+      throw new Error("Tauri desktop transport invoked outside Tauri desktop runtime.");
     }
 
     const reqObj = input instanceof Request ? input : null;
     const rawUrl = input instanceof Request ? input.url : input instanceof URL ? input.href : input;
     const method = (init?.method ?? reqObj?.method ?? "GET").toUpperCase();
-    const uri = toRelativeIpcUri(rawUrl);
-    const headers = collectHeaderPairs(reqObj?.headers, init?.headers);
+    const relativePath = toRelativePath(rawUrl);
     const signal = init?.signal ?? reqObj?.signal;
 
     if (signal?.aborted) {
       throw createAbortError(signal.reason);
     }
 
-    const body = await readBodyBytes(method, input, init);
-    if (signal?.aborted) {
-      throw createAbortError(signal.reason);
+    let bodyInit: BodyInit | null | undefined = init?.body;
+    if (
+      bodyInit === undefined &&
+      reqObj &&
+      reqObj.body !== null &&
+      method !== "GET" &&
+      method !== "HEAD"
+    ) {
+      bodyInit = await reqObj.clone().arrayBuffer();
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
     }
 
-    const requestId = nextRequestId();
+    const canRetryBody = !isReadableStreamBody(bodyInit);
 
-    return new Promise<Response>((resolve, reject) => {
-      let settledHead = false;
-      let streamClosed = false;
-      let abortRequested = false;
-      let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
-
-      const cleanupAbort = () => {
-        if (signal) {
-          signal.removeEventListener("abort", handleAbort);
-        }
-      };
-
-      const triggerRemoteAbort = () => {
-        if (abortRequested) {
-          return;
-        }
-        abortRequested = true;
-        void invoke<boolean>("prism_http_abort", { request_id: requestId }).catch(() => false);
-      };
-
-      const closeStream = () => {
-        if (!streamClosed && streamController) {
-          streamClosed = true;
-          try {
-            streamController.close();
-          } catch {
-            // Stream already closed or cancelled by consumer.
-          }
-        }
-      };
-
-      const failStream = (err: Error) => {
-        if (!streamClosed && streamController) {
-          streamClosed = true;
-          try {
-            streamController.error(err);
-          } catch {
-            // Stream already errored or cancelled by consumer.
-          }
-        }
-      };
-
-      const handleAbort = () => {
-        cleanupAbort();
-        triggerRemoteAbort();
-        const abortErr = createAbortError(signal?.reason);
-        if (!settledHead) {
-          settledHead = true;
-          reject(abortErr);
-          return;
-        }
-        failStream(abortErr);
-      };
-
-      if (signal) {
-        signal.addEventListener("abort", handleAbort, { once: true });
-      }
-
-      const stream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          streamController = controller;
-        },
-        cancel() {
-          streamClosed = true;
-          cleanupAbort();
-          triggerRemoteAbort();
-        },
-      });
-
-      const onFrame = new Channel<HttpIpcFrame>((frame) => {
-        switch (frame.kind) {
-          case "head": {
-            if (settledHead) {
-              return;
-            }
-            settledHead = true;
-            const responseHeaders = new Headers(frame.headers);
-            const hasNullBody = NULL_BODY_STATUSES.has(frame.status);
-            if (hasNullBody) {
-              closeStream();
-              cleanupAbort();
-            }
-            resolve(
-              new Response(hasNullBody ? null : stream, {
-                status: frame.status,
-                headers: responseHeaders,
-              }),
-            );
-            return;
-          }
-          case "chunk": {
-            if (!streamClosed && streamController && frame.data.length > 0) {
-              streamController.enqueue(new Uint8Array(frame.data));
-            }
-            return;
-          }
-          case "end": {
-            cleanupAbort();
-            if (!settledHead) {
-              settledHead = true;
-              reject(
-                abortRequested
-                  ? createAbortError(signal?.reason)
-                  : new Error("HTTP IPC stream ended before receiving response headers."),
-              );
-              return;
-            }
-            closeStream();
-            return;
-          }
-          case "error": {
-            cleanupAbort();
-            const ipcErr = new Error(`[${frame.code}] ${frame.message}`);
-            if (!settledHead) {
-              settledHead = true;
-              reject(ipcErr);
-              return;
-            }
-            failStream(ipcErr);
-          }
-        }
-      });
-
-      const payload: HttpIpcRequest = {
-        request_id: requestId,
+    const executeWithConnection = async (conn: SidecarConnectionInfo): Promise<Response> => {
+      const targetBase = resolveTargetBase(conn);
+      const headers = buildMergedHeaders(reqObj?.headers, init?.headers, conn.sessionToken);
+      const fetchInit: RequestInit = {
+        ...init,
         method,
-        uri,
         headers,
-        body,
+        signal,
       };
+      if (method !== "GET" && method !== "HEAD" && bodyInit !== undefined) {
+        fetchInit.body = bodyInit;
+      }
+      return fetchImpl(`${targetBase}${relativePath}`, fetchInit);
+    };
 
-      void invoke<void>("prism_http_ipc", { req: payload, on_frame: onFrame }).catch((err) => {
-        cleanupAbort();
-        const invokeErr = err instanceof Error ? err : new Error(String(err));
-        if (!settledHead) {
-          settledHead = true;
-          reject(invokeErr);
-          return;
-        }
-        failStream(invokeErr);
-      });
-    });
+    let conn = await readConn();
+    if (conn.connectionMode !== "remote_daemon" && conn.status !== "running") {
+      refreshConn();
+      conn = await readConn();
+    }
+
+    let response: Response;
+    try {
+      response = await executeWithConnection(conn);
+    } catch (err) {
+      if (signal?.aborted || !canRetryBody) {
+        throw err;
+      }
+      refreshConn();
+      const nextConn = await readConn();
+      response = await executeWithConnection(nextConn);
+    }
+
+    if (response.status === 401 && canRetryBody && !signal?.aborted) {
+      refreshConn();
+      const nextConn = await readConn();
+      if (
+        nextConn.sessionToken !== conn.sessionToken ||
+        nextConn.baseUrl !== conn.baseUrl ||
+        nextConn.remoteProxyBaseUrl !== conn.remoteProxyBaseUrl
+      ) {
+        response = await executeWithConnection(nextConn);
+      }
+    }
+
+    if (
+      response.ok &&
+      method === "POST" &&
+      relativePath.split("?")[0] === "/admin/v1/studio/scan-models"
+    ) {
+      const scanDir = tryExtractScanDirFromBody(bodyInit);
+      if (scanDir) {
+        recordScanDir(scanDir);
+      }
+    }
+
+    return response;
   };
 
-  return tauriFetch as PrismFetch;
+  return tauriDirectFetch as PrismFetch;
 }
+
+/** Alias for [`createTauriIpcFetch`] emphasizing direct loopback Sidecar transport. */
+export const createDesktopSidecarFetch = createTauriIpcFetch;
 
 /** Query current desktop runtime snapshot via `prism_desktop_state`. */
 export async function getDesktopState(): Promise<DesktopRuntimeState> {
   return invoke<DesktopRuntimeState>("prism_desktop_state");
+}
+
+/** Query supervised `prism serve` sidecar health, exit status, and stderr tail. */
+export async function getSidecarStatus(): Promise<SidecarStatusSnapshot> {
+  return invoke<SidecarStatusSnapshot>("prism_sidecar_status");
+}
+
+/** Restart the supervised `prism serve` sidecar in-app (applies saved hardware config). */
+export async function restartSidecar(): Promise<SidecarStatusSnapshot> {
+  invalidateSidecarConnectionCache();
+  return invoke<SidecarStatusSnapshot>("prism_restart_sidecar");
 }
 
 /** Switch desktop connection mode (`local_engine` vs `remote_daemon`), keeping any API key in memory. */
@@ -271,6 +306,7 @@ export async function setConnectionMode(params: {
   remoteBaseUrl?: string | null;
   remoteApiKey?: string | null;
 }): Promise<DesktopRuntimeState> {
+  invalidateSidecarConnectionCache();
   return invoke<DesktopRuntimeState>("prism_set_connection_mode", {
     mode: params.mode,
     remote_base_url: params.remoteBaseUrl ?? null,
@@ -283,6 +319,7 @@ export async function toggleLocalHttp(params: {
   enable: boolean;
   listenAddr?: string | null;
 }): Promise<LocalHttpBridgeStatus> {
+  invalidateSidecarConnectionCache();
   return invoke<LocalHttpBridgeStatus>("prism_toggle_local_http", {
     enable: params.enable,
     listen_addr: params.listenAddr ?? null,
@@ -310,6 +347,34 @@ export async function pickFile(params?: {
   });
 }
 
+/** Open native OS file or directory picker dialog. */
+export async function openDialog(params?: {
+  directory?: boolean;
+  title?: string | null;
+  extensions?: string[] | null;
+}): Promise<string | null> {
+  if (params?.directory) {
+    return pickDirectory(params.title ?? null);
+  }
+  return pickFile({
+    title: params?.title ?? null,
+    extensions: params?.extensions ?? null,
+  });
+}
+
+/** Open native OS save-file dialog via Tauri `prism_save_file` (`dialog:allow-save`). */
+export async function saveDialog(params?: {
+  title?: string | null;
+  defaultPath?: string | null;
+  extensions?: string[] | null;
+}): Promise<string | null> {
+  return invoke<string | null>("prism_save_file", {
+    title: params?.title ?? null,
+    default_name: params?.defaultPath ?? null,
+    extensions: params?.extensions ?? null,
+  });
+}
+
 /** Export sanitized desktop diagnostics JSON via `prism_export_diagnostics`. */
 export async function exportDiagnostics(): Promise<string> {
   return invoke<string>("prism_export_diagnostics");
@@ -319,6 +384,7 @@ export async function exportDiagnostics(): Promise<string> {
 export async function setHardwareConfig(
   hardware: DesktopHardwarePreferences,
 ): Promise<DesktopRuntimeState> {
+  invalidateSidecarConnectionCache();
   return invoke<DesktopRuntimeState>("prism_set_hardware_config", { hardware });
 }
 

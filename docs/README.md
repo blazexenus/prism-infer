@@ -1,6 +1,6 @@
 # prism-infer 文档
 
-`prism-infer`（`0.1.0-alpha1`）的技术文档与使用指南。
+`prism-infer`（`0.1.0-alpha2`）的技术文档与使用指南。
 
 ## 文档目录
 

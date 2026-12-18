@@ -1,4 +1,4 @@
-export type ChatMessageRole = "user" | "assistant";
+export type ChatMessageRole = "user" | "assistant" | "tool";
 
 export type ChatApiMode = "openai" | "anthropic";
 
@@ -29,6 +29,7 @@ export interface TurnMetrics {
   readonly completionTokens: number | null;
   readonly cachedTokens: number | null;
   readonly elapsedMs: number | null;
+  readonly cacheStatus?: string | null;
 }
 
 export interface ChatTurn {
@@ -38,6 +39,8 @@ export interface ChatTurn {
   readonly reasoning: string;
   readonly attachments: readonly ChatAttachment[];
   readonly toolCalls?: readonly ChatToolCall[];
+  readonly toolCallId?: string;
+  readonly toolName?: string;
   readonly metrics?: TurnMetrics;
   readonly error?: string;
   readonly stopped?: boolean;
@@ -57,6 +60,8 @@ export interface ChatParams {
   jsonSchemaText: string;
   toolsEnabled: boolean;
   toolsJsonText: string;
+  cacheSalt: string;
+  noDiskCache: boolean;
 }
 
 export const DEFAULT_JSON_SCHEMA_TEXT = JSON.stringify(
@@ -108,6 +113,8 @@ export const DEFAULT_CHAT_PARAMS: ChatParams = {
   jsonSchemaText: DEFAULT_JSON_SCHEMA_TEXT,
   toolsEnabled: false,
   toolsJsonText: DEFAULT_TOOLS_JSON_TEXT,
+  cacheSalt: "",
+  noDiskCache: false,
 };
 
 export interface ParsedSseUsage {

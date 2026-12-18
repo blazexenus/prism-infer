@@ -6,11 +6,19 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use prism_hal::DecodeFloorReport;
 use serde::Serialize;
 
+
+mod buckets;
+
+use self::buckets::{
+    MetricsBucket, TPOT_BUCKET_LABELS, TPOT_BUCKET_LEN, TTFT_BUCKET_LABELS, TTFT_BUCKET_LEN,
+    append_prometheus_histogram,
+    gbps_to_bps_u64, sanitize_prom_label,
+};
 const EMA_UNINITIALIZED: u64 = u64::MAX;
 const BYTES_PER_GB_F64: f64 = 1_000_000_000.0;
 
@@ -32,23 +40,6 @@ impl RadixCacheTier {
         }
     }
 }
-
-const TTFT_BUCKET_BOUNDS_US: [u64; 11] = [
-    5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000,
-    10_000_000,
-];
-const TTFT_BUCKET_LABELS: [&str; 11] = [
-    "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10",
-];
-const TTFT_BUCKET_LEN: usize = 12;
-
-const TPOT_BUCKET_BOUNDS_US: [u64; 10] = [
-    2_000, 5_000, 10_000, 20_000, 35_000, 50_000, 100_000, 250_000, 500_000, 1_000_000,
-];
-const TPOT_BUCKET_LABELS: [&str; 10] = [
-    "0.002", "0.005", "0.01", "0.02", "0.035", "0.05", "0.1", "0.25", "0.5", "1",
-];
-const TPOT_BUCKET_LEN: usize = 11;
 
 /// Snapshot of lock-free engine telemetry counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -267,13 +258,10 @@ impl TelemetrySnapshot {
     }
 }
 
-/// Global lock-free telemetry collector shared across L1/L3/L4.
+/// Global lock-free telemetry collector shared across L1/L3/L4 with optional per-model buckets.
 #[derive(Debug, Default)]
 pub struct TelemetryCollector {
-    prefill_tokens_total: AtomicU64,
-    decode_tokens_total: AtomicU64,
-    mtp_draft_tokens_total: AtomicU64,
-    mtp_accepted_tokens_total: AtomicU64,
+    global: MetricsBucket,
     spec_drafted_tokens: AtomicU64,
     spec_accepted_tokens: AtomicU64,
     spec_verify_steps: AtomicU64,
@@ -282,39 +270,19 @@ pub struct TelemetryCollector {
     spec_naive_cold_read_bytes: AtomicU64,
     decode_floor_measured_bps: AtomicU64,
     decode_floor_hardware_bps: AtomicU64,
-    expert_cache_hits_total: AtomicU64,
-    expert_cache_misses_total: AtomicU64,
-    cold_read_bytes_total: AtomicU64,
-    expert_cache_hit_rate_ema_bps: AtomicU64,
     vendor_gemm_dispatches_total: AtomicU64,
     fallback_gemm_dispatches_total: AtomicU64,
-    state_pool_blocks_used: AtomicU64,
-    state_pool_blocks_total: AtomicU64,
-    radix_cache_hits_l1_gpu_tokens_total: AtomicU64,
-    radix_cache_hits_l2_pinned_tokens_total: AtomicU64,
-    radix_cache_hits_l3_nvme_tokens_total: AtomicU64,
-    lifo_preemptions_total: AtomicU64,
     spec_draft_degradations_total: AtomicU64,
     model_expert_cache_hit_ratios: Mutex<BTreeMap<String, f64>>,
     kernel_dispatches_by_path: Mutex<BTreeMap<String, u64>>,
-    ttft_ms_sum: AtomicU64,
-    ttft_samples: AtomicU64,
-    ttft_max_ms: AtomicU64,
-    ttft_buckets: [AtomicU64; TTFT_BUCKET_LEN],
-    tpot_us_sum: AtomicU64,
-    tpot_samples: AtomicU64,
-    tpot_max_us: AtomicU64,
-    tpot_buckets: [AtomicU64; TPOT_BUCKET_LEN],
+    model_buckets: Mutex<BTreeMap<String, Arc<MetricsBucket>>>,
 }
 
 impl TelemetryCollector {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            prefill_tokens_total: AtomicU64::new(0),
-            decode_tokens_total: AtomicU64::new(0),
-            mtp_draft_tokens_total: AtomicU64::new(0),
-            mtp_accepted_tokens_total: AtomicU64::new(0),
+            global: MetricsBucket::new(),
             spec_drafted_tokens: AtomicU64::new(0),
             spec_accepted_tokens: AtomicU64::new(0),
             spec_verify_steps: AtomicU64::new(0),
@@ -323,43 +291,71 @@ impl TelemetryCollector {
             spec_naive_cold_read_bytes: AtomicU64::new(0),
             decode_floor_measured_bps: AtomicU64::new(0),
             decode_floor_hardware_bps: AtomicU64::new(0),
-            expert_cache_hits_total: AtomicU64::new(0),
-            expert_cache_misses_total: AtomicU64::new(0),
-            cold_read_bytes_total: AtomicU64::new(0),
-            expert_cache_hit_rate_ema_bps: AtomicU64::new(EMA_UNINITIALIZED),
             vendor_gemm_dispatches_total: AtomicU64::new(0),
             fallback_gemm_dispatches_total: AtomicU64::new(0),
-            state_pool_blocks_used: AtomicU64::new(0),
-            state_pool_blocks_total: AtomicU64::new(0),
-            radix_cache_hits_l1_gpu_tokens_total: AtomicU64::new(0),
-            radix_cache_hits_l2_pinned_tokens_total: AtomicU64::new(0),
-            radix_cache_hits_l3_nvme_tokens_total: AtomicU64::new(0),
-            lifo_preemptions_total: AtomicU64::new(0),
             spec_draft_degradations_total: AtomicU64::new(0),
             model_expert_cache_hit_ratios: Mutex::new(BTreeMap::new()),
             kernel_dispatches_by_path: Mutex::new(BTreeMap::new()),
-            ttft_ms_sum: AtomicU64::new(0),
-            ttft_samples: AtomicU64::new(0),
-            ttft_max_ms: AtomicU64::new(0),
-            ttft_buckets: [const { AtomicU64::new(0) }; TTFT_BUCKET_LEN],
-            tpot_us_sum: AtomicU64::new(0),
-            tpot_samples: AtomicU64::new(0),
-            tpot_max_us: AtomicU64::new(0),
-            tpot_buckets: [const { AtomicU64::new(0) }; TPOT_BUCKET_LEN],
+            model_buckets: Mutex::new(BTreeMap::new()),
         }
     }
 
+    fn model_bucket(&self, model_id: &str) -> Arc<MetricsBucket> {
+        let key = sanitize_prom_label(model_id);
+        let mut guard = self
+            .model_buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(MetricsBucket::new())),
+        )
+    }
+
+    /// Registers a per-model telemetry bucket (idempotent).
+    pub fn register_model_telemetry(&self, model_id: &str) {
+        let _ = self.model_bucket(model_id);
+    }
+
+    /// Removes all per-model telemetry state when a model is unloaded.
+    pub fn remove_model_telemetry(&self, model_id: &str) {
+        let key = sanitize_prom_label(model_id);
+        {
+            let mut guard = self
+                .model_buckets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.remove(&key);
+        }
+        self.remove_model_expert_cache_hit_ratio(model_id);
+    }
+
     pub fn record_prefill_tokens(&self, count: u64) {
-        self.prefill_tokens_total.fetch_add(count, Ordering::Relaxed);
+        self.global.record_prefill_tokens(count);
+    }
+
+    pub fn record_model_prefill_tokens(&self, model_id: &str, count: u64) {
+        self.global.record_prefill_tokens(count);
+        self.model_bucket(model_id).record_prefill_tokens(count);
     }
 
     pub fn record_decode_tokens(&self, count: u64) {
-        self.decode_tokens_total.fetch_add(count, Ordering::Relaxed);
+        self.global.record_decode_tokens(count);
+    }
+
+    pub fn record_model_decode_tokens(&self, model_id: &str, count: u64) {
+        self.global.record_decode_tokens(count);
+        self.model_bucket(model_id).record_decode_tokens(count);
     }
 
     pub fn record_mtp_step(&self, drafted: u64, accepted: u64) {
-        self.mtp_draft_tokens_total.fetch_add(drafted, Ordering::Relaxed);
-        self.mtp_accepted_tokens_total.fetch_add(accepted, Ordering::Relaxed);
+        self.global.record_mtp_step(drafted, accepted);
+    }
+
+    pub fn record_model_mtp_step(&self, model_id: &str, drafted: u64, accepted: u64) {
+        self.global.record_mtp_step(drafted, accepted);
+        self.model_bucket(model_id).record_mtp_step(drafted, accepted);
     }
 
     /// Records one `Prism-SpecOffload` verification round (drafted/accepted tokens and verify latency).
@@ -401,42 +397,27 @@ impl TelemetryCollector {
     }
 
     pub fn record_cold_read_bytes(&self, bytes: u64) {
-        if bytes > 0 {
-            self.cold_read_bytes_total.fetch_add(bytes, Ordering::Relaxed);
-        }
+        self.global.record_cold_read_bytes(bytes);
     }
 
     pub fn record_expert_cache_with_cold_bytes(&self, hits: u64, misses: u64, cold_bytes: u64) {
-        if hits > 0 {
-            self.expert_cache_hits_total.fetch_add(hits, Ordering::Relaxed);
-        }
-        if misses > 0 {
-            self.expert_cache_misses_total.fetch_add(misses, Ordering::Relaxed);
-        }
-        if cold_bytes > 0 {
-            self.cold_read_bytes_total.fetch_add(cold_bytes, Ordering::Relaxed);
-        }
-        let total = hits.saturating_add(misses);
-        if let Some(raw_bps) = hits.saturating_mul(10_000).checked_div(total) {
-            let sample_bps = raw_bps.min(10_000);
-            let mut cur = self.expert_cache_hit_rate_ema_bps.load(Ordering::Relaxed);
-            loop {
-                let next = if cur == EMA_UNINITIALIZED {
-                    sample_bps
-                } else {
-                    (cur.saturating_mul(3).saturating_add(sample_bps)) / 4
-                };
-                match self.expert_cache_hit_rate_ema_bps.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(observed) => cur = observed,
-                }
-            }
-        }
+        self.global
+            .record_expert_cache_with_cold_bytes(hits, misses, cold_bytes);
+    }
+
+    pub fn record_model_expert_cache_with_cold_bytes(
+        &self,
+        model_id: &str,
+        hits: u64,
+        misses: u64,
+        cold_bytes: u64,
+    ) {
+        self.global
+            .record_expert_cache_with_cold_bytes(hits, misses, cold_bytes);
+        let bucket = self.model_bucket(model_id);
+        bucket.record_expert_cache_with_cold_bytes(hits, misses, cold_bytes);
+        let snap = bucket.snapshot();
+        self.record_model_expert_cache_hit_ratio(model_id, snap.expert_cache_hit_rate());
     }
 
     pub fn record_gemm_dispatch(&self, vendor: bool) {
@@ -449,36 +430,36 @@ impl TelemetryCollector {
 
     /// Records the live KV/state pool block occupancy (`used` / `total`).
     pub fn record_state_pool_blocks(&self, used: u64, total: u64) {
-        self.state_pool_blocks_used.store(used, Ordering::Relaxed);
-        self.state_pool_blocks_total.store(total, Ordering::Relaxed);
+        self.global.record_state_pool_blocks(used, total);
+    }
+
+    /// Records per-model KV/state pool block occupancy (`used` / `total`).
+    pub fn record_model_state_pool_blocks(&self, model_id: &str, used: u64, total: u64) {
+        self.model_bucket(model_id)
+            .record_state_pool_blocks(used, total);
     }
 
     /// Records Radix prefix cache hit tokens for a specific storage tier.
     pub fn record_radix_cache_hits(&self, tier: RadixCacheTier, tokens: u64) {
-        if tokens == 0 {
-            return;
-        }
-        match tier {
-            RadixCacheTier::L1Gpu => {
-                self.radix_cache_hits_l1_gpu_tokens_total
-                    .fetch_add(tokens, Ordering::Relaxed);
-            }
-            RadixCacheTier::L2Pinned => {
-                self.radix_cache_hits_l2_pinned_tokens_total
-                    .fetch_add(tokens, Ordering::Relaxed);
-            }
-            RadixCacheTier::L3Nvme => {
-                self.radix_cache_hits_l3_nvme_tokens_total
-                    .fetch_add(tokens, Ordering::Relaxed);
-            }
-        }
+        self.global.record_radix_cache_hits(tier, tokens);
+    }
+
+    /// Records per-model Radix prefix cache hit tokens for a specific storage tier.
+    pub fn record_model_radix_cache_hits(&self, model_id: &str, tier: RadixCacheTier, tokens: u64) {
+        self.global.record_radix_cache_hits(tier, tokens);
+        self.model_bucket(model_id)
+            .record_radix_cache_hits(tier, tokens);
     }
 
     /// Records LIFO preemption events executed under memory pressure.
     pub fn record_lifo_preemptions(&self, count: u64) {
-        if count > 0 {
-            self.lifo_preemptions_total.fetch_add(count, Ordering::Relaxed);
-        }
+        self.global.record_lifo_preemptions(count);
+    }
+
+    /// Records per-model LIFO preemption events executed under memory pressure.
+    pub fn record_model_lifo_preemptions(&self, model_id: &str, count: u64) {
+        self.global.record_lifo_preemptions(count);
+        self.model_bucket(model_id).record_lifo_preemptions(count);
     }
 
     /// Records a per-model MoE expert cache hit ratio in `[0.0, 1.0]`.
@@ -548,90 +529,70 @@ impl TelemetryCollector {
     }
 
     pub fn record_ttft_ms(&self, ms: u64) {
-        self.ttft_ms_sum.fetch_add(ms, Ordering::Relaxed);
-        self.ttft_samples.fetch_add(1, Ordering::Relaxed);
-        self.ttft_max_ms.fetch_max(ms, Ordering::Relaxed);
-        let us = ms.saturating_mul(1_000);
-        let bucket = bucket_index(us, &TTFT_BUCKET_BOUNDS_US);
-        self.ttft_buckets[bucket].fetch_add(1, Ordering::Relaxed);
+        self.global.record_ttft_ms(ms);
+    }
+
+    pub fn record_model_ttft_ms(&self, model_id: &str, ms: u64) {
+        self.global.record_ttft_ms(ms);
+        self.model_bucket(model_id).record_ttft_ms(ms);
     }
 
     pub fn record_tpot_us(&self, us: u64) {
-        self.tpot_us_sum.fetch_add(us, Ordering::Relaxed);
-        self.tpot_samples.fetch_add(1, Ordering::Relaxed);
-        self.tpot_max_us.fetch_max(us, Ordering::Relaxed);
-        let bucket = bucket_index(us, &TPOT_BUCKET_BOUNDS_US);
-        self.tpot_buckets[bucket].fetch_add(1, Ordering::Relaxed);
+        self.global.record_tpot_us(us);
+    }
+
+    pub fn record_model_tpot_us(&self, model_id: &str, us: u64) {
+        self.global.record_tpot_us(us);
+        self.model_bucket(model_id).record_tpot_us(us);
     }
 
     #[must_use]
     pub fn snapshot(&self) -> TelemetrySnapshot {
-        let raw_ema = self.expert_cache_hit_rate_ema_bps.load(Ordering::Relaxed);
+        let mut snap = self.global.snapshot();
         let floor_hw = self.decode_floor_hardware_bps.load(Ordering::Relaxed);
-        let ttft_max_ms = self.ttft_max_ms.load(Ordering::Relaxed);
-        let tpot_max_us = self.tpot_max_us.load(Ordering::Relaxed);
-        let mut ttft_buckets = [0u64; TTFT_BUCKET_LEN];
-        for (dst, src) in ttft_buckets.iter_mut().zip(self.ttft_buckets.iter()) {
-            *dst = src.load(Ordering::Relaxed);
-        }
-        let mut tpot_buckets = [0u64; TPOT_BUCKET_LEN];
-        for (dst, src) in tpot_buckets.iter_mut().zip(self.tpot_buckets.iter()) {
-            *dst = src.load(Ordering::Relaxed);
-        }
-        let ttft_max_us = ttft_max_ms.saturating_mul(1_000);
-        TelemetrySnapshot {
-            prefill_tokens_total: self.prefill_tokens_total.load(Ordering::Relaxed),
-            decode_tokens_total: self.decode_tokens_total.load(Ordering::Relaxed),
-            mtp_draft_tokens_total: self.mtp_draft_tokens_total.load(Ordering::Relaxed),
-            mtp_accepted_tokens_total: self.mtp_accepted_tokens_total.load(Ordering::Relaxed),
-            spec_drafted_tokens: self.spec_drafted_tokens.load(Ordering::Relaxed),
-            spec_accepted_tokens: self.spec_accepted_tokens.load(Ordering::Relaxed),
-            spec_verify_steps: self.spec_verify_steps.load(Ordering::Relaxed),
-            spec_verify_time_us: self.spec_verify_time_us.load(Ordering::Relaxed),
-            spec_cold_read_bytes_saved: self.spec_cold_read_bytes_saved.load(Ordering::Relaxed),
-            spec_naive_cold_read_bytes: self.spec_naive_cold_read_bytes.load(Ordering::Relaxed),
-            decode_floor_measured_bps: self.decode_floor_measured_bps.load(Ordering::Relaxed),
-            decode_floor_hardware_bps: floor_hw,
-            has_decode_floor: floor_hw > 0,
-            expert_cache_hits_total: self.expert_cache_hits_total.load(Ordering::Relaxed),
-            expert_cache_misses_total: self.expert_cache_misses_total.load(Ordering::Relaxed),
-            cold_read_bytes_total: self.cold_read_bytes_total.load(Ordering::Relaxed),
-            expert_cache_hit_rate_ema_bps: if raw_ema == EMA_UNINITIALIZED {
-                0
-            } else {
-                raw_ema
-            },
-            has_expert_cache_ema: raw_ema != EMA_UNINITIALIZED,
-            vendor_gemm_dispatches_total: self.vendor_gemm_dispatches_total.load(Ordering::Relaxed),
-            fallback_gemm_dispatches_total: self.fallback_gemm_dispatches_total.load(Ordering::Relaxed),
-            state_pool_blocks_used: self.state_pool_blocks_used.load(Ordering::Relaxed),
-            state_pool_blocks_total: self.state_pool_blocks_total.load(Ordering::Relaxed),
-            radix_cache_hits_l1_gpu_tokens_total: self
-                .radix_cache_hits_l1_gpu_tokens_total
-                .load(Ordering::Relaxed),
-            radix_cache_hits_l2_pinned_tokens_total: self
-                .radix_cache_hits_l2_pinned_tokens_total
-                .load(Ordering::Relaxed),
-            radix_cache_hits_l3_nvme_tokens_total: self
-                .radix_cache_hits_l3_nvme_tokens_total
-                .load(Ordering::Relaxed),
-            lifo_preemptions_total: self.lifo_preemptions_total.load(Ordering::Relaxed),
-            spec_draft_degradations_total: self.spec_draft_degradations_total.load(Ordering::Relaxed),
-            ttft_ms_sum: self.ttft_ms_sum.load(Ordering::Relaxed),
-            ttft_samples: self.ttft_samples.load(Ordering::Relaxed),
-            ttft_max_ms,
-            ttft_p50_us: histogram_quantile_us(&ttft_buckets, &TTFT_BUCKET_BOUNDS_US, ttft_max_us, 0.50),
-            ttft_p95_us: histogram_quantile_us(&ttft_buckets, &TTFT_BUCKET_BOUNDS_US, ttft_max_us, 0.95),
-            ttft_p99_us: histogram_quantile_us(&ttft_buckets, &TTFT_BUCKET_BOUNDS_US, ttft_max_us, 0.99),
-            ttft_buckets,
-            tpot_us_sum: self.tpot_us_sum.load(Ordering::Relaxed),
-            tpot_samples: self.tpot_samples.load(Ordering::Relaxed),
-            tpot_max_us,
-            tpot_p50_us: histogram_quantile_us(&tpot_buckets, &TPOT_BUCKET_BOUNDS_US, tpot_max_us, 0.50),
-            tpot_p95_us: histogram_quantile_us(&tpot_buckets, &TPOT_BUCKET_BOUNDS_US, tpot_max_us, 0.95),
-            tpot_p99_us: histogram_quantile_us(&tpot_buckets, &TPOT_BUCKET_BOUNDS_US, tpot_max_us, 0.99),
-            tpot_buckets,
-        }
+        snap.spec_drafted_tokens = self.spec_drafted_tokens.load(Ordering::Relaxed);
+        snap.spec_accepted_tokens = self.spec_accepted_tokens.load(Ordering::Relaxed);
+        snap.spec_verify_steps = self.spec_verify_steps.load(Ordering::Relaxed);
+        snap.spec_verify_time_us = self.spec_verify_time_us.load(Ordering::Relaxed);
+        snap.spec_cold_read_bytes_saved = self.spec_cold_read_bytes_saved.load(Ordering::Relaxed);
+        snap.spec_naive_cold_read_bytes = self.spec_naive_cold_read_bytes.load(Ordering::Relaxed);
+        snap.decode_floor_measured_bps = self.decode_floor_measured_bps.load(Ordering::Relaxed);
+        snap.decode_floor_hardware_bps = floor_hw;
+        snap.has_decode_floor = floor_hw > 0;
+        snap.vendor_gemm_dispatches_total = self.vendor_gemm_dispatches_total.load(Ordering::Relaxed);
+        snap.fallback_gemm_dispatches_total = self.fallback_gemm_dispatches_total.load(Ordering::Relaxed);
+        snap.spec_draft_degradations_total = self.spec_draft_degradations_total.load(Ordering::Relaxed);
+        snap
+    }
+
+    /// Returns a point-in-time [`TelemetrySnapshot`] for a specific sanitized `model_id`, if tracked.
+    #[must_use]
+    pub fn model_snapshot(&self, model_id: &str) -> Option<TelemetrySnapshot> {
+        let key = sanitize_prom_label(model_id);
+        let bucket = {
+            let guard = self
+                .model_buckets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get(&key).map(Arc::clone)?
+        };
+        Some(bucket.snapshot())
+    }
+
+    /// Returns point-in-time [`TelemetrySnapshot`]s keyed by sanitized `model_id`.
+    #[must_use]
+    pub fn model_snapshots(&self) -> BTreeMap<String, TelemetrySnapshot> {
+        let buckets: Vec<(String, Arc<MetricsBucket>)> = {
+            let guard = self
+                .model_buckets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+        };
+        buckets
+            .into_iter()
+            .map(|(k, b)| (k, b.snapshot()))
+            .collect()
     }
 
     #[must_use]
@@ -789,213 +750,12 @@ impl TelemetryCollector {
     }
 }
 
-fn sanitize_prom_label(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !matches!(c, '"' | '\\' | '\n' | '\r'))
-        .collect()
-}
-
-fn bucket_index(value_us: u64, bounds_us: &[u64]) -> usize {
-    for (idx, &bound) in bounds_us.iter().enumerate() {
-        if value_us <= bound {
-            return idx;
-        }
-    }
-    bounds_us.len()
-}
-
-fn histogram_quantile_us(
-    buckets: &[u64],
-    bounds_us: &[u64],
-    max_observed_us: u64,
-    quantile: f64,
-) -> u64 {
-    let total: u64 = buckets.iter().sum();
-    if total == 0 {
-        return 0;
-    }
-    let q = quantile.clamp(0.0, 1.0);
-    let rank = q * total as f64;
-    let mut cum = 0u64;
-    for (idx, &cnt) in buckets.iter().enumerate() {
-        let prev_cum = cum;
-        cum = cum.saturating_add(cnt);
-        if (cum as f64) >= rank {
-            let prev_bound = if idx == 0 {
-                0.0
-            } else {
-                bounds_us[idx - 1] as f64
-            };
-            let upper_bound = if idx < bounds_us.len() {
-                bounds_us[idx] as f64
-            } else {
-                let last = *bounds_us.last().unwrap_or(&0) as f64;
-                (max_observed_us as f64).max(last)
-            };
-            let bucket_count = (cnt as f64).max(1.0);
-            let frac = ((rank - prev_cum as f64) / bucket_count).clamp(0.0, 1.0);
-            return (prev_bound + frac * (upper_bound - prev_bound)).round() as u64;
-        }
-    }
-    max_observed_us
-}
-
-fn append_prometheus_histogram(
-    out: &mut String,
-    name: &str,
-    help: &str,
-    labels: &[&str],
-    buckets: &[u64],
-    sum_seconds: f64,
-    total_count: u64,
-) {
-    out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} histogram\n"));
-    let mut cum = 0u64;
-    for (label, &cnt) in labels.iter().zip(buckets.iter()) {
-        cum = cum.saturating_add(cnt);
-        out.push_str(&format!("{name}_bucket{{le=\"{label}\"}} {cum}\n"));
-    }
-    let inf_count = cum.saturating_add(*buckets.last().unwrap_or(&0)).max(total_count);
-    out.push_str(&format!("{name}_bucket{{le=\"+Inf\"}} {inf_count}\n"));
-    out.push_str(&format!("{name}_sum {sum_seconds:.6}\n"));
-    out.push_str(&format!("{name}_count {total_count}\n"));
-}
-
-fn gbps_to_bps_u64(gbps: f64) -> u64 {
-    if !gbps.is_finite() || gbps <= 0.0 {
-        return 0;
-    }
-    let scaled = (gbps * BYTES_PER_GB_F64).round();
-    if !scaled.is_finite() || scaled <= 0.0 {
-        0
-    } else if scaled >= (u64::MAX as f64) {
-        u64::MAX
-    } else {
-        scaled as u64
-    }
-}
-
 /// Process-wide singleton telemetry collector for `prism`.
 pub fn global_telemetry() -> &'static TelemetryCollector {
     static TELEMETRY: TelemetryCollector = TelemetryCollector::new();
     &TELEMETRY
 }
 
+
 #[cfg(test)]
-mod tests {
-    use super::TelemetryCollector;
-
-    #[test]
-    fn tracks_cold_read_bytes_and_hit_rate_ema_accurately() {
-        let tc = TelemetryCollector::new();
-        assert!(!tc.snapshot().has_expert_cache_ema);
-        assert_eq!(tc.snapshot().cold_read_bytes_total, 0);
-
-        // First step: 3 hits, 1 miss -> 0.75 (7500 bps)
-        tc.record_expert_cache_with_cold_bytes(3, 1, 4096);
-        let s1 = tc.snapshot();
-        assert!(s1.has_expert_cache_ema);
-        assert_eq!(s1.cold_read_bytes_total, 4096);
-        assert!((s1.expert_cache_hit_rate_ema() - 0.75).abs() < 1e-6);
-
-        // Second step: 0 hits, 4 misses -> 0.0 sample; EMA = 0.75 * 0.75 + 0.25 * 0.0 = 0.5625
-        tc.record_expert_cache_with_cold_bytes(0, 4, 16_384);
-        let s2 = tc.snapshot();
-        assert_eq!(s2.cold_read_bytes_total, 20_480);
-        assert!((s2.expert_cache_hit_rate_ema() - 0.5625).abs() < 1e-4);
-
-        let prom = tc.render_prometheus();
-        assert!(prom.contains("prism_infer_cold_read_bytes_total 20480"));
-        assert!(prom.contains("prism_infer_expert_cache_hit_rate_ema 0.5625"));
-    }
-
-    #[test]
-    fn tracks_spec_offload_metrics_and_decode_floor_ledger() {
-        use prism_hal::DecodeFloorReport;
-
-        let tc = TelemetryCollector::new();
-        tc.record_spec_step(4, 3, 120);
-        tc.record_spec_step(4, 1, 80);
-        tc.record_spec_cold_read_savings(60_000, 100_000);
-        tc.record_decode_floor(DecodeFloorReport::new(36.0, 48.0));
-
-        let snap = tc.snapshot();
-        assert_eq!(snap.spec_drafted_tokens, 8);
-        assert_eq!(snap.spec_accepted_tokens, 4);
-        assert_eq!(snap.spec_verify_steps, 2);
-        assert_eq!(snap.spec_verify_time_us, 200);
-        assert!((snap.spec_avg_accept_len() - 2.0).abs() < 1e-6);
-        assert_eq!(snap.spec_cold_read_bytes_saved, 60_000);
-        assert!((snap.spec_cold_read_reduction_ratio() - 2.5).abs() < 1e-6);
-        assert!((snap.decode_floor_efficiency_ratio() - 0.75).abs() < 1e-6);
-
-        let prom = tc.render_prometheus();
-        assert!(prom.contains("prism_infer_spec_drafted_tokens_total 8"));
-        assert!(prom.contains("prism_infer_spec_accepted_tokens_total 4"));
-        assert!(prom.contains("prism_infer_spec_avg_accept_len 2.0000"));
-        assert!(prom.contains("prism_infer_spec_cold_read_reduction_ratio 2.5000"));
-        assert!(prom.contains("prism_infer_decode_floor_efficiency_ratio 0.7500"));
-    }
-
-    #[test]
-    fn computes_ttft_tpot_quantiles_and_prometheus_histograms() {
-        let tc = TelemetryCollector::new();
-        for ms in [10u64, 20, 30, 40, 50, 60, 70, 80, 90, 500] {
-            tc.record_ttft_ms(ms);
-        }
-        for us in [4_000u64, 6_000, 8_000, 12_000, 15_000, 20_000, 30_000, 40_000, 45_000, 200_000] {
-            tc.record_tpot_us(us);
-        }
-        let snap = tc.snapshot();
-        assert!(snap.ttft_p50_ms() >= 40.0 && snap.ttft_p50_ms() <= 100.0);
-        assert!(snap.ttft_p99_ms() >= snap.ttft_p95_ms());
-        assert!(snap.ttft_p99_ms() >= 250.0);
-        assert!(snap.tpot_p99_ms() >= snap.tpot_p95_ms());
-        assert!(snap.tpot_p99_ms() >= 100.0);
-
-        let summary = snap.structured_summary();
-        assert_eq!(summary.ttft_samples, 10);
-        assert_eq!(summary.tpot_samples, 10);
-
-        let prom = tc.render_prometheus();
-        assert!(prom.contains("prism_infer_ttft_seconds_bucket{le=\"0.05\"}"));
-        assert!(prom.contains("prism_infer_ttft_seconds_bucket{le=\"+Inf\"} 10"));
-        assert!(prom.contains("prism_infer_ttft_seconds_count 10"));
-        assert!(prom.contains("prism_infer_tpot_seconds_bucket{le=\"0.02\"}"));
-        assert!(prom.contains("prism_infer_tpot_seconds_bucket{le=\"+Inf\"} 10"));
-        assert!(prom.contains("prism_infer_tpot_seconds_count 10"));
-    }
-
-    #[test]
-    fn renders_state_pool_radix_tiers_lifo_per_model_expert_ratio_and_kernel_dispatches() {
-        use super::RadixCacheTier;
-
-        let tc = TelemetryCollector::new();
-        tc.record_state_pool_blocks(12, 64);
-        tc.record_radix_cache_hits(RadixCacheTier::L1Gpu, 128);
-        tc.record_radix_cache_hits(RadixCacheTier::L2Pinned, 256);
-        tc.record_radix_cache_hits(RadixCacheTier::L3Nvme, 512);
-        tc.record_lifo_preemptions(3);
-        tc.record_model_expert_cache_hit_ratio("qwen3-moe", 0.875);
-        tc.record_gemm_dispatch(true);
-        tc.record_gemm_dispatch(false);
-        tc.record_kernel_dispatch("metal_graph", 7);
-
-        let prom = tc.render_prometheus();
-        assert!(prom.contains("prism_infer_state_pool_blocks_used 12"));
-        assert!(prom.contains("prism_infer_state_pool_blocks_total 64"));
-        assert!(prom.contains("prism_infer_radix_cache_hits_tokens_total{tier=\"l1_gpu\"} 128"));
-        assert!(prom.contains("prism_infer_radix_cache_hits_tokens_total{tier=\"l2_pinned\"} 256"));
-        assert!(prom.contains("prism_infer_radix_cache_hits_tokens_total{tier=\"l3_nvme\"} 512"));
-        assert!(prom.contains("prism_infer_lifo_preemptions_total 3"));
-        assert!(prom.contains("prism_infer_expert_cache_hit_ratio{model=\"qwen3-moe\"} 0.8750"));
-        assert!(prom.contains("prism_infer_gemm_dispatches_total{path=\"vendor\"} 1"));
-        assert!(prom.contains("prism_infer_gemm_dispatches_total{path=\"fallback\"} 1"));
-        assert!(prom.contains("prism_infer_kernel_dispatches_total{path=\"vendor\"} 1"));
-        assert!(prom.contains("prism_infer_kernel_dispatches_total{path=\"fallback\"} 1"));
-        assert!(prom.contains("prism_infer_kernel_dispatches_total{path=\"metal_graph\"} 7"));
-
-        tc.remove_model_expert_cache_hit_ratio("qwen3-moe");
-        assert!(!tc.render_prometheus().contains("qwen3-moe"));
-    }
-}
+mod tests;

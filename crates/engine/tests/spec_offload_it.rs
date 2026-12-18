@@ -106,7 +106,24 @@ fn write_test_tokenizer(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn build_dense_qwen3_fixture(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = r#"{
+    build_qwen3_fixture_with_swa(dir, None)
+}
+
+fn build_qwen3_fixture_with_swa(
+    dir: &Path,
+    sliding_window: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let swa_json = match sliding_window {
+        Some(w) => format!(
+            r#",
+        "sliding_window": {w},
+        "layer_types": ["sliding_attention", "full_attention"],
+        "rope_local_base_freq": 10000.0"#
+        ),
+        None => String::new(),
+    };
+    let cfg = format!(
+        r#"{{
         "model_type": "qwen3",
         "architectures": ["Qwen3ForCausalLM"],
         "vocab_size": 16,
@@ -118,8 +135,9 @@ fn build_dense_qwen3_fixture(dir: &Path) -> Result<(), Box<dyn std::error::Error
         "head_dim": 16,
         "max_position_embeddings": 128,
         "tie_word_embeddings": true,
-        "eos_token_id": 15
-    }"#;
+        "eos_token_id": 15{swa_json}
+    }}"#
+    );
     std::fs::write(dir.join("config.json"), cfg)?;
     write_test_tokenizer(dir)?;
 
@@ -810,7 +828,16 @@ fn spec_offload_gate3_gdn_swa_recurrent_state_rollback_exact()
         |_| {},
     )?;
     let spec_auto = auto_model.generate_chat_speculative(&auto_radix, &req, &forced_cfg, |_| {})?;
-    assert!(spec_auto.spec_rollbacks >= 1);
+    if let Some(graph) = auto_model.metal_graph() {
+        assert!(
+            graph.verify_tokens(&[1, 2], 0).is_err(),
+            "HAL must reject verify_tokens on GDN+SWA models without ring KV shadow rollback"
+        );
+        assert_eq!(spec_auto.spec_verify_steps, 0);
+        assert_eq!(spec_auto.spec_rollbacks, 0);
+    } else {
+        assert!(spec_auto.spec_rollbacks >= 1);
+    }
     assert_eq!(base_auto.generated_ids, spec_auto.generated_ids);
     assert_eq!(base_auto.output.text, spec_auto.output.text);
 
@@ -1218,6 +1245,159 @@ fn metal_graph_verify_tree_tokens_generate_chat_greedy_bit_exact_parity()
     Ok(())
 }
 
+#[test]
+fn swa_model_rejects_in_place_tree_verify_and_wraps_ring_accurately()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let swa_dir = tmp.path().join("swa_tree_fallback");
+    std::fs::create_dir_all(&swa_dir)?;
+    build_qwen3_fixture_with_swa(&swa_dir, Some(4))?;
+
+    let arch = ModelArchConfig::from_model_dir(&swa_dir)?;
+    let cpu_dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+    let cpu_model = CausalLmModel::load_with_quant(
+        &cpu_dev,
+        "swa-tree-cpu".to_owned(),
+        &swa_dir,
+        None,
+        arch.clone(),
+        QuantizationMode::Float,
+    )?;
+    let cpu_radix = RadixPrefixCache::new(cpu_dev, 16, None);
+
+    let auto_dev = HalDevice::initialize(AccelBackend::Auto, None)?;
+    let auto_model = CausalLmModel::load_with_quant(
+        &auto_dev,
+        "swa-tree-auto".to_owned(),
+        &swa_dir,
+        None,
+        arch,
+        QuantizationMode::Float,
+    )?;
+    let auto_radix = RadixPrefixCache::new(auto_dev.clone(), 16, None);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let env = EngineSubmitEnvelope {
+        no_disk_cache: true,
+        ..Default::default()
+    };
+
+    let probe_msgs = vec![ChatMessageInput {
+        role: "user".to_owned(),
+        content: "hello".to_owned(),
+    }];
+    let probe_params = SamplingParams {
+        max_tokens: 4,
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let probe_out = auto_model.generate_chat_speculative(
+        &auto_radix,
+        &GenerateChatRequest {
+            messages: &probe_msgs,
+            media: &[],
+            params: &probe_params,
+            envelope: &env,
+            cancel: &cancel,
+        },
+        &SpecOffloadConfig::disabled(),
+        |_| {},
+    )?;
+    let first_ch = if probe_out.output.text.is_empty() {
+        "h".to_owned()
+    } else {
+        probe_out.output.text.chars().take(1).collect()
+    };
+    // Prompt > sliding_window=4 tokens with repeated multi-branch continuations.
+    let branching_prompt = format!(
+        "
+{first_ch}el 
+{first_ch}el 
+{first_ch}wo 
+{first_ch}wo 
+h el 
+h wo 
+h el 
+h wo "
+    );
+    let msgs = vec![ChatMessageInput {
+        role: "user".to_owned(),
+        content: branching_prompt,
+    }];
+    let params = SamplingParams {
+        max_tokens: 14,
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let req = GenerateChatRequest {
+        messages: &msgs,
+        media: &[],
+        params: &params,
+        envelope: &env,
+        cancel: &cancel,
+    };
+
+    let base_cpu = cpu_model.generate_chat_speculative(
+        &cpu_radix,
+        &req,
+        &SpecOffloadConfig::disabled(),
+        |_| {},
+    )?;
+    let spec_cpu = cpu_model.generate_chat_speculative(
+        &cpu_radix,
+        &req,
+        &SpecOffloadConfig::with_source(SpecDraftSource::PromptLookup, 6),
+        |_| {},
+    )?;
+    assert_eq!(base_cpu.generated_ids, spec_cpu.generated_ids);
+    assert_eq!(base_cpu.output.text, spec_cpu.output.text);
+    assert!(spec_cpu.spec_verify_steps > 0);
+    assert!(spec_cpu.spec_drafted_tokens > 0);
+
+    let mut forced_cfg = SpecOffloadConfig::with_source(SpecDraftSource::PromptLookup, 4);
+    forced_cfg.forced_draft_tokens = Some(vec![11, 12, 13, 10]);
+    let forced_cpu = cpu_model.generate_chat_speculative(&cpu_radix, &req, &forced_cfg, |_| {})?;
+    assert_eq!(base_cpu.generated_ids, forced_cpu.generated_ids);
+    assert_eq!(base_cpu.output.text, forced_cpu.output.text);
+    assert!(forced_cpu.spec_rollbacks >= 1);
+
+    let base_auto = auto_model.generate_chat_speculative(
+        &auto_radix,
+        &req,
+        &SpecOffloadConfig::disabled(),
+        |_| {},
+    )?;
+    let spec_auto = auto_model.generate_chat_speculative(
+        &auto_radix,
+        &req,
+        &SpecOffloadConfig::with_source(SpecDraftSource::PromptLookup, 6),
+        |_| {},
+    )?;
+    assert_eq!(base_auto.generated_ids, spec_auto.generated_ids);
+    assert_eq!(base_auto.output.text, spec_auto.output.text);
+
+    let forced_auto = auto_model.generate_chat_speculative(&auto_radix, &req, &forced_cfg, |_| {})?;
+    assert_eq!(base_auto.generated_ids, forced_auto.generated_ids);
+    assert_eq!(base_auto.output.text, forced_auto.output.text);
+
+    if let Some(graph) = auto_model.metal_graph() {
+        assert!(
+            graph.verify_tokens(&[1, 2], 0).is_err(),
+            "HAL must reject verify_tokens on SWA models without ring KV shadow rollback"
+        );
+        assert_eq!(spec_auto.spec_verify_steps, 0);
+        assert_eq!(spec_auto.spec_drafted_tokens, 0);
+        assert_eq!(forced_auto.spec_rollbacks, 0);
+    } else {
+        assert!(spec_auto.spec_verify_steps > 0);
+        assert!(spec_auto.spec_drafted_tokens > 0);
+        assert!(forced_auto.spec_rollbacks >= 1);
+    }
+
+    let chat_out = auto_model.generate_chat(&auto_dev, &auto_radix, &req, |_| {})?;
+    assert_eq!(chat_out.text, base_auto.output.text);
+    Ok(())
+}
+
 fn push_test_gguf_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
@@ -1523,5 +1703,182 @@ fn nvme_paged_moe_auto_for_model_enabled_and_expert_union_saves_cold_bytes()
 
     let snap = global_telemetry().snapshot();
     assert!(snap.spec_cold_read_bytes_saved >= spec_out.spec_cold_read_bytes_saved);
+    Ok(())
+}
+
+
+#[test]
+fn metal_graph_predicted_outputs_greedy_bit_exact_parity_and_rewrite_convergence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let dense_dir = tmp.path().join("dense_pred");
+    std::fs::create_dir_all(&dense_dir)?;
+    build_dense_qwen3_fixture(&dense_dir)?;
+
+    let auto_dev = HalDevice::initialize(AccelBackend::Auto, None)?;
+    let auto_model = CausalLmModel::load_with_quant(
+        &auto_dev,
+        "pred-out-auto".to_owned(),
+        &dense_dir,
+        None,
+        ModelArchConfig::from_model_dir(&dense_dir)?,
+        QuantizationMode::Float,
+    )?;
+    let auto_radix = RadixPrefixCache::new(auto_dev.clone(), 16, None);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let env = EngineSubmitEnvelope {
+        no_disk_cache: true,
+        ..Default::default()
+    };
+    let msgs = vec![ChatMessageInput {
+        role: "user".to_owned(),
+        content: "hello".to_owned(),
+    }];
+    let params = SamplingParams {
+        max_tokens: 14,
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let req = GenerateChatRequest {
+        messages: &msgs,
+        media: &[],
+        params: &params,
+        envelope: &env,
+        cancel: &cancel,
+    };
+
+    let base_auto = auto_model.generate_chat_speculative(
+        &auto_radix,
+        &req,
+        &SpecOffloadConfig::disabled(),
+        |_| {},
+    )?;
+    assert!(base_auto.generated_ids.len() >= 8);
+
+    // 1. Edit / partial rewrite prediction: matching prefix + edited middle + matching tail.
+    let mut edited_pred = base_auto.generated_ids.clone();
+    let mid = edited_pred.len() / 2;
+    let bogus = (edited_pred[mid] + 1) % 14;
+    edited_pred[mid] = bogus;
+    let edit_cfg = SpecOffloadConfig::with_source(SpecDraftSource::PromptLookup, 6)
+        .with_predicted_tokens(edited_pred);
+    let pred_auto = auto_model.generate_chat_speculative(&auto_radix, &req, &edit_cfg, |_| {})?;
+    assert_eq!(pred_auto.generated_ids, base_auto.generated_ids);
+    assert_eq!(pred_auto.output.text, base_auto.output.text);
+    assert!(pred_auto.spec_verify_steps > 0);
+    assert!(pred_auto.spec_drafted_tokens > 0);
+    assert!(pred_auto.spec_accepted_tokens > 0);
+
+    // 2. PreparedChat::with_predicted_tokens + generate_prepared_chat E2E path.
+    let prepared = auto_model
+        .prepare_chat(&msgs, false, None, None, None)?
+        .with_predicted_tokens(base_auto.generated_ids.clone());
+    let prep_out =
+        auto_model.generate_prepared_chat(&req, None, prepared, None, &auto_radix, |_| {})?;
+    assert_eq!(prep_out.text, base_auto.output.text);
+    assert_eq!(prep_out.completion_tokens, base_auto.output.completion_tokens);
+
+    // 3. Full rewrite scenario: zero-accept streak converges rapidly without repeated wasted verifies.
+    let first_tok = base_auto.generated_ids[0];
+    let wrong_tok = (0u32..14).find(|t| !base_auto.generated_ids.contains(t)).unwrap_or(0);
+    let mut rewrite_pred = vec![first_tok];
+    rewrite_pred.extend(std::iter::repeat_n(wrong_tok, 13));
+    let rewrite_cfg = SpecOffloadConfig::with_source(SpecDraftSource::PromptLookup, 4)
+        .with_predicted_tokens(rewrite_pred);
+    let rewrite_auto =
+        auto_model.generate_chat_speculative(&auto_radix, &req, &rewrite_cfg, |_| {})?;
+    assert_eq!(rewrite_auto.generated_ids, base_auto.generated_ids);
+    assert_eq!(rewrite_auto.output.text, base_auto.output.text);
+    assert!(
+        rewrite_auto.spec_verify_steps <= 3,
+        "full rewrite must converge rapidly, got {} verify steps",
+        rewrite_auto.spec_verify_steps
+    );
+
+    // 4. SWA model safety: real SWA window wrap-around (prompt + decode > sliding_window=4)
+    // with mismatched Predicted Outputs triggering rejection/rollback must match Greedy 100%.
+    let swa_dir = tmp.path().join("swa_pred");
+    std::fs::create_dir_all(&swa_dir)?;
+    build_qwen3_fixture_with_swa(&swa_dir, Some(4))?;
+    let swa_arch = ModelArchConfig::from_model_dir(&swa_dir)?;
+    let cpu_dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+    let cpu_swa_model = CausalLmModel::load_with_quant(
+        &cpu_dev,
+        "pred-out-swa-cpu".to_owned(),
+        &swa_dir,
+        None,
+        swa_arch.clone(),
+        QuantizationMode::Float,
+    )?;
+    let cpu_radix = RadixPrefixCache::new(cpu_dev, 16, None);
+    let base_cpu_swa = cpu_swa_model.generate_chat_speculative(
+        &cpu_radix,
+        &req,
+        &SpecOffloadConfig::disabled(),
+        |_| {},
+    )?;
+    assert!(
+        base_cpu_swa.output.prompt_tokens + base_cpu_swa.generated_ids.len() > 4
+            && base_cpu_swa.generated_ids.len() > 4,
+        "expected SWA wrap-around beyond sliding_window=4"
+    );
+    let mut cpu_swa_mismatched = base_cpu_swa.generated_ids.clone();
+    let cpu_mid = cpu_swa_mismatched.len() / 2;
+    cpu_swa_mismatched[cpu_mid] = (cpu_swa_mismatched[cpu_mid] + 1) % 14;
+    if cpu_mid + 1 < cpu_swa_mismatched.len() {
+        cpu_swa_mismatched[cpu_mid + 1] = (cpu_swa_mismatched[cpu_mid + 1] + 2) % 14;
+    }
+    let cpu_swa_cfg = SpecOffloadConfig::with_source(SpecDraftSource::PromptLookup, 5)
+        .with_predicted_tokens(cpu_swa_mismatched);
+    let pred_cpu_swa =
+        cpu_swa_model.generate_chat_speculative(&cpu_radix, &req, &cpu_swa_cfg, |_| {})?;
+    assert_eq!(pred_cpu_swa.generated_ids, base_cpu_swa.generated_ids);
+    assert_eq!(pred_cpu_swa.output.text, base_cpu_swa.output.text);
+    assert!(pred_cpu_swa.spec_verify_steps > 0);
+    assert!(
+        pred_cpu_swa.spec_rollbacks >= 1,
+        "CPU SWA Predicted Outputs mismatch must trigger rejection rollback across ring wrap"
+    );
+
+    let swa_model = CausalLmModel::load_with_quant(
+        &auto_dev,
+        "pred-out-swa".to_owned(),
+        &swa_dir,
+        None,
+        swa_arch,
+        QuantizationMode::Float,
+    )?;
+    let base_swa = swa_model.generate_chat_speculative(
+        &auto_radix,
+        &req,
+        &SpecOffloadConfig::disabled(),
+        |_| {},
+    )?;
+    assert!(
+        base_swa.output.prompt_tokens + base_swa.generated_ids.len() > 4
+            && base_swa.generated_ids.len() > 4,
+        "expected SWA wrap-around beyond sliding_window=4"
+    );
+    let mut swa_mismatched = base_swa.generated_ids.clone();
+    let swa_mid = swa_mismatched.len() / 2;
+    swa_mismatched[swa_mid] = (swa_mismatched[swa_mid] + 1) % 14;
+    if swa_mid + 1 < swa_mismatched.len() {
+        swa_mismatched[swa_mid + 1] = (swa_mismatched[swa_mid + 1] + 2) % 14;
+    }
+    let swa_cfg = SpecOffloadConfig::with_source(SpecDraftSource::PromptLookup, 5)
+        .with_predicted_tokens(swa_mismatched);
+    let pred_swa = swa_model.generate_chat_speculative(&auto_radix, &req, &swa_cfg, |_| {})?;
+    assert_eq!(pred_swa.generated_ids, base_swa.generated_ids);
+    assert_eq!(pred_swa.output.text, base_swa.output.text);
+    if let Some(graph) = swa_model.metal_graph() {
+        assert!(
+            graph.verify_tokens(&[1, 2], 0).is_err(),
+            "HAL must reject verify_tokens on SWA models"
+        );
+        assert_eq!(pred_swa.spec_verify_steps, 0);
+        assert_eq!(pred_swa.spec_accepted_tokens, 0);
+    } else {
+        assert!(pred_swa.spec_rollbacks >= 1);
+    }
     Ok(())
 }

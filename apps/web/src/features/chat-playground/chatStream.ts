@@ -1,3 +1,4 @@
+import { buildPrismHeaders } from "@prism-infer/sdk";
 import { type PlatformTransport, streamSseEvents } from "@/shared/platform";
 import {
   mergeToolCallDeltas,
@@ -22,6 +23,8 @@ export interface StreamChatTurnParams {
   remoteBaseUrl: string;
   apiMode: ChatApiMode;
   payload: unknown;
+  cacheSalt?: string;
+  noDiskCache?: boolean;
   signal: AbortSignal;
   onUpdate: (patch: Partial<ChatTurn>) => void;
 }
@@ -32,6 +35,8 @@ export async function streamChatTurn({
   remoteBaseUrl,
   apiMode,
   payload,
+  cacheSalt,
+  noDiskCache,
   signal,
   onUpdate,
 }: StreamChatTurnParams): Promise<void> {
@@ -44,6 +49,7 @@ export async function streamChatTurn({
   let promptTokens: number | null = null;
   let completionTokens: number | null = null;
   let cachedTokens: number | null = null;
+  let cacheStatus: string | null = null;
 
   const routePath = apiMode === "anthropic" ? "/v1/messages" : "/v1/chat/completions";
 
@@ -52,13 +58,16 @@ export async function streamChatTurn({
       transport.kind === "browser" && remoteBaseUrl
         ? `${remoteBaseUrl.replace(/\/+$/, "")}${routePath}`
         : routePath;
+    const prismHeaders = buildPrismHeaders({
+      cacheSalt,
+      noDiskCache,
+      anthropicVersion: apiMode === "anthropic" ? ANTHROPIC_VERSION_HEADER : undefined,
+    });
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "text/event-stream",
+      ...prismHeaders,
     };
-    if (apiMode === "anthropic") {
-      headers["anthropic-version"] = ANTHROPIC_VERSION_HEADER;
-    }
 
     const chatRequest = new Request(chatUrl, {
       method: "POST",
@@ -76,6 +85,8 @@ export async function streamChatTurn({
       });
       return;
     }
+
+    cacheStatus = response.headers.get("x-prism-cache-status");
 
     await streamSseEvents(
       response,
@@ -152,6 +163,7 @@ export async function streamChatTurn({
         completionTokens: effectiveCompletion,
         cachedTokens,
         elapsedMs,
+        cacheStatus,
       },
     });
   } catch (err) {
@@ -176,6 +188,7 @@ export async function streamChatTurn({
               completionTokens: completionTokens ?? deltaChunkCount,
               cachedTokens,
               elapsedMs,
+              cacheStatus,
             }
           : undefined,
     });

@@ -183,13 +183,15 @@ fn check_admin_origin_guard(state: &AppState, headers: &HeaderMap) -> Result<(),
     Ok(())
 }
 
-/// Authorizes `/admin/v1/*` requests: enforces browser cross-origin guard plus `ApiKeyRole::Admin`
-/// whenever `enterprise.api_keys` is enabled.
+/// Authorizes `/admin/v1/*` requests: enforces browser cross-origin guard,
+/// fail-closed non-loopback authentication, and `ApiKeyRole::Admin` whenever
+/// `enterprise.api_keys` is enabled.
 pub(crate) fn authorize_admin_headers(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Option<ApiKeyLease>, Response> {
     check_admin_origin_guard(state, headers)?;
+    enforce_remote_admin_auth(state)?;
     let lease_opt = authorize_headers(state, headers)?;
     if let Some(ref lease) = lease_opt
         && lease.role() != ApiKeyRole::Admin
@@ -221,9 +223,9 @@ fn normalized_allowed_roots(state: &AppState) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Blocks unauthenticated mutating or directory-scanning `/admin/v1/*` operations on
-/// non-loopback listeners whenever `enterprise.api_keys` is disabled (`studio_allowed_roots`
-/// only enforces path containment and never exempts remote authentication).
+/// Blocks unauthenticated `/admin/v1/*` operations on non-loopback listeners whenever
+/// `enterprise.api_keys` is disabled (`studio_allowed_roots` only enforces path containment
+/// and never exempts remote authentication).
 pub(crate) fn enforce_remote_admin_auth(state: &AppState) -> Result<(), Response> {
     if state.is_non_loopback_listener && !state.enterprise.api_keys.is_enabled() {
         return Err(build_error_response(
@@ -231,7 +233,7 @@ pub(crate) fn enforce_remote_admin_auth(state: &AppState) -> Result<(), Response
             "permission_error",
             Some("unauthenticated_remote_admin_blocked"),
             None,
-            "refusing mutating or directory-scanning /admin/v1/* operation on a non-loopback listener without authentication: configure an [[enterprise.api_keys]] entry with role = \"admin\"".to_owned(),
+            "refusing /admin/v1/* operation on a non-loopback listener without authentication: configure an [[enterprise.api_keys]] entry with role = \"admin\"".to_owned(),
         ));
     }
     Ok(())
@@ -243,9 +245,7 @@ pub(crate) fn authorize_admin_mutation(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Option<ApiKeyLease>, Response> {
-    let lease_opt = authorize_admin_headers(state, headers)?;
-    enforce_remote_admin_auth(state)?;
-    Ok(lease_opt)
+    authorize_admin_headers(state, headers)
 }
 
 fn resolve_path_with_ancestor_guard(raw: &Path) -> Result<PathBuf, &'static str> {
@@ -298,10 +298,21 @@ fn resolve_path_with_ancestor_guard(raw: &Path) -> Result<PathBuf, &'static str>
 }
 
 /// Validates that all supplied filesystem paths resolve within at least one configured
-/// `enterprise.studio_allowed_roots` directory (no-op when `studio_allowed_roots` is empty).
+/// `enterprise.studio_allowed_roots` directory. Loopback listeners permit an empty
+/// `studio_allowed_roots`, whereas non-loopback listeners fail closed with
+/// `studio_allowed_roots_required_on_non_loopback` when `studio_allowed_roots` is empty.
 pub(crate) fn validate_admin_paths(state: &AppState, paths: &[&str]) -> Result<(), Response> {
     let roots = normalized_allowed_roots(state);
     if roots.is_empty() {
+        if state.is_non_loopback_listener {
+            return Err(build_error_response(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                Some("studio_allowed_roots_required_on_non_loopback"),
+                None,
+                "refusing filesystem path access or directory scan on a non-loopback listener without enterprise.studio_allowed_roots configured".to_owned(),
+            ));
+        }
         return Ok(());
     }
     let resolved_roots: Vec<PathBuf> = roots
@@ -551,6 +562,118 @@ mod tests {
         let lease = authorize_admin_mutation(&remote_with_keys, &admin_hdrs)
             .map_err(|resp| format!("unexpected admin auth failure: {}", resp.status()))?;
         assert!(lease.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authorize_admin_headers_enforces_remote_auth_and_role_for_readonly_routes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let loopback_no_keys = build_security_test_state(false, Vec::new(), Vec::new())?;
+        let loopback_lease = authorize_admin_headers(&loopback_no_keys, &HeaderMap::new())
+            .map_err(|resp| format!("unexpected loopback auth failure: {}", resp.status()))?;
+        assert!(loopback_lease.is_none());
+
+        let remote_no_keys = build_security_test_state(true, Vec::new(), Vec::new())?;
+        let remote_blocked = authorize_admin_headers(&remote_no_keys, &HeaderMap::new())
+            .err()
+            .ok_or("expected 403 for unauthenticated non-loopback read-only admin request")?;
+        assert_error_response(
+            remote_blocked,
+            StatusCode::FORBIDDEN,
+            "unauthenticated_remote_admin_blocked",
+        )
+        .await?;
+
+        let remote_with_keys = build_security_test_state(
+            true,
+            Vec::new(),
+            vec![
+                prism_protocol::StaticApiKeyConfig {
+                    key_sha256: sha256_hex_digest(b"admin-secret"),
+                    role: ApiKeyRole::Admin,
+                    scope: "ops-admin".to_owned(),
+                    rpm_limit: 60,
+                    tpm_limit: 0,
+                    max_concurrency: 4,
+                    daily_token_limit: 0,
+                },
+                prism_protocol::StaticApiKeyConfig {
+                    key_sha256: sha256_hex_digest(b"infer-secret"),
+                    role: ApiKeyRole::Inference,
+                    scope: "infer".to_owned(),
+                    rpm_limit: 60,
+                    tpm_limit: 0,
+                    max_concurrency: 4,
+                    daily_token_limit: 0,
+                },
+            ],
+        )?;
+
+        let mut infer_hdrs = HeaderMap::new();
+        infer_hdrs.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer infer-secret"),
+        );
+        let infer_resp = authorize_admin_headers(&remote_with_keys, &infer_hdrs)
+            .err()
+            .ok_or("expected 403 for inference key on read-only admin route")?;
+        assert_error_response(
+            infer_resp,
+            StatusCode::FORBIDDEN,
+            "insufficient_api_key_role",
+        )
+        .await?;
+
+        let mut admin_hdrs = HeaderMap::new();
+        admin_hdrs.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer admin-secret"),
+        );
+        let admin_lease = authorize_admin_headers(&remote_with_keys, &admin_hdrs)
+            .map_err(|resp| format!("unexpected admin header auth failure: {}", resp.status()))?;
+        assert!(admin_lease.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn validate_admin_paths_requires_allowed_roots_on_non_loopback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let sample_path = tmp.path().join("model.gguf");
+        let sample_str = sample_path.to_string_lossy().into_owned();
+
+        let loopback_empty = build_security_test_state(false, Vec::new(), Vec::new())?;
+        assert!(validate_admin_paths(&loopback_empty, &[sample_str.as_str()]).is_ok());
+
+        let remote_empty = build_security_test_state(true, Vec::new(), Vec::new())?;
+        let blocked = validate_admin_paths(&remote_empty, &[sample_str.as_str()])
+            .err()
+            .ok_or("expected 403 when studio_allowed_roots is empty on non-loopback")?;
+        assert_error_response(
+            blocked,
+            StatusCode::FORBIDDEN,
+            "studio_allowed_roots_required_on_non_loopback",
+        )
+        .await?;
+
+        let remote_blank =
+            build_security_test_state(true, vec!["   ".to_owned()], Vec::new())?;
+        let blocked_blank = validate_admin_paths(&remote_blank, &[sample_str.as_str()])
+            .err()
+            .ok_or("expected 403 when studio_allowed_roots only contains whitespace")?;
+        assert_error_response(
+            blocked_blank,
+            StatusCode::FORBIDDEN,
+            "studio_allowed_roots_required_on_non_loopback",
+        )
+        .await?;
+
+        let remote_configured = build_security_test_state(
+            true,
+            vec![tmp.path().to_string_lossy().into_owned()],
+            Vec::new(),
+        )?;
+        assert!(validate_admin_paths(&remote_configured, &[sample_str.as_str()]).is_ok());
         Ok(())
     }
 }

@@ -1,7 +1,14 @@
-//! `prism bench` latency (TTFT / TPOT) and throughput benchmark subcommand.
+//! `prism bench` latency (TTFT / TPOT), QPS, and Wave P0 schema benchmark subcommand.
 
 #[path = "bench_modes.rs"]
 mod bench_modes;
+#[path = "bench_retrieval.rs"]
+mod bench_retrieval;
+#[path = "bench_report.rs"]
+mod bench_report;
+#[cfg(test)]
+#[path = "bench_tests.rs"]
+mod tests;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,17 +16,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, ValueEnum};
 use prism_engine::facade::InProcessEngine;
-use prism_protocol::{
-    AccelBackend, EngineRuntimeStatus, HardwareConfig, KvCacheDtype, ModelTaskKind,
-    QuantizationMode,
-};
+use prism_protocol::{AccelBackend, KvCacheDtype, ModelTaskKind, QuantizationMode};
 use serde::Serialize;
 
-use crate::app::config::{build_cli_model_spec, parse_backend, parse_quantization};
+use crate::app::config::{parse_backend, parse_quantization};
 
 use self::bench_modes::{BenchExecConfig, BenchHttpClient, run_http_modes, run_in_process_modes};
-use super::format::{print_json, render_table};
-use super::{CliContext, CliError, LocalModelTarget, ResolvedTarget};
+use self::bench_retrieval::{run_http_retrieval, run_in_process_retrieval};
+use self::bench_report::{render_bench_csv, render_bench_table};
+pub(super) use self::bench_report::{BenchSummaryMeta, summarize_bench};
+use super::format::print_json;
+use super::{CliContext, CliError, KvCacheDtypeArg, LocalModelTarget, ResolvedTarget};
 
 const DEFAULT_PROMPT_WORDS: usize = 64;
 const DEFAULT_BENCH_MAX_TOKENS: usize = 128;
@@ -27,7 +34,37 @@ const DEFAULT_WARMUP_RUNS: usize = 1;
 const DEFAULT_BENCH_RUNS: usize = 3;
 const DEFAULT_BENCH_TURNS: usize = 5;
 const DEFAULT_BENCH_CONCURRENCY: usize = 1;
+const DEFAULT_RERANK_DOCS: usize = 4;
 const DEFAULT_CONTEXT_LENS: [usize; 3] = [512, 2048, 8192];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchTask {
+    #[default]
+    Chat,
+    Embedding,
+    Rerank,
+}
+
+impl BenchTask {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Embedding => "embedding",
+            Self::Rerank => "rerank",
+        }
+    }
+
+    #[must_use]
+    pub const fn to_model_task_kind(self) -> ModelTaskKind {
+        match self {
+            Self::Chat => ModelTaskKind::Chat,
+            Self::Embedding => ModelTaskKind::Embedding,
+            Self::Rerank => ModelTaskKind::Rerank,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -52,31 +89,27 @@ impl BenchMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
-pub enum KvCacheDtypeArg {
+pub enum BenchOutputFormat {
     #[default]
-    Fp16,
-    Fp8,
-    Int8,
-}
-
-impl From<KvCacheDtypeArg> for KvCacheDtype {
-    fn from(value: KvCacheDtypeArg) -> Self {
-        match value {
-            KvCacheDtypeArg::Fp16 => Self::Fp16,
-            KvCacheDtypeArg::Fp8 => Self::Fp8,
-            KvCacheDtypeArg::Int8 => Self::Int8,
-        }
-    }
+    Table,
+    Json,
+    Csv,
 }
 
 #[derive(Debug, Clone, Args)]
 pub struct BenchArgs {
     /// Model ID on daemon or local `.gguf` / `.prism` / Safetensors path.
     pub target: String,
+    /// Benchmark endpoint task (`chat`, `embedding`, `rerank`).
+    #[arg(long, value_enum, default_value_t = BenchTask::Chat)]
+    pub task: BenchTask,
     /// Benchmark workload mode (`single`, `multi-turn`, `long-context`, `concurrent`).
     #[arg(long, value_enum, default_value_t = BenchMode::Single)]
     pub mode: BenchMode,
-    /// Explicit benchmark prompt (overrides `--prompt-len`).
+    /// Output format (`table`, `json`, `csv`; overridden by global `--json`).
+    #[arg(long, value_enum, default_value_t = BenchOutputFormat::Table)]
+    pub format: BenchOutputFormat,
+    /// Explicit benchmark prompt/query (overrides `--prompt-len`).
     #[arg(long)]
     pub prompt: Option<String>,
     /// Approximate synthetic prompt word count when `--prompt` is omitted.
@@ -97,9 +130,15 @@ pub struct BenchArgs {
     /// KV cache storage dtype for local in-process benchmarks (`fp16`, `fp8`, `int8`).
     #[arg(long, value_enum, default_value_t = KvCacheDtypeArg::Fp16)]
     pub kv_cache_dtype: KvCacheDtypeArg,
-    /// Maximum tokens to generate per measured run.
+    /// Maximum tokens to generate per measured run (`--task chat`).
     #[arg(long, default_value_t = DEFAULT_BENCH_MAX_TOKENS)]
     pub max_tokens: usize,
+    /// Candidate document count per request for `--task rerank`.
+    #[arg(long, default_value_t = DEFAULT_RERANK_DOCS)]
+    pub rerank_docs: usize,
+    /// Fraction `[0.0..=1.0]` of streaming chat runs to cancel mid-stream to validate cancellation robustness.
+    #[arg(long, default_value_t = 0.0)]
+    pub mix_cancel_rate: f64,
     /// Unmeasured warmup iterations before recording metrics.
     #[arg(long, default_value_t = DEFAULT_WARMUP_RUNS)]
     pub warmup: usize,
@@ -118,44 +157,71 @@ pub struct BenchArgs {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct BenchRunSample {
-    run: usize,
-    prompt_tokens: usize,
-    cached_tokens: usize,
-    completion_tokens: usize,
-    ttft_ms: f64,
-    tpot_ms: f64,
-    elapsed_ms: f64,
-    decode_tok_s: f64,
+pub(super) struct BenchRunSample {
+    pub(super) run: usize,
+    pub(super) prompt_tokens: usize,
+    pub(super) cached_tokens: usize,
+    pub(super) completion_tokens: usize,
+    pub(super) ttft_ms: f64,
+    pub(super) tpot_ms: f64,
+    pub(super) elapsed_ms: f64,
+    pub(super) decode_tok_s: f64,
+    pub(super) cancelled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct BenchReport {
-    model: String,
-    route: &'static str,
-    mode: BenchMode,
-    concurrency: usize,
-    warmup: usize,
-    runs: usize,
-    avg_ttft_ms: f64,
-    p50_ttft_ms: f64,
-    p95_ttft_ms: f64,
-    p99_ttft_ms: f64,
-    avg_tpot_ms: f64,
-    p95_tpot_ms: f64,
-    p99_tpot_ms: f64,
-    avg_decode_tok_s: f64,
-    total_throughput_tok_s: f64,
-    avg_prefix_hit_ratio: f64,
-    samples: Vec<BenchRunSample>,
+pub(super) struct BenchReport {
+    pub(super) model: String,
+    pub(super) route: &'static str,
+    pub(super) task: BenchTask,
+    pub(super) mode: BenchMode,
+    pub(super) concurrency: usize,
+    pub(super) warmup: usize,
+    pub(super) runs: usize,
+    pub(super) qps: f64,
+    pub(super) avg_latency_ms: f64,
+    pub(super) p50_latency_ms: f64,
+    pub(super) p95_latency_ms: f64,
+    pub(super) p99_latency_ms: f64,
+    pub(super) avg_ttft_ms: f64,
+    pub(super) p50_ttft_ms: f64,
+    pub(super) p95_ttft_ms: f64,
+    pub(super) p99_ttft_ms: f64,
+    pub(super) avg_tpot_ms: f64,
+    pub(super) p95_tpot_ms: f64,
+    pub(super) p99_tpot_ms: f64,
+    pub(super) avg_decode_tok_s: f64,
+    pub(super) total_throughput_tok_s: f64,
+    pub(super) avg_prefix_hit_ratio: f64,
+    pub(super) cached_tokens: u64,
+    pub(super) cancelled_count: u64,
+    pub(super) peak_vram_bytes: Option<u64>,
+    pub(super) peak_rss_bytes: Option<u64>,
+    pub(super) samples: Vec<BenchRunSample>,
 }
 
 pub async fn execute_bench(ctx: &CliContext, args: BenchArgs) -> Result<(), CliError> {
-    if args.runs == 0 || args.max_tokens == 0 || args.turns == 0 || args.concurrency == 0 {
+    if args.runs == 0
+        || args.max_tokens == 0
+        || args.turns == 0
+        || args.concurrency == 0
+        || args.rerank_docs == 0
+    {
         return Err(CliError::usage(
-            "--runs, --max-tokens, --turns, and --concurrency must be >= 1",
+            "--runs, --max-tokens, --turns, --concurrency, and --rerank-docs must be >= 1",
         ));
     }
+    if !args.mix_cancel_rate.is_finite() || !(0.0..=1.0).contains(&args.mix_cancel_rate) {
+        return Err(CliError::usage(
+            "--mix-cancel-rate must be a finite number between 0.0 and 1.0",
+        ));
+    }
+    if args.task != BenchTask::Chat && args.mode == BenchMode::MultiTurn {
+        return Err(CliError::usage(
+            "--mode multi-turn is only supported for --task chat",
+        ));
+    }
+
     let context_lens = match args.context_lens.as_deref() {
         Some(raw) => parse_context_lens(raw)?,
         None => DEFAULT_CONTEXT_LENS.to_vec(),
@@ -174,6 +240,7 @@ pub async fn execute_bench(ctx: &CliContext, args: BenchArgs) -> Result<(), CliE
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let exec_cfg = BenchExecConfig {
+        task: args.task,
         mode: args.mode,
         base_prompt,
         prompt_text,
@@ -184,7 +251,9 @@ pub async fn execute_bench(ctx: &CliContext, args: BenchArgs) -> Result<(), CliE
         context_lens,
         concurrency: args.concurrency,
         max_tokens: args.max_tokens,
+        rerank_docs: args.rerank_docs,
         reuse_prefix: args.reuse_prefix,
+        mix_cancel_rate: args.mix_cancel_rate,
         session_id: format!("{}-{session_nanos}", std::process::id()),
     };
 
@@ -205,117 +274,72 @@ pub async fn execute_bench(ctx: &CliContext, args: BenchArgs) -> Result<(), CliE
                 ctx,
                 &local,
                 accel,
+                args.task.to_model_task_kind(),
                 quant,
                 kv_dtype,
                 args.max_model_len,
             )?;
             let c_flag = Arc::clone(&cancel);
-            tokio::task::spawn_blocking(move || {
-                run_in_process_modes(&engine, &model_id, &exec_cfg, &c_flag)
+            tokio::task::spawn_blocking(move || match exec_cfg.task {
+                BenchTask::Chat => run_in_process_modes(&engine, &model_id, &exec_cfg, &c_flag),
+                BenchTask::Embedding | BenchTask::Rerank => {
+                    run_in_process_retrieval(&engine, &model_id, &exec_cfg, &c_flag)
+                }
             })
             .await
             .map_err(|e| CliError::runtime(format!("bench worker join error: {e}")))?
         }
-        ResolvedTarget::Http { model_id, .. } => {
-            let client =
-                BenchHttpClient::new(ctx.host.clone(), ctx.api_key.clone(), ctx.timeout_secs)?;
-            run_http_modes(client, &model_id, &exec_cfg, &cancel).await
-        }
+        ResolvedTarget::Http { model_id, .. } => match exec_cfg.task {
+            BenchTask::Chat => {
+                let client =
+                    BenchHttpClient::new(ctx.host.clone(), ctx.api_key.clone(), ctx.timeout_secs)?;
+                run_http_modes(client, &model_id, &exec_cfg, &cancel).await
+            }
+            BenchTask::Embedding | BenchTask::Rerank => {
+                let client = ctx.http_client()?;
+                run_http_retrieval(client, &model_id, &exec_cfg, &cancel).await
+            }
+        },
     };
     sig_task.abort();
 
     let report = report_res?;
-    if ctx.json {
-        return print_json(&report);
+    let output_format = if ctx.json {
+        BenchOutputFormat::Json
+    } else {
+        args.format
+    };
+    match output_format {
+        BenchOutputFormat::Json => return print_json(&report),
+        BenchOutputFormat::Csv => {
+            print!("{}", render_bench_csv(&report));
+            return Ok(());
+        }
+        BenchOutputFormat::Table => {}
     }
 
-    let style = ctx.style();
-    println!(
-        "{} {}  route={}  mode={}  concurrency={}  warmup={}  runs={}",
-        style.bold("prism bench"),
-        style.bold(&report.model),
-        report.route,
-        report.mode.as_str(),
-        report.concurrency,
-        report.warmup,
-        report.runs
-    );
-    let rows: Vec<Vec<String>> = report
-        .samples
-        .iter()
-        .map(|s| {
-            vec![
-                s.run.to_string(),
-                s.prompt_tokens.to_string(),
-                s.cached_tokens.to_string(),
-                s.completion_tokens.to_string(),
-                format!("{:.2} ms", s.ttft_ms),
-                format!("{:.2} ms", s.tpot_ms),
-                format!("{:.1} tok/s", s.decode_tok_s),
-            ]
-        })
-        .collect();
-    print!(
-        "{}",
-        render_table(
-            &["RUN", "PROMPT", "CACHED", "GEN", "TTFT", "TPOT", "THROUGHPUT"],
-            &rows,
-            &[true, true, true, true, true, true, true],
-            style,
-        )
-    );
-    println!(
-        "Summary: avg_ttft={:.2} ms  p50_ttft={:.2} ms  p95_ttft={:.2} ms  p99_ttft={:.2} ms  \
-         avg_tpot={:.2} ms  p95_tpot={:.2} ms  p99_tpot={:.2} ms  avg_decode={:.1} tok/s  \
-         total_throughput={:.1} tok/s  prefix_hit={:.1}%",
-        report.avg_ttft_ms,
-        report.p50_ttft_ms,
-        report.p95_ttft_ms,
-        report.p99_ttft_ms,
-        report.avg_tpot_ms,
-        report.p95_tpot_ms,
-        report.p99_tpot_ms,
-        report.avg_decode_tok_s,
-        report.total_throughput_tok_s,
-        report.avg_prefix_hit_ratio * 100.0
-    );
+    render_bench_table(ctx, &report);
     Ok(())
 }
+
 
 fn init_in_process_for_bench(
     ctx: &CliContext,
     local: &LocalModelTarget,
     backend: AccelBackend,
+    task: ModelTaskKind,
     quantization: QuantizationMode,
     kv_cache_dtype: KvCacheDtype,
     max_model_len: Option<u32>,
 ) -> Result<(InProcessEngine, String), CliError> {
-    let hal_dir = ctx.effective_hal_dir(backend);
-    let mut hardware = HardwareConfig {
-        accel_backend: backend,
-        ..HardwareConfig::default()
-    };
-    if let Some(dir) = hal_dir {
-        hardware.hal_plugin_dir = dir.to_string_lossy().into_owned();
-    }
-    let engine = InProcessEngine::initialize(hardware)?;
-    let mut spec = build_cli_model_spec(
-        &local.model_path,
-        Some(local.model_id.clone()),
-        ModelTaskKind::Chat,
+    ctx.init_in_process_with_kv_dtype(
+        local,
+        backend,
+        task,
         quantization,
-        max_model_len.unwrap_or(0),
-    );
-    spec.kv_cache_dtype = kv_cache_dtype;
-    let state = engine.load_model(spec, local.prism_override.as_deref());
-    if state.runtime_status == EngineRuntimeStatus::Failed {
-        return Err(CliError::runtime(format!(
-            "failed to load local model '{}': {}",
-            local.model_path.display(),
-            state.message
-        )));
-    }
-    Ok((engine, state.model_id))
+        kv_cache_dtype,
+        max_model_len,
+    )
 }
 
 fn parse_context_lens(raw: &str) -> Result<Vec<usize>, CliError> {
@@ -334,7 +358,9 @@ fn parse_context_lens(raw: &str) -> Result<Vec<usize>, CliError> {
         lens.push(val);
     }
     if lens.is_empty() {
-        return Err(CliError::usage("--context-lens must contain at least one value"));
+        return Err(CliError::usage(
+            "--context-lens must contain at least one value",
+        ));
     }
     Ok(lens)
 }
@@ -346,6 +372,7 @@ fn build_sample(
     completion_tokens: usize,
     ttft_ms: f64,
     elapsed_ms: f64,
+    cancelled: bool,
 ) -> BenchRunSample {
     let decode_window_ms = (elapsed_ms - ttft_ms).max(0.0);
     let tpot_ms = if completion_tokens > 1 && decode_window_ms > 0.0 {
@@ -365,72 +392,10 @@ fn build_sample(
         tpot_ms,
         elapsed_ms,
         decode_tok_s,
+        cancelled,
     }
 }
 
-fn percentile_of(values: &[f64], pct: usize) -> f64 {
-    let mut finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
-    if finite.is_empty() {
-        return 0.0;
-    }
-    finite.sort_by(f64::total_cmp);
-    let idx = ((finite.len().saturating_sub(1)) * pct) / 100;
-    finite.get(idx).copied().unwrap_or(0.0)
-}
-
-fn summarize_bench(
-    model_id: &str,
-    route: &'static str,
-    mode: BenchMode,
-    concurrency: usize,
-    warmup: usize,
-    wall_elapsed_ms: f64,
-    samples: Vec<BenchRunSample>,
-) -> BenchReport {
-    let n = samples.len().max(1) as f64;
-    let avg_ttft_ms = samples.iter().map(|s| s.ttft_ms).sum::<f64>() / n;
-    let avg_tpot_ms = samples.iter().map(|s| s.tpot_ms).sum::<f64>() / n;
-    let avg_decode_tok_s = samples.iter().map(|s| s.decode_tok_s).sum::<f64>() / n;
-    let avg_prefix_hit_ratio = samples
-        .iter()
-        .map(|s| {
-            if s.prompt_tokens > 0 {
-                (s.cached_tokens as f64 / s.prompt_tokens as f64).clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
-        })
-        .sum::<f64>()
-        / n;
-    let total_completion: usize = samples.iter().map(|s| s.completion_tokens).sum();
-    let total_throughput_tok_s = if wall_elapsed_ms > 0.0 {
-        (total_completion as f64) / (wall_elapsed_ms / 1000.0)
-    } else {
-        0.0
-    };
-    let ttfts: Vec<f64> = samples.iter().map(|s| s.ttft_ms).collect();
-    let tpots: Vec<f64> = samples.iter().map(|s| s.tpot_ms).collect();
-
-    BenchReport {
-        model: model_id.to_owned(),
-        route,
-        mode,
-        concurrency,
-        warmup,
-        runs: samples.len(),
-        avg_ttft_ms,
-        p50_ttft_ms: percentile_of(&ttfts, 50),
-        p95_ttft_ms: percentile_of(&ttfts, 95),
-        p99_ttft_ms: percentile_of(&ttfts, 99),
-        avg_tpot_ms,
-        p95_tpot_ms: percentile_of(&tpots, 95),
-        p99_tpot_ms: percentile_of(&tpots, 99),
-        avg_decode_tok_s,
-        total_throughput_tok_s,
-        avg_prefix_hit_ratio,
-        samples,
-    }
-}
 
 fn build_synthetic_prompt(words: usize) -> String {
     const SEED_WORDS: &[&str] = &[
@@ -472,32 +437,3 @@ fn build_multiturn_followup(turn_idx: usize, prompt_len: usize) -> String {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_context_lens_validates_positive_csv_values() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(parse_context_lens("512, 2048,8192")?, vec![512, 2048, 8192]);
-        assert!(parse_context_lens("").is_err());
-        assert!(parse_context_lens("0,16").is_err());
-        assert!(parse_context_lens("16,abc").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn summarize_bench_computes_percentiles_and_prefix_hit_ratio() {
-        let samples = vec![
-            build_sample(1, 100, 0, 20, 10.0, 105.0),
-            build_sample(2, 120, 90, 20, 4.0, 80.0),
-            build_sample(3, 140, 105, 20, 6.0, 90.0),
-        ];
-        let report = summarize_bench("qwen3", "http", BenchMode::MultiTurn, 1, 1, 275.0, samples);
-        assert_eq!(report.mode, BenchMode::MultiTurn);
-        assert_eq!(report.runs, 3);
-        assert_eq!(report.p50_ttft_ms, 6.0);
-        assert_eq!(report.p95_ttft_ms, 6.0);
-        assert!(report.avg_prefix_hit_ratio > 0.45 && report.avg_prefix_hit_ratio < 0.55);
-        assert!(report.total_throughput_tok_s > 200.0);
-    }
-}

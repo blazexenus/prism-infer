@@ -65,6 +65,7 @@ use self::frontier_wiring::{
     FrontierRuntimeState, reconcile_frontier_placement_backend, uses_frontier_cpu_path_for_backend,
 };
 use self::generation::async_decode::MetalWave4Runtime;
+use self::generation::interleave::MetalExecutionCoordinator;
 use self::grammar::build_tok_env;
 use self::loader::{LoadModelPartsInput, load_model_parts};
 use self::metal_bridge::{MetalGraphBuildInputs, try_build_metal_graph};
@@ -80,6 +81,7 @@ pub use self::generation::async_decode::{
     SwappedMetalSlotMeta, evict_metal_slot_to_l2_l3, restore_metal_slot_from_l2_l3,
     run_metal_async_decode_step,
 };
+pub use self::generation::interleave::{BatchRuntimeStats, StepPriority};
 pub use self::qwen4::{
     MtpDraftShadow, QsaIndexerShadow, QsaIndexerState, Qwen4MtpHead, Qwen4PleShadow,
     Qwen4PleState, Qwen4QsaIndexer,
@@ -92,7 +94,10 @@ pub use self::spec_offload::{
     deduplicate_expert_union, resolve_expert_union_tiered, rollback_to_pos,
     speculative_verify_and_sample, verify_eagle3_tree_on_model, verify_row_level_batch_invariance,
 };
-pub use self::types::{GenerateChatRequest, GenerationOutput, SamplingParams};
+pub use self::types::{
+    GenerateChatRequest, GenerationOutput, SamplingExtensions, SamplingParams, TokenLogprob,
+    TopLogprobEntry,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct GenerationConfigDefaults {
@@ -151,6 +156,8 @@ use self::kv_prefix_pool::{
     GpuKvPrefixPool, GpuKvSlotEntry, MetalPrefixSnapshotSlots, compute_slot_prefix_match,
 };
 
+type StepBoundaryYieldHook = Arc<dyn Fn(u64) + Send + Sync>;
+
 pub struct CausalLmModel {
     pub model_id: String,
     pub arch: ModelArchConfig,
@@ -182,8 +189,11 @@ pub struct CausalLmModel {
     metal_prefix_snapshot: RwLock<MetalPrefixSnapshotSlots>,
     /// Wave 4 Metal GDN anchor checkpoint cache and L2/L3 KV slot swap manager.
     metal_wave4: Mutex<MetalWave4Runtime>,
+    /// Multi-slot lease, step-level priority arbitration, and live continuous batch planner coordinator.
+    step_coordinator: MetalExecutionCoordinator,
     tok_env: TokEnv,
     grammar_factory: OnceLock<Result<Arc<ParserFactory>, String>>,
+    step_boundary_yield_hook: OnceLock<StepBoundaryYieldHook>,
     active_decode_seqs: AtomicUsize,
     observed_decode_tpot_us: AtomicU64,
 }
@@ -427,7 +437,11 @@ impl CausalLmModel {
     /// Returns the maximum concurrent in-flight request capacity supported by this model instance.
     #[must_use]
     pub fn max_in_flight_requests(&self) -> usize {
-        if self.metal_graph.is_some() { 1 } else { usize::MAX }
+        if self.metal_graph.is_some() {
+            self.effective_batch_slots().max(1)
+        } else {
+            usize::MAX
+        }
     }
 
     /// Returns the effective `B >= 1` batch slot count honoring Metal KV slots and concurrency caps.
@@ -455,6 +469,12 @@ impl CausalLmModel {
             max_batch_size,
             prefill_cfg,
         ))
+    }
+
+    /// Returns live multi-slot step interleaving and `ContinuousBatchPlanner` counters.
+    #[must_use]
+    pub fn batch_runtime_stats(&self) -> BatchRuntimeStats {
+        self.step_coordinator.snapshot_stats()
     }
 
     /// Synchronizes the read-mostly shadow prefix snapshot from the locked GPU prefix pool.
@@ -668,8 +688,10 @@ impl CausalLmModel {
             metal_kv_prefix: Mutex::new(GpuKvPrefixPool::new(prefix_slot_count)),
             metal_prefix_snapshot: RwLock::new(vec![None; prefix_slot_count]),
             metal_wave4: Mutex::new(MetalWave4Runtime::new()),
+            step_coordinator: MetalExecutionCoordinator::new(prefix_slot_count),
             tok_env: parts.tok_env,
             grammar_factory: OnceLock::new(),
+            step_boundary_yield_hook: OnceLock::new(),
             active_decode_seqs: AtomicUsize::new(0),
             observed_decode_tpot_us: AtomicU64::new(0),
         })
@@ -713,7 +735,13 @@ impl CausalLmModel {
     where
         F: FnMut(&str),
     {
-        let prepared = self.prepare_chat(req.messages, !req.media.is_empty(), grammar_plan, tools, None)?;
+        let mut prepared =
+            self.prepare_chat(req.messages, !req.media.is_empty(), grammar_plan, tools, None)?;
+        if req.envelope.cache_salt.starts_with("anon:")
+            || (req.envelope.no_disk_cache && req.envelope.cache_salt.trim().is_empty())
+        {
+            prepared = prepared.request_local();
+        }
         self.generate_prepared_chat(req, grammar_plan, prepared, stop_abort, radix, on_token)
     }
 
@@ -748,16 +776,74 @@ impl CausalLmModel {
         Some(guard.snapshot_stats())
     }
 
-    /// Applies an OS memory pressure ratio `[0.0, 1.0]` to this model's cold expert pager,
-    /// evicting unpinned Tier-2 RAM / Tier-1 VRAM entries and returning real freed bytes.
+    /// Attaches an optional zero-allocation step-boundary memory pressure hook invoked every 16
+    /// decode steps outside any GPU execution lock (returns `false` if already set).
+    pub fn set_step_boundary_yield_hook(&self, hook: Arc<dyn Fn(u64) + Send + Sync>) -> bool {
+        self.step_boundary_yield_hook.set(hook).is_ok()
+    }
+
+    #[inline]
+    pub(super) fn poll_step_boundary_yield_at(&self, step_idx: u64) {
+        const STEP_YIELD_POLL_INTERVAL: u64 = 16;
+        if step_idx.is_multiple_of(STEP_YIELD_POLL_INTERVAL)
+            && let Some(hook) = self.step_boundary_yield_hook.get()
+        {
+            hook(step_idx);
+        }
+    }
+
+    /// Applies an OS memory pressure ratio `[0.0, 1.0]` to this model's cold expert pager
+    /// and Metal Wave 4 L2 host-resident buffers (`MetalSlotSwapPool` / `MetalGdnAnchorCache`),
+    /// returning physical RAM bytes released.
     pub fn apply_memory_pressure_ratio(&self, ratio: f64) -> usize {
-        let Some(pager) = self.nvme_pager.as_ref() else {
+        self.apply_memory_pressure_ratio_with_mode(ratio, false)
+    }
+
+    pub(crate) fn apply_memory_pressure_ratio_with_mode(
+        &self,
+        ratio: f64,
+        non_blocking: bool,
+    ) -> usize {
+        let mut freed = 0usize;
+        if let Some(pager) = self.nvme_pager.as_ref() {
+            let guard_opt = if non_blocking {
+                pager.pool.try_lock().ok()
+            } else {
+                pager.pool.lock().ok()
+            };
+            if let Some(mut guard) = guard_opt {
+                freed = freed.saturating_add(guard.apply_memory_pressure_ratio(ratio));
+            }
+        }
+        freed.saturating_add(self.apply_metal_wave4_pressure_ratio(ratio))
+    }
+
+    fn apply_metal_wave4_pressure_ratio(&self, ratio: f64) -> usize {
+        let clamped = if ratio.is_finite() {
+            ratio.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let Ok(mut wave4) = self.metal_wave4.try_lock() else {
             return 0;
         };
-        let Ok(mut guard) = pager.pool.lock() else {
+        if clamped >= 1.0 - 1e-9 {
+            if wave4.gdn_anchors.is_empty() {
+                wave4.gdn_anchors =
+                    MetalGdnAnchorCache::new(DEFAULT_METAL_GDN_ANCHOR_BUDGET_BYTES);
+            }
             return 0;
-        };
-        guard.apply_memory_pressure_ratio(ratio)
+        }
+        let wave4_ref = &mut *wave4;
+        let freed_swap = shrink_metal_slot_swap_l2(&mut wave4_ref.slot_swap, clamped);
+        let freed_gdn = shrink_metal_gdn_anchors(
+            &mut wave4_ref.gdn_anchors,
+            &wave4_ref.slot_swap,
+            &self.metal_prefix_snapshot,
+            &self.device,
+            clamped,
+        );
+        freed_swap.saturating_add(freed_gdn)
     }
 
     /// Reconciles `placement` so any model requiring the CPU frontier path honestly reports
@@ -801,21 +887,12 @@ impl CausalLmModel {
         let mut emb = if let Some(graph) = &self.metal_graph
             && ids.len() <= graph.max_seq_len()
         {
-            let mut guard = self.metal_kv_prefix.lock().map_err(|_| {
-                InferError::InvalidRequest("metal kv prefix lock poisoned".to_owned())
-            })?;
-            let slot_idx = guard.pick_free_or_lru_slot();
-            guard.clear_slot(slot_idx);
-            self.sync_metal_prefix_snapshot(&guard);
-            graph.select_kv_slot(slot_idx as u32)?;
-            graph.reset_kv_slot(slot_idx as u32, no_disk_cache)?;
-            let mut hidden = vec![0.0f32; self.arch.hidden_size];
-            let res = graph.prefill_last_hidden(&ids, 0, &mut hidden);
-            if no_disk_cache {
-                let _ = graph.reset_kv_slot(slot_idx as u32, true);
-            }
-            res?;
-            hidden
+            let h = self.arch.hidden_size;
+            self.run_metal_oneshot_slot(graph, "__embed__", &ids, no_disk_cache, |g| {
+                let mut hidden = vec![0.0f32; h];
+                g.prefill_last_hidden(&ids, 0, &mut hidden)?;
+                Ok(hidden)
+            })?
         } else {
             self.forward_last_hidden(&ids)?
         };
@@ -882,30 +959,6 @@ impl CausalLmModel {
             );
             let prefix_ids = self.tokenizer.encode(&prefix, false);
             if !prefix_ids.is_empty() && prefix_ids.len() + 32 <= graph.max_seq_len().min(max_ctx) {
-                let mut guard = self.metal_kv_prefix.lock().map_err(|_| {
-                    InferError::InvalidRequest("metal kv prefix lock poisoned".to_owned())
-                })?;
-                if no_disk_cache {
-                    for s in guard.slots_for_salt("__rerank__") {
-                        guard.clear_slot(s);
-                        graph.reset_kv_slot(s as u32, true)?;
-                    }
-                    self.sync_metal_prefix_snapshot(&guard);
-                }
-                let (slot_idx, mut prefix_cached_len) = guard.select_slot_for_prompt(
-                    "__rerank__",
-                    &prefix_ids,
-                    None,
-                    !no_disk_cache,
-                    true,
-                );
-                graph.select_kv_slot(slot_idx as u32)?;
-                if prefix_cached_len == 0 {
-                    guard.clear_slot(slot_idx);
-                    self.sync_metal_prefix_snapshot(&guard);
-                    graph.reset_kv_slot(slot_idx as u32, no_disk_cache)?;
-                }
-
                 let encoded_docs: Vec<Vec<u32>> = documents
                     .iter()
                     .map(|doc| {
@@ -921,104 +974,24 @@ impl CausalLmModel {
                     let total_len = prefix_ids.len() + ids.len();
                     total_prompt_tokens = total_prompt_tokens.saturating_add(total_len);
                     if total_len > max_allowed {
-                        if no_disk_cache {
-                            guard.clear_slot(slot_idx);
-                            self.sync_metal_prefix_snapshot(&guard);
-                            let _ = graph.reset_kv_slot(slot_idx as u32, true);
-                        }
                         return Err(InferError::ContextLengthExceeded {
                             prompt_tokens: total_len,
                             max_model_len: max_ctx,
                         });
                     }
                 }
-                let total_doc_tokens: usize = encoded_docs.iter().map(Vec::len).sum();
-                let all_non_empty = encoded_docs.iter().all(|ids| !ids.is_empty());
-                if documents.len() >= 2
-                    && all_non_empty
-                    && prefix_ids.len() + total_doc_tokens <= max_allowed
-                {
-                    let mut concat_tokens = Vec::with_capacity(total_doc_tokens);
-                    let mut doc_offsets = Vec::with_capacity(documents.len() + 1);
-                    doc_offsets.push(0u32);
-                    for ids in &encoded_docs {
-                        concat_tokens.extend_from_slice(ids);
-                        doc_offsets.push(concat_tokens.len() as u32);
-                    }
-                    let mut hiddens = vec![0.0f32; documents.len() * self.arch.hidden_size];
-                    if graph
-                        .prefill_rerank_batch(
-                            &prefix_ids,
-                            prefix_cached_len,
-                            &concat_tokens,
-                            &doc_offsets,
-                            &mut hiddens,
-                        )
-                        .is_ok()
-                    {
-                        if no_disk_cache {
-                            guard.clear_slot(slot_idx);
-                            let _ = graph.reset_kv_slot(slot_idx as u32, true);
-                        } else {
-                            guard.touch(slot_idx, "__rerank__".to_owned(), prefix_ids);
-                        }
-                        self.sync_metal_prefix_snapshot(&guard);
-                        let h = self.arch.hidden_size;
-                        let scores = (0..documents.len())
-                            .map(|d| {
-                                self.score_yes_no_tied_hidden(
-                                    &hiddens[d * h..(d + 1) * h],
-                                    yes_id,
-                                    no_id,
-                                )
-                            })
-                            .collect();
-                        return Ok((scores, total_prompt_tokens));
-                    }
-                    guard.clear_slot(slot_idx);
-                    self.sync_metal_prefix_snapshot(&guard);
-                    graph.reset_kv_slot(slot_idx as u32, no_disk_cache)?;
-                    prefix_cached_len = 0;
-                }
-
-                let mut hidden = vec![0.0f32; self.arch.hidden_size];
-                if prefix_cached_len < prefix_ids.len() {
-                    let res = graph.prefill_last_hidden(
-                        &prefix_ids[prefix_cached_len..],
-                        prefix_cached_len,
-                        &mut hidden,
-                    );
-                    if let Err(err) = res {
-                        guard.clear_slot(slot_idx);
-                        self.sync_metal_prefix_snapshot(&guard);
-                        let _ = graph.reset_kv_slot(slot_idx as u32, no_disk_cache);
-                        return Err(err.into());
-                    }
-                }
-
-                let mut scores = Vec::with_capacity(documents.len());
-                for suffix_ids in &encoded_docs {
-                    if !suffix_ids.is_empty()
-                        && let Err(err) =
-                            graph.prefill_last_hidden(suffix_ids, prefix_ids.len(), &mut hidden)
-                    {
-                        if no_disk_cache {
-                            guard.clear_slot(slot_idx);
-                            self.sync_metal_prefix_snapshot(&guard);
-                            let _ = graph.reset_kv_slot(slot_idx as u32, true);
-                        }
-                        return Err(err.into());
-                    }
-                    scores.push(self.score_yes_no_tied_hidden(&hidden, yes_id, no_id));
-                }
-                if no_disk_cache {
-                    guard.clear_slot(slot_idx);
-                    let _ = graph.reset_kv_slot(slot_idx as u32, true);
-                } else {
-                    guard.touch(slot_idx, "__rerank__".to_owned(), prefix_ids);
-                }
-                self.sync_metal_prefix_snapshot(&guard);
-                return Ok((scores, total_prompt_tokens));
+                return self.rerank_batch_metal_shared_prefix(
+                    self::generation::metal_retrieval::MetalRerankBatchArgs {
+                        graph,
+                        prefix_ids,
+                        encoded_docs: &encoded_docs,
+                        total_prompt_tokens,
+                        max_allowed,
+                        no_disk_cache,
+                        yes_id,
+                        no_id,
+                    },
+                );
             }
         }
 
@@ -1041,29 +1014,26 @@ impl CausalLmModel {
             if let Some(graph) = &self.metal_graph
                 && ids.len() <= graph.max_seq_len()
             {
-                let mut guard = self.metal_kv_prefix.lock().map_err(|_| {
-                    InferError::InvalidRequest("metal kv prefix lock poisoned".to_owned())
-                })?;
-                let slot_idx = guard.pick_free_or_lru_slot();
-                guard.clear_slot(slot_idx);
-                self.sync_metal_prefix_snapshot(&guard);
-                graph.select_kv_slot(slot_idx as u32)?;
-                graph.reset_kv_slot(slot_idx as u32, no_disk_cache)?;
                 if self.lm_head.is_none() {
-                    let mut hidden = vec![0.0f32; self.arch.hidden_size];
-                    let res = graph.prefill_last_hidden(&ids, 0, &mut hidden);
-                    if no_disk_cache {
-                        let _ = graph.reset_kv_slot(slot_idx as u32, true);
-                    }
-                    res?;
+                    let h = self.arch.hidden_size;
+                    let hidden = self.run_metal_oneshot_slot(
+                        graph,
+                        "__rerank_fb__",
+                        &ids,
+                        no_disk_cache,
+                        |g| {
+                            let mut buf = vec![0.0f32; h];
+                            g.prefill_last_hidden(&ids, 0, &mut buf)?;
+                            Ok(buf)
+                        },
+                    )?;
                     scores.push(self.score_yes_no_tied_hidden(&hidden, yes_id, no_id));
                     continue;
                 }
-                let res = graph.prefill_tokens(&ids, 0, Some(&mut logits));
-                if no_disk_cache {
-                    let _ = graph.reset_kv_slot(slot_idx as u32, true);
-                }
-                res?;
+                self.run_metal_oneshot_slot(graph, "__rerank_fb__", &ids, no_disk_cache, |g| {
+                    let _ = g.prefill_tokens(&ids, 0, Some(&mut logits))?;
+                    Ok(())
+                })?;
             } else {
                 let norm_last = self.forward_last_hidden(&ids)?;
                 if self.lm_head.is_none() {
@@ -1665,6 +1635,93 @@ struct ModelInitContext<'a> {
     prism_fp: Option<&'a str>,
     model_dir: &'a Path,
     prism_path: Option<&'a Path>,
+}
+
+fn l2_swap_resident_bytes(slot_swap: &MetalSlotSwapPool) -> usize {
+    slot_swap
+        .entries()
+        .iter()
+        .filter(|e| e.tier == MetalSwapTier::L2PinnedRam)
+        .fold(0usize, |acc, e| {
+            acc.saturating_add(e.num_blocks.saturating_mul(e.kv_block_bytes))
+        })
+}
+
+fn shrink_metal_slot_swap_l2(slot_swap: &mut MetalSlotSwapPool, clamped: f64) -> usize {
+    let l2_before = l2_swap_resident_bytes(slot_swap);
+    if l2_before > 0 {
+        let target_l2 = ((l2_before as f64) * clamped).floor() as usize;
+        let mut salts_by_lru: HashMap<String, u64> = HashMap::new();
+        for entry in slot_swap.entries() {
+            if entry.tier != MetalSwapTier::L2PinnedRam {
+                continue;
+            }
+            salts_by_lru
+                .entry(entry.cache_salt.clone())
+                .and_modify(|seq| *seq = (*seq).min(entry.last_used_seq))
+                .or_insert(entry.last_used_seq);
+        }
+        let mut ordered: Vec<(u64, String)> =
+            salts_by_lru.into_iter().map(|(s, seq)| (seq, s)).collect();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, salt) in ordered {
+            if l2_swap_resident_bytes(slot_swap) <= target_l2 {
+                break;
+            }
+            slot_swap.purge_salt(&salt);
+        }
+    }
+    let l2_after = l2_swap_resident_bytes(slot_swap);
+    if slot_swap.entries().is_empty() {
+        drop(std::mem::take(slot_swap));
+    }
+    l2_before.saturating_sub(l2_after)
+}
+
+fn shrink_metal_gdn_anchors(
+    gdn_anchors: &mut MetalGdnAnchorCache,
+    slot_swap: &MetalSlotSwapPool,
+    prefix_snapshot: &RwLock<MetalPrefixSnapshotSlots>,
+    device: &HalDevice,
+    clamped: f64,
+) -> usize {
+    let gdn_before = gdn_anchors.total_bytes();
+    if gdn_before == 0 {
+        return 0;
+    }
+    let target_gdn = ((gdn_before as f64) * clamped).floor() as usize;
+    if target_gdn > 0 {
+        let mut salts: Vec<(u64, String)> = slot_swap
+            .entries()
+            .iter()
+            .map(|e| (e.last_used_seq, e.cache_salt.clone()))
+            .collect();
+        salts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, salt) in salts {
+            if gdn_anchors.total_bytes() <= target_gdn {
+                break;
+            }
+            gdn_anchors.purge_salt(&salt, device);
+        }
+        if gdn_anchors.total_bytes() > target_gdn
+            && let Ok(snap) = prefix_snapshot.try_read()
+        {
+            for entry in snap.iter().flatten() {
+                if gdn_anchors.total_bytes() <= target_gdn {
+                    break;
+                }
+                gdn_anchors.purge_salt(&entry.0, device);
+            }
+        }
+    }
+    if gdn_anchors.total_bytes() > target_gdn {
+        let scaled_cap = ((DEFAULT_METAL_GDN_ANCHOR_BUDGET_BYTES as f64) * clamped)
+            .floor()
+            .max(1024.0) as usize;
+        let old = std::mem::replace(gdn_anchors, MetalGdnAnchorCache::new(scaled_cap));
+        drop(old);
+    }
+    gdn_before.saturating_sub(gdn_anchors.total_bytes())
 }
 
 #[cfg(test)]

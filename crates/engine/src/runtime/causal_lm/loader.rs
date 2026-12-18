@@ -471,12 +471,13 @@ fn load_safetensors_layer_attn(
 
     // Support fused `self_attn.qkv_proj` (Phi-3 / Phi-4 / InternLM2 / Baichuan) as well as split Q/K/V.
     let has_split_q = store.contains(&format!("{p}.self_attn.q_proj.weight"));
+    let qkv_weight_name = format!("{p}.self_attn.qkv_proj.weight");
     let (q_proj, attn_output_gate, k_proj, v_proj, k_norm) =
-        if !has_split_q && store.contains(&format!("{p}.self_attn.qkv_proj.weight")) {
-            let (qkv_shape, qkv_w) = store.read_f32(&format!("{p}.self_attn.qkv_proj.weight"))?;
+        if !has_split_q && store.contains(&qkv_weight_name) {
+            let qkv_shape = store.tensor_shape(&qkv_weight_name)?;
             if qkv_shape.len() != 2 {
                 return Err(InferError::InvalidArtifact(format!(
-                    "expected 2D weight for {p}.self_attn.qkv_proj.weight, got {qkv_shape:?}"
+                    "expected 2D weight for {qkv_weight_name}, got {qkv_shape:?}"
                 )));
             }
             let in_dim = qkv_shape[1];
@@ -487,20 +488,55 @@ fn load_safetensors_layer_attn(
                     qkv_shape[0], expected_out
                 )));
             }
-            let qkv_b = opt_read_f32(store, &format!("{p}.self_attn.qkv_proj.bias"))?;
-            let q_w = qkv_w[..q_dim * in_dim].to_vec();
-            let k_w = qkv_w[q_dim * in_dim..(q_dim + kv_dim) * in_dim].to_vec();
-            let v_w = qkv_w[(q_dim + kv_dim) * in_dim..].to_vec();
-            let q_b = qkv_b.as_ref().map(|b| b[..q_dim].to_vec());
-            let k_b = qkv_b.as_ref().map(|b| b[q_dim..q_dim + kv_dim].to_vec());
-            let v_b = qkv_b.as_ref().map(|b| b[q_dim + kv_dim..].to_vec());
-            let qp = LinearLayer::from_f32(device, q_dim, in_dim, q_w, q_b, quant)?;
+            let (q_b, k_b, v_b) =
+                match opt_read_f32(store, &format!("{p}.self_attn.qkv_proj.bias"))? {
+                    Some(b) => {
+                        if b.len() != expected_out {
+                            return Err(InferError::InvalidArtifact(format!(
+                                "fused qkv_proj bias len {} != expected {} (q={q_dim}, kv={kv_dim})",
+                                b.len(),
+                                expected_out
+                            )));
+                        }
+                        (
+                            Some(b[..q_dim].to_vec()),
+                            Some(b[q_dim..q_dim + kv_dim].to_vec()),
+                            Some(b[q_dim + kv_dim..].to_vec()),
+                        )
+                    }
+                    None => (None, None, None),
+                };
+            let q_elems = q_dim.checked_mul(in_dim).ok_or_else(|| {
+                InferError::InvalidArtifact(format!(
+                    "qkv_proj q slice overflow on '{qkv_weight_name}'"
+                ))
+            })?;
+            let kv_elems = kv_dim.checked_mul(in_dim).ok_or_else(|| {
+                InferError::InvalidArtifact(format!(
+                    "qkv_proj kv slice overflow on '{qkv_weight_name}'"
+                ))
+            })?;
+            let qp = {
+                let q_w = store.read_f32_slice(&qkv_weight_name, 0, q_elems)?;
+                LinearLayer::from_f32(device, q_dim, in_dim, q_w, q_b, quant)?
+            };
             let gate = validate_attn_output_gate(arch, idx, q_dim, &qp)?;
             if kv_source_layer.is_some() {
                 (qp, gate, None, None, None)
             } else {
-                let kp = LinearLayer::from_f32(device, kv_dim, in_dim, k_w, k_b, quant)?;
-                let vp = LinearLayer::from_f32(device, kv_dim, in_dim, v_w, v_b, quant)?;
+                let kp = {
+                    let k_w = store.read_f32_slice(&qkv_weight_name, q_elems, kv_elems)?;
+                    LinearLayer::from_f32(device, kv_dim, in_dim, k_w, k_b, quant)?
+                };
+                let v_offset = q_elems.checked_add(kv_elems).ok_or_else(|| {
+                    InferError::InvalidArtifact(format!(
+                        "qkv_proj v offset overflow on '{qkv_weight_name}'"
+                    ))
+                })?;
+                let vp = {
+                    let v_w = store.read_f32_slice(&qkv_weight_name, v_offset, kv_elems)?;
+                    LinearLayer::from_f32(device, kv_dim, in_dim, v_w, v_b, quant)?
+                };
                 let kn = opt_read_norm_weight(
                     store,
                     &format!("{p}.self_attn.k_norm.weight"),
@@ -775,5 +811,230 @@ pub(super) fn opt_read_f32(
         Ok(Some(store.read_f32(name)?.1))
     } else {
         Ok(None)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::io::Write;
+
+    use prism_hal::HalDevice;
+    use prism_protocol::{AccelBackend, QuantizationMode};
+
+    use super::*;
+    use crate::runtime::linear::LinearStorage;
+
+    fn assert_linear_bit_exact(
+        actual: &LinearLayer,
+        expected: &LinearLayer,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let actual_bias = actual.bias.as_ref().map(|v| {
+            v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        });
+        let expected_bias = expected.bias.as_ref().map(|v| {
+            v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        });
+        assert_eq!(actual_bias, expected_bias);
+        match (&actual.storage, &expected.storage) {
+            (
+                LinearStorage::F32 {
+                    out_dim: ao,
+                    in_dim: ai,
+                    weights: aw,
+                    ..
+                },
+                LinearStorage::F32 {
+                    out_dim: eo,
+                    in_dim: ei,
+                    weights: ew,
+                    ..
+                },
+            ) => {
+                assert_eq!((ao, ai), (eo, ei));
+                let abits: Vec<u32> = aw.iter().map(|x| x.to_bits()).collect();
+                let ebits: Vec<u32> = ew.iter().map(|x| x.to_bits()).collect();
+                assert_eq!(abits, ebits);
+            }
+            (
+                LinearStorage::W8Hadamard { mat: am, .. },
+                LinearStorage::W8Hadamard { mat: em, .. },
+            ) => {
+                assert_eq!(am.out_dim, em.out_dim);
+                assert_eq!(am.in_dim, em.in_dim);
+                assert_eq!(am.weights_q8, em.weights_q8);
+                let ascales: Vec<u32> = am.scales.iter().map(|x| x.to_bits()).collect();
+                let escales: Vec<u32> = em.scales.iter().map(|x| x.to_bits()).collect();
+                assert_eq!(ascales, escales);
+            }
+            other => return Err(format!("unexpected storage pair: {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    fn write_safetensors_map(
+        path: &Path,
+        tensors: &[(&str, &str, &[usize], &[u8])],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut payload = Vec::new();
+        let mut entries = Vec::new();
+        for &(name, dtype, shape, bytes) in tensors {
+            let start = payload.len();
+            payload.extend_from_slice(bytes);
+            let end = payload.len();
+            let shape_str = shape
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            entries.push(format!(
+                r#""{name}":{{"dtype":"{dtype}","shape":[{shape_str}],"data_offsets":[{start},{end}]}}"#
+            ));
+        }
+        let header = format!("{{{}}}", entries.join(","));
+        let mut f = File::create(path)?;
+        f.write_all(&(header.len() as u64).to_le_bytes())?;
+        f.write_all(header.as_bytes())?;
+        f.write_all(&payload)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fused_qkv_proj_streaming_matches_full_tensor_slice_bit_exact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let st_path = tmp.path().join("qkv.safetensors");
+        let q_dim = 64usize;
+        let kv_dim = 32usize;
+        let in_dim = 32usize;
+        let total_out = q_dim + 2 * kv_dim;
+        let qkv_vals: Vec<f32> = (0..total_out * in_dim)
+            .map(|i| (((i * 17 + 3) % 41) as f32 - 20.0) * 0.03125)
+            .collect();
+        let qkv_bias: Vec<f32> = (0..total_out)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.0625)
+            .collect();
+        let o_vals: Vec<f32> = (0..in_dim * q_dim)
+            .map(|i| (((i * 11 + 5) % 23) as f32 - 11.0) * 0.015625)
+            .collect();
+
+        let to_le = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let qkv_bytes = to_le(&qkv_vals);
+        let bias_bytes = to_le(&qkv_bias);
+        let o_bytes = to_le(&o_vals);
+        write_safetensors_map(
+            &st_path,
+            &[
+                (
+                    "model.layers.0.self_attn.qkv_proj.weight",
+                    "F32",
+                    &[total_out, in_dim],
+                    &qkv_bytes,
+                ),
+                (
+                    "model.layers.0.self_attn.qkv_proj.bias",
+                    "F32",
+                    &[total_out],
+                    &bias_bytes,
+                ),
+                (
+                    "model.layers.0.self_attn.o_proj.weight",
+                    "F32",
+                    &[in_dim, q_dim],
+                    &o_bytes,
+                ),
+            ],
+        )?;
+
+        let store = SafeTensorsStore::open_file(&st_path)?;
+        let device = HalDevice::initialize(AccelBackend::Cpu, None)?;
+        let arch = ModelArchConfig {
+            hidden_size: in_dim,
+            num_hidden_layers: 1,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 16,
+            ..Default::default()
+        };
+
+        let (_, full_w) = store.read_f32("model.layers.0.self_attn.qkv_proj.weight")?;
+        let (_, full_b) = store.read_f32("model.layers.0.self_attn.qkv_proj.bias")?;
+
+        for quant in [QuantizationMode::Float, QuantizationMode::W8HadamardAuto] {
+            let mut slots = LinearSlotCounters::default();
+            let LayerAttention::FullAttn(attn) = load_safetensors_layer_attn(
+                &store,
+                &device,
+                &arch,
+                0,
+                "model.layers.0",
+                quant,
+                &mut slots,
+            )?
+            else {
+                return Err("expected FullAttn layer".into());
+            };
+
+            let exp_q = LinearLayer::from_f32(
+                &device,
+                q_dim,
+                in_dim,
+                full_w[..q_dim * in_dim].to_vec(),
+                Some(full_b[..q_dim].to_vec()),
+                quant,
+            )?;
+            let exp_k = LinearLayer::from_f32(
+                &device,
+                kv_dim,
+                in_dim,
+                full_w[q_dim * in_dim..(q_dim + kv_dim) * in_dim].to_vec(),
+                Some(full_b[q_dim..q_dim + kv_dim].to_vec()),
+                quant,
+            )?;
+            let exp_v = LinearLayer::from_f32(
+                &device,
+                kv_dim,
+                in_dim,
+                full_w[(q_dim + kv_dim) * in_dim..].to_vec(),
+                Some(full_b[q_dim + kv_dim..].to_vec()),
+                quant,
+            )?;
+
+            assert_linear_bit_exact(&attn.q_proj, &exp_q)?;
+            let k_proj = attn.k_proj.as_ref().ok_or("missing k_proj")?;
+            let v_proj = attn.v_proj.as_ref().ok_or("missing v_proj")?;
+            assert_linear_bit_exact(k_proj, &exp_k)?;
+            assert_linear_bit_exact(v_proj, &exp_v)?;
+        }
+
+        // Validation guard: out_dim mismatch fails cleanly
+        let bad_path = tmp.path().join("bad_qkv.safetensors");
+        let bad_vals = to_le(&vec![0.0f32; (total_out - 2) * in_dim]);
+        write_safetensors_map(
+            &bad_path,
+            &[(
+                "model.layers.0.self_attn.qkv_proj.weight",
+                "F32",
+                &[total_out - 2, in_dim],
+                &bad_vals,
+            )],
+        )?;
+        let bad_store = SafeTensorsStore::open_file(&bad_path)?;
+        let mut slots = LinearSlotCounters::default();
+        let err = load_safetensors_layer_attn(
+            &bad_store,
+            &device,
+            &arch,
+            0,
+            "model.layers.0",
+            QuantizationMode::Float,
+            &mut slots,
+        );
+        assert!(matches!(err, Err(InferError::InvalidArtifact(_))));
+
+        Ok(())
     }
 }

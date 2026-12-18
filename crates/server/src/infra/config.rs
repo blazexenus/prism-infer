@@ -11,6 +11,7 @@ use crate::domain::{ConfigCheckReport, EngineConfigDoc, ParsedEngineToml, Server
 /// Advisory emitted when `hardware.worker_isolation = "subprocess_shm"` is active in 0.1.0.
 pub const SUBPROCESS_SHM_ADVISORY: &str = "worker_isolation=subprocess_shm runs in-process with SHM health supervision in 0.1.0; child-process spawning is scheduled for v0.2";
 const ENV_ADMIN_API_KEY_SCOPE: &str = "env-admin";
+const ENV_INFERENCE_API_KEY_SCOPE: &str = "env-inference";
 
 /// TOML-backed implementation of [`ServerConfigLoader`] using the official `toml` crate.
 #[derive(Debug, Default, Clone, Copy)]
@@ -47,6 +48,13 @@ pub fn parse_engine_toml(input: &str) -> Result<ParsedEngineToml, ServerError> {
                 .to_owned(),
         ));
     }
+    for (idx, api_key) in doc.enterprise.api_keys.iter().enumerate() {
+        if api_key.scope.trim().is_empty() {
+            return Err(ServerError::Config(format!(
+                "enterprise.api_keys[{idx}].scope must not be empty or whitespace-only"
+            )));
+        }
+    }
     let models = doc.models.into_vec();
     for model in &models {
         prism_engine::runtime::causal_lm::CausalLmModel::parse_draft_limit(&model.mtp_steps)
@@ -58,6 +66,7 @@ pub fn parse_engine_toml(input: &str) -> Result<ParsedEngineToml, ServerError> {
         explicit_hal_plugin_dir,
         models,
         enterprise: doc.enterprise,
+        cache: doc.cache,
     })
 }
 
@@ -98,23 +107,28 @@ fn normalize_sha256_hex(raw: &str) -> Result<String, ServerError> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-fn upsert_admin_digest(enterprise: &mut EnterpriseConfig, digest_hex: String) -> Option<String> {
+fn upsert_env_key_digest(
+    enterprise: &mut EnterpriseConfig,
+    digest_hex: String,
+    role: ApiKeyRole,
+    scope: &str,
+) -> Option<String> {
     let prefix = format!("{}...", &digest_hex[..8]);
     if let Some(existing) = enterprise
         .api_keys
         .iter_mut()
         .find(|k| k.key_sha256.trim().eq_ignore_ascii_case(&digest_hex))
     {
-        if existing.role == ApiKeyRole::Admin {
-            return None;
+        if role == ApiKeyRole::Admin && existing.role != ApiKeyRole::Admin {
+            existing.role = ApiKeyRole::Admin;
+            return Some(prefix);
         }
-        existing.role = ApiKeyRole::Admin;
-        return Some(prefix);
+        return None;
     }
     enterprise.api_keys.push(StaticApiKeyConfig {
         key_sha256: digest_hex,
-        role: ApiKeyRole::Admin,
-        scope: ENV_ADMIN_API_KEY_SCOPE.to_owned(),
+        role,
+        scope: scope.to_owned(),
         rpm_limit: 0,
         tpm_limit: 0,
         max_concurrency: 0,
@@ -137,17 +151,93 @@ pub fn inject_env_admin_api_keys(
         .filter(|s| !s.is_empty())
     {
         let normalized = normalize_sha256_hex(raw_sha256)?;
-        if let Some(prefix) = upsert_admin_digest(enterprise, normalized) {
+        if let Some(prefix) = upsert_env_key_digest(
+            enterprise,
+            normalized,
+            ApiKeyRole::Admin,
+            ENV_ADMIN_API_KEY_SCOPE,
+        ) {
             injected_prefixes.push(prefix);
         }
     }
     if let Some(raw_key) = admin_api_key.map(str::trim).filter(|s| !s.is_empty()) {
         let digest = sha256_hex_lower(raw_key.as_bytes());
-        if let Some(prefix) = upsert_admin_digest(enterprise, digest) {
+        if let Some(prefix) =
+            upsert_env_key_digest(enterprise, digest, ApiKeyRole::Admin, ENV_ADMIN_API_KEY_SCOPE)
+        {
             injected_prefixes.push(prefix);
         }
     }
     Ok(injected_prefixes)
+}
+
+/// Injects a `role = "inference"` API key from `PRISM_INFERENCE_API_KEY` without logging or persisting plaintext.
+///
+/// Returns a sanitized `key_sha256_prefix` string when a new entry is inserted.
+pub fn inject_env_inference_api_key(
+    enterprise: &mut EnterpriseConfig,
+    inference_api_key: Option<&str>,
+) -> Option<String> {
+    let raw_key = inference_api_key.map(str::trim).filter(|s| !s.is_empty())?;
+    let digest = sha256_hex_lower(raw_key.as_bytes());
+    upsert_env_key_digest(
+        enterprise,
+        digest,
+        ApiKeyRole::Inference,
+        ENV_INFERENCE_API_KEY_SCOPE,
+    )
+}
+
+fn upsert_cli_key_digest(
+    enterprise: &mut EnterpriseConfig,
+    digest_hex: String,
+    role: ApiKeyRole,
+) -> Option<String> {
+    let prefix = format!("{}...", &digest_hex[..8]);
+    if let Some(existing) = enterprise
+        .api_keys
+        .iter_mut()
+        .find(|k| k.key_sha256.trim().eq_ignore_ascii_case(&digest_hex))
+    {
+        if existing.role != role && role == ApiKeyRole::Admin {
+            existing.role = ApiKeyRole::Admin;
+            return Some(prefix);
+        }
+        return None;
+    }
+    let scope = format!("cli-key-{}", &digest_hex[..8]);
+    enterprise.api_keys.push(StaticApiKeyConfig {
+        key_sha256: digest_hex,
+        role,
+        scope,
+        rpm_limit: 0,
+        tpm_limit: 0,
+        max_concurrency: 0,
+        daily_token_limit: 0,
+    });
+    Some(prefix)
+}
+
+/// Injects explicit CLI `--api-key` values into `enterprise.api_keys` as SHA-256 digests.
+///
+/// Plaintext keys are never stored or logged; returns sanitized `key_sha256_prefix` strings.
+pub fn inject_cli_api_keys(
+    enterprise: &mut EnterpriseConfig,
+    raw_keys: &[String],
+    role: ApiKeyRole,
+) -> Vec<String> {
+    let mut injected = Vec::new();
+    for raw in raw_keys {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let digest = sha256_hex_lower(trimmed.as_bytes());
+        if let Some(prefix) = upsert_cli_key_digest(enterprise, digest, role) {
+            injected.push(prefix);
+        }
+    }
+    injected
 }
 
 /// Validates an `engine.toml` file and returns a sanitized report without plaintext secrets.

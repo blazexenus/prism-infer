@@ -14,7 +14,7 @@ use prism_hal::metal_graph::{
     METAL_QUANT_GGML, METAL_QUANT_NVFP4_E2M1, METAL_QUANT_W4_HADAMARD_128, METAL_QUANT_W8,
     MetalCausalGraph, MetalGdnLayerRef, MetalGemma4MoeRef, MetalGemma4PleLayerRef,
     MetalGraphConfig, MetalGraphLayerRef, MetalLayerKindRef, MetalLayerPhase2cExt,
-    MetalQwen4LayerRef, MetalQwen4PleRef, MetalWeightRef, PRISM_KV_DTYPE_FP8,
+    MetalQsaLayerRef, MetalQwen4LayerRef, MetalQwen4PleRef, MetalWeightRef, PRISM_KV_DTYPE_FP8,
     PRISM_KV_DTYPE_FP16, PRISM_KV_DTYPE_INT8,
 };
 use prism_hal::{GgmlQuantKind, HalDevice, HalError};
@@ -29,7 +29,7 @@ use crate::scheduler::expert_cache::tiered::CachedGgufExpert;
 use crate::runtime::linear::{LinearLayer, LinearStorage};
 
 use super::ops::is_geglu_act;
-use super::qwen4::Qwen4ModelState;
+use super::qwen4::{Qwen4ModelState, Qwen4QsaIndexer};
 use super::types::{
     CausalLayer, DenseMlp, GdnDims, Gemma4PleModel, LayerAttention, MlpBlock, NvmeExpertPager,
     NvmePagedMoeMeta,
@@ -122,6 +122,85 @@ fn linear_weight_ref(
     }
 }
 
+fn qwen4_ple_weight_ref(layer: &LinearLayer) -> Option<MetalWeightRef<'_>> {
+    let (w_ref, meta) = linear_weight_ref(layer, false)?;
+    if matches!(
+        meta.quant_mode,
+        METAL_QUANT_W4_HADAMARD_128 | METAL_QUANT_W8
+    ) {
+        Some(w_ref)
+    } else {
+        tracing::warn!(
+            quant_mode = meta.quant_mode,
+            "Qwen4 PLE GPU projection supports only W4Hadamard/W8Hadamard; falling back to CPU"
+        );
+        None
+    }
+}
+
+enum QsaStagedWeight<'a> {
+    Borrowed(MetalWeightRef<'a>),
+    F32Bytes(Vec<u8>),
+}
+
+impl QsaStagedWeight<'_> {
+    fn as_ref(&self) -> MetalWeightRef<'_> {
+        match self {
+            Self::Borrowed(w) => *w,
+            Self::F32Bytes(b) => MetalWeightRef::Ggml { kind: GgmlQuantKind::F32, weights: b },
+        }
+    }
+}
+
+fn qsa_linear_f32(layer: &LinearLayer) -> Option<(usize, &[f32])> {
+    match &layer.storage {
+        LinearStorage::F32 { out_dim, in_dim, weights, .. }
+            if *out_dim > 0 && *in_dim > 0 && weights.len() == out_dim.saturating_mul(*in_dim) =>
+        {
+            Some((*in_dim, weights.as_slice()))
+        }
+        _ => None,
+    }
+}
+
+fn check_qsa_indexer_weights(
+    qsa: &Qwen4QsaIndexer,
+    hidden_size: usize,
+    track_meta: &mut impl FnMut(WeightMetaSummary) -> Option<()>,
+) -> Option<()> {
+    if qsa.hidden_size() != hidden_size {
+        return None;
+    }
+    for layer in [Some(qsa.q_proj()), Some(qsa.k_proj()), qsa.weights_proj()].into_iter().flatten() {
+        if layer.bias.is_some() {
+            return None;
+        }
+        let meta = if let Some((_, m)) = linear_weight_ref(layer, false) {
+            m
+        } else {
+            let (in_dim, _) = qsa_linear_f32(layer)?;
+            WeightMetaSummary {
+                group_size: None, wht_block_size: None, in_dim, is_w4: false, quant_mode: METAL_QUANT_GGML,
+            }
+        };
+        track_meta(meta)?;
+    }
+    Some(())
+}
+
+fn stage_qsa_weight(layer: &LinearLayer) -> Option<QsaStagedWeight<'_>> {
+    if layer.bias.is_some() {
+        return None;
+    }
+    if let Some((w_ref, _)) = linear_weight_ref(layer, false) {
+        return Some(QsaStagedWeight::Borrowed(w_ref));
+    }
+    let (_, weights) = qsa_linear_f32(layer)?;
+    let mut bytes = Vec::with_capacity(std::mem::size_of_val(weights));
+    weights.iter().for_each(|v| bytes.extend_from_slice(&v.to_le_bytes()));
+    Some(QsaStagedWeight::F32Bytes(bytes))
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ExternalMoeLayerMeta {
     split_gate_up: bool,
@@ -200,19 +279,14 @@ impl ExternalMoeProvider for NvmeTieredExternalMoeProvider {
                 .resolve_layer_experts(layer_u16, &ids_u16)
                 .map_err(|e| HalError::KernelFailed(e.to_string()))?
         } else {
-            let mut pool = self.pager.pool.lock().map_err(|_| {
-                HalError::KernelFailed("nvme expert pool lock poisoned".to_owned())
-            })?;
-            let resolved = pool
-                .resolve_gguf_experts_step(layer_u16, &ids_u16)
-                .map_err(|e| HalError::KernelFailed(e.to_string()))?;
-            if !ids_u16.is_empty()
-                && let Some(next_layer) = pool.next_moe_layer_after(layer_idx)
-            {
-                let _ = pool.prefetch_gguf_layer_hot_experts(next_layer);
-            }
-            drop(pool);
-            resolved
+            let resolved = {
+                let mut pool = self.pager.pool.lock().map_err(|_| {
+                    HalError::KernelFailed("nvme expert pool lock poisoned".to_owned())
+                })?;
+                pool.resolve_gguf_experts_step(layer_u16, &ids_u16)
+                    .map_err(|e| HalError::KernelFailed(e.to_string()))?
+            };
+            let out = resolved
                 .into_iter()
                 .zip(ids_u16.iter())
                 .map(|(opt, &eid)| {
@@ -222,7 +296,14 @@ impl ExternalMoeProvider for NvmeTieredExternalMoeProvider {
                         ))
                     })
                 })
-                .collect::<Result<Vec<_>, _>>()?
+                .collect::<Result<Vec<_>, _>>()?;
+            if !ids_u16.is_empty()
+                && let Ok(mut pool) = self.pager.pool.try_lock()
+                && let Some(next_layer) = pool.next_moe_layer_after(layer_idx)
+            {
+                let _ = pool.prefetch_gguf_layer_hot_experts(next_layer);
+            }
+            out
         };
 
         for (exp_idx, exp) in experts.iter().enumerate() {
@@ -478,7 +559,7 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
         kv_cache_dtype,
         max_seq_len,
     } = inputs;
-    let is_qwen4_moe = arch.is_qwen4 && qwen4.is_some();
+    let is_qwen4_hc = arch.is_qwen4 && qwen4.is_some();
     if !matches!(
         device.backend(),
         AccelBackend::Metal | AccelBackend::Cuda | AccelBackend::Vulkan
@@ -486,8 +567,7 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
         arch,
         layers,
         device.backend(),
-    ) || (arch.is_qwen4 && !is_qwen4_moe)
-        || arch.head_dim == 0
+    ) || arch.head_dim == 0
         || arch.head_dim > 512
         || !arch.head_dim.is_multiple_of(2)
     {
@@ -645,6 +725,15 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                     linear_weight_ref(attn.v_proj.as_ref().unwrap_or(k_layer), true)?;
                 }
                 linear_weight_ref(&attn.o_proj, true)?;
+                if let Some(qsa) = attn.qsa_indexer.as_deref() {
+                    if !matches!(device.backend(), AccelBackend::Cuda | AccelBackend::Metal)
+                        || !arch.rms_norm_eps.is_finite()
+                        || arch.rms_norm_eps <= 0.0
+                    {
+                        return None;
+                    }
+                    check_qsa_indexer_weights(qsa, arch.hidden_size, &mut |_| Some(()))?;
+                }
             }
             LayerAttention::LinearGdn(gdn) => {
                 linear_weight_ref(&gdn.in_proj_qkv, false)?;
@@ -671,7 +760,7 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                 packed_moe.metas,
             )
         };
-    let uniform_expert_scale = if !is_qwen4_moe
+    let uniform_expert_scale = if !is_qwen4_hc
         && !arch.enable_moe_block
         && moe_num_experts > 0
         && arch.routed_scaling_factor.is_finite()
@@ -698,6 +787,9 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                         v.release_resident();
                     }
                     a.o_proj.release_resident();
+                    if let Some(qsa) = a.qsa_indexer.as_deref_mut() {
+                        qsa.release_resident();
+                    }
                 }
                 LayerAttention::LinearGdn(g) => {
                     g.in_proj_qkv.release_resident();
@@ -845,6 +937,9 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                 };
                 let (o_ref, o_m) = linear_weight_ref(&attn.o_proj, true)?;
                 track_meta(o_m)?;
+                if let Some(qsa) = attn.qsa_indexer.as_deref() {
+                    check_qsa_indexer_weights(qsa, arch.hidden_size, &mut track_meta)?;
+                }
                 MetalLayerKindRef::FullAttention {
                     q: q_ref,
                     q_b: attn.q_proj.bias.as_deref(),
@@ -1337,8 +1432,8 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                     });
                 }
                 let q4_ple_ref = if let Some(ple) = q4.ple_layers.first() {
-                    let (kr, _) = linear_weight_ref(&ple.key_proj, false)?;
-                    let (vr, _) = linear_weight_ref(&ple.value_proj, false)?;
+                    let kr = qwen4_ple_weight_ref(&ple.key_proj)?;
+                    let vr = qwen4_ple_weight_ref(&ple.value_proj)?;
                     Some(MetalQwen4PleRef {
                         layer_idx: ple.layer_idx,
                         embed_dim: ple.ple_embed_dim,
@@ -1363,8 +1458,8 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                 )
                 .ok()?;
                 for ple in q4.ple_layers.iter().skip(1) {
-                    let (kr, _) = linear_weight_ref(&ple.key_proj, false)?;
-                    let (vr, _) = linear_weight_ref(&ple.value_proj, false)?;
+                    let kr = qwen4_ple_weight_ref(&ple.key_proj)?;
+                    let vr = qwen4_ple_weight_ref(&ple.value_proj)?;
                     g.attach_qwen4_extra_ple(MetalQwen4PleRef {
                         layer_idx: ple.layer_idx,
                         embed_dim: ple.ple_embed_dim,
@@ -1380,12 +1475,40 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                     .ok()?;
                 }
             }
+            for (idx, l) in layers.iter().enumerate() {
+                let LayerAttention::FullAttn(attn) = &l.attn else { continue };
+                let Some(qsa) = attn.qsa_indexer.as_deref() else { continue };
+                if !g.supports_qsa() {
+                    tracing::warn!(layer_idx = idx, "backend missing QSA support; falling back to CPU");
+                    return None;
+                }
+                let (sq, sk) = (stage_qsa_weight(qsa.q_proj())?, stage_qsa_weight(qsa.k_proj())?);
+                let sw = match qsa.weights_proj() {
+                    Some(wp) => Some(stage_qsa_weight(wp)?),
+                    None => None,
+                };
+                let qsa_ref = MetalQsaLayerRef {
+                    layer_idx: idx, hidden_size: qsa.hidden_size(), n_heads: qsa.n_heads(),
+                    kv_heads: qsa.kv_heads(), head_dim: qsa.head_dim(), budget: qsa.budget(),
+                    compress_ratio: qsa.compress_ratio(), eps: arch.rms_norm_eps,
+                    q_proj: sq.as_ref(), k_proj: sk.as_ref(),
+                    weights_proj: sw.as_ref().map(QsaStagedWeight::as_ref),
+                    q_norm: qsa.q_norm(), k_norm_weight: qsa.k_norm_weight(), k_norm_bias: qsa.k_norm_bias(),
+                };
+                if let Err(err) = g.attach_qsa_layer(qsa_ref) {
+                    tracing::warn!(layer_idx = idx, error = %err, "QSA GPU attach failed; fallback to CPU");
+                    return None;
+                }
+            }
             tracing::info!(
                 layers = arch.num_hidden_layers,
                 max_seq = cfg.max_seq_len,
                 wht_block = max_wht_block,
                 quant_mode = cfg.quant_mode,
                 gdn_layers = gdn_dims.is_some(),
+                qsa_layers = layers
+                    .iter()
+                    .any(|l| matches!(&l.attn, LayerAttention::FullAttn(a) if a.qsa_indexer.is_some())),
                 external_tiered_moe = has_nvme_paged,
                 "Full-GPU MetalCausalGraph resident decoder initialized"
             );

@@ -11,8 +11,8 @@ use prism_engine::policy::next_entropy_seed;
 use prism_engine::policy::pii::RedactSession;
 use prism_engine::policy::validate_request_media_limit;
 use prism_engine::runtime::causal_lm::{CausalLmModel, PreparedChat, SamplingParams};
-use prism_engine::runtime::tokenizer::ChatMessageInput;
-use prism_engine::runtime::vision::MediaAttachment;
+use prism_engine::runtime::tokenizer::{ChatMessageInput, StructuredChatMessage};
+use prism_engine::runtime::vision::{MediaAttachment, MediaKind, is_supported_audio_mime};
 use prism_engine::scheduler::{LpmDispatchRequest, RequestPriority};
 use prism_protocol::{EngineSubmitEnvelope, ModelDefaults, ModelSpec};
 
@@ -134,17 +134,75 @@ pub fn resolve_sampling_params(
     }
 }
 
+fn is_data_uri(s: &str) -> bool {
+    s.get(..5).is_some_and(|head| head.eq_ignore_ascii_case("data:"))
+}
+
+fn has_uri_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once(':') else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme.bytes().enumerate().all(|(idx, b)| {
+            if idx == 0 {
+                b.is_ascii_alphabetic()
+            } else {
+                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+            }
+        })
+}
+
+/// Rejects remote `http(s)://` and any non-`data:` URI media sources at gateway admission.
+pub fn reject_remote_media_urls(media: &[MediaAttachment]) -> Result<(), InferError> {
+    for att in media {
+        let trimmed = att.source.trim();
+        let non_data_scheme = !trimmed.is_empty()
+            && !is_data_uri(trimmed)
+            && (has_uri_scheme(trimmed) || trimmed.contains("://"));
+        if att.is_remote_url() || non_data_scheme {
+            return Err(InferError::InvalidRequest(
+                "remote http(s):// and non-data URI media URLs are not supported in prism-infer; inline media bytes as a base64 data URI"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn collect_messages_and_media(
     dtos: Vec<ChatMessageDto>,
     spec: Option<&ModelSpec>,
-    out_messages: &mut Vec<ChatMessageInput>,
+    out_messages: &mut Vec<StructuredChatMessage>,
 ) -> Result<Vec<MediaAttachment>, InferError> {
     let mut media = Vec::new();
     for m in dtos {
-        let (mut content, attachments) = m.content.into_text_and_media();
+        let (content, attachments) = m.content.into_text_and_media();
+        reject_remote_media_urls(&attachments)?;
+        for att in &attachments {
+            if att.kind == MediaKind::Audio && !is_supported_audio_mime(&att.mime_type) {
+                return Err(InferError::InvalidRequest(format!("unsupported input_audio MIME type '{}'", att.mime_type)));
+            }
+        }
         media.extend(attachments);
-        if !m.tool_calls.is_empty() {
-            for tc in &m.tool_calls {
+        out_messages.push(StructuredChatMessage {
+            role: m.role,
+            content,
+            name: m.name,
+            tool_call_id: m.tool_call_id,
+            reasoning_content: m.reasoning_content,
+            tool_calls: (!m.tool_calls.is_empty()).then_some(m.tool_calls),
+        });
+    }
+    validate_request_media_limit(&media, spec)?;
+    Ok(media)
+}
+
+/// Flattens structured `tool_calls` and `tool` role metadata into inline `<tool_call>` / `[tool:...]`
+/// text for templates that do not declare native `tools` support.
+pub fn fallback_flatten_structured_tools(messages: &mut [StructuredChatMessage]) {
+    for msg in messages {
+        if let Some(calls) = msg.tool_calls.take() {
+            for tc in &calls {
                 let func = tc.get("function").unwrap_or(tc);
                 let name = func
                     .get("name")
@@ -165,35 +223,59 @@ pub fn collect_messages_and_media(
                     payload.insert("arguments".to_owned(), args_val);
                     if let Ok(serialized) = serde_json::to_string(&serde_json::Value::Object(payload))
                     {
-                        if !content.is_empty() {
-                            content.push('\n');
+                        if !msg.content.is_empty() {
+                            msg.content.push('\n');
                         }
-                        content.push_str("<tool_call>");
-                        content.push_str(&serialized);
-                        content.push_str("</tool_call>");
+                        msg.content.push_str("<tool_call>");
+                        msg.content.push_str(&serialized);
+                        msg.content.push_str("</tool_call>");
                     }
                 }
             }
         }
-        if m.role == "tool"
-            && let Some(tool_name) = m.name.as_deref()
+        if msg.role == "tool"
+            && let Some(tool_name) = msg.name.as_deref()
             && !tool_name.is_empty()
-            && !content.starts_with('[')
+            && !msg.content.starts_with('[')
         {
-            content = format!("[tool:{tool_name}] {content}");
+            msg.content = format!("[tool:{tool_name}] {}", msg.content);
         }
-        out_messages.push(ChatMessageInput {
-            role: m.role,
-            content,
-        });
     }
-    validate_request_media_limit(&media, spec)?;
-    Ok(media)
+}
+
+/// Resolves OpenAI `finish_reason` giving tool calls priority over stop sequences/length.
+#[must_use]
+pub fn resolve_openai_finish_reason(has_tool_calls: bool, parser_stopped: bool, engine_finish_reason: String) -> String {
+    if has_tool_calls { "tool_calls".to_owned() } else if parser_stopped { "stop".to_owned() } else { engine_finish_reason }
+}
+
+/// Converts an Anthropic `tool_use` block into an OpenAI function `tool_calls` JSON entry.
+#[must_use]
+pub fn anthropic_tool_call_json(id: Option<String>, name: Option<String>, input: Option<serde_json::Value>) -> serde_json::Value {
+    let call_id = id.filter(|v| !v.trim().is_empty()).unwrap_or_else(|| next_scoped_id("toolu", '_').1);
+    let args = match input { Some(serde_json::Value::String(s)) => s, Some(serde_json::Value::Null) | None => "{}".to_owned(), Some(v) => serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_owned()) };
+    serde_json::Value::Object(serde_json::Map::from_iter([
+        ("id".to_owned(), serde_json::Value::String(call_id)),
+        ("type".to_owned(), serde_json::Value::String("function".to_owned())),
+        ("function".to_owned(), serde_json::Value::Object(serde_json::Map::from_iter([("name".to_owned(), serde_json::Value::String(name.unwrap_or_default())), ("arguments".to_owned(), serde_json::Value::String(args))]))),
+    ]))
+}
+
+/// Projects [`StructuredChatMessage`] slice into [`ChatMessageInput`] for legacy APIs and drop guards.
+#[must_use]
+pub fn structured_to_chat_inputs(messages: &[StructuredChatMessage]) -> Vec<ChatMessageInput> {
+    messages
+        .iter()
+        .map(|m| ChatMessageInput {
+            role: m.role.clone(),
+            content: m.content.clone(),
+        })
+        .collect()
 }
 
 pub fn inject_openai_tools_into_messages(
     tools: &[serde_json::Value],
-    messages: &mut Vec<ChatMessageInput>,
+    messages: &mut Vec<StructuredChatMessage>,
 ) {
     if tools.is_empty() {
         return;
@@ -225,16 +307,17 @@ pub fn inject_openai_tools_into_messages(
     } else {
         messages.insert(
             0,
-            ChatMessageInput {
+            StructuredChatMessage {
                 role: "system".to_owned(),
                 content: block,
+                ..Default::default()
             },
         );
     }
 }
 
 pub fn redact_chat_messages(
-    messages: &mut [ChatMessageInput],
+    messages: &mut [StructuredChatMessage],
     session: Option<&mut RedactSession>,
 ) {
     let Some(sess) = session else {
@@ -242,6 +325,31 @@ pub fn redact_chat_messages(
     };
     for msg in messages {
         msg.content = sess.redact_text(&msg.content);
+        if let Some(rc) = msg.reasoning_content.as_mut() {
+            *rc = sess.redact_text(rc);
+        }
+        if let Some(calls) = msg.tool_calls.as_mut() {
+            for call in calls {
+                redact_json_value_leaf_strings(call, sess);
+            }
+        }
+    }
+}
+
+fn redact_json_value_leaf_strings(val: &mut serde_json::Value, sess: &mut RedactSession) {
+    match val {
+        serde_json::Value::String(s) => *s = sess.redact_text(s),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                redact_json_value_leaf_strings(item, sess);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_json_value_leaf_strings(v, sess);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -290,11 +398,22 @@ pub fn extract_cached_total_tokens(body: &[u8]) -> u64 {
         .get("input_tokens")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
+    let cache_create = usage
+        .get("cache_creation_input_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
     let output = usage
         .get("output_tokens")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    input.saturating_add(output)
+    input
+        .saturating_add(cache_create)
+        .saturating_add(cache_read)
+        .saturating_add(output)
 }
 
 fn restore_json_value_leaf_strings(val: &mut serde_json::Value, sess: &RedactSession) {

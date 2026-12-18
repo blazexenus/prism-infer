@@ -77,6 +77,25 @@ impl CausalLmModel {
         prompt: &str,
         media: &[MediaAttachment],
     ) -> Result<PreparedMultimodalPrompt, InferError> {
+        self.prepare_multimodal_prompt_inner(prompt, media, None)
+    }
+
+    pub(super) fn prepare_multimodal_prompt_with_cache(
+        &self,
+        prompt: &str,
+        media: &[MediaAttachment],
+        cache_salt: &str,
+        no_disk_cache: bool,
+    ) -> Result<PreparedMultimodalPrompt, InferError> {
+        self.prepare_multimodal_prompt_inner(prompt, media, Some((cache_salt, no_disk_cache)))
+    }
+
+    fn prepare_multimodal_prompt_inner(
+        &self,
+        prompt: &str,
+        media: &[MediaAttachment],
+        cache_policy: Option<(&str, bool)>,
+    ) -> Result<PreparedMultimodalPrompt, InferError> {
         if media.is_empty() {
             let mut prompt_ids = self.tokenizer.encode(prompt, false);
             if prompt_ids.is_empty() {
@@ -160,7 +179,13 @@ impl CausalLmModel {
 
         let mut spans = Vec::with_capacity(media.len());
         for att in media {
-            let span = self.multimodal.encode_media(&self.device, att)?;
+            let span = match cache_policy {
+                Some((cache_salt, no_disk_cache)) => {
+                    self.multimodal
+                        .encode_media_cached(&self.device, att, cache_salt, no_disk_cache)?
+                }
+                None => self.multimodal.encode_media(&self.device, att)?,
+            };
             span.validate()?;
             if span.hidden_size != self.arch.hidden_size {
                 return Err(InferError::InvalidRequest(format!(
@@ -528,6 +553,41 @@ mod tests {
         ));
         assert_eq!(encode_calls.load(Ordering::SeqCst), 0);
 
+        // Cached prompt preparation: hit on same attachment + same salt, miss on different salt or image.
+        let cached_1 = model.prepare_multimodal_prompt_with_cache(
+            "hello <|image_pad|> world",
+            std::slice::from_ref(&att),
+            "salt:alpha",
+            true,
+        )?;
+        let cached_2 = model.prepare_multimodal_prompt_with_cache(
+            "hello <|image_pad|> world",
+            std::slice::from_ref(&att),
+            "salt:alpha",
+            true,
+        )?;
+        assert_eq!(encode_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cached_1.prompt_ids, cached_2.prompt_ids);
+        let _cached_other_salt = model.prepare_multimodal_prompt_with_cache(
+            "hello <|image_pad|> world",
+            std::slice::from_ref(&att),
+            "salt:beta",
+            true,
+        )?;
+        assert_eq!(encode_calls.load(Ordering::SeqCst), 2);
+        let att_other = MediaAttachment::from_base64(MediaKind::Image, "image/png", "BBBB");
+        let _cached_other_img = model.prepare_multimodal_prompt_with_cache(
+            "hello <|image_pad|> world",
+            std::slice::from_ref(&att_other),
+            "salt:alpha",
+            true,
+        )?;
+        assert_eq!(encode_calls.load(Ordering::SeqCst), 3);
+        let cache_stats = model.multimodal.feature_cache_stats();
+        assert_eq!((cache_stats.hits, cache_stats.misses), (1, 3));
+
+        // Legacy uncached prepare_multimodal_prompt remains 100% compatible and invokes encoder directly.
+        encode_calls.store(0, Ordering::SeqCst);
         let prepared = model
             .prepare_multimodal_prompt("hello <|image_pad|> world", std::slice::from_ref(&att))?;
         assert_eq!(encode_calls.load(Ordering::SeqCst), 1);

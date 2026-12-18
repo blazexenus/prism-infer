@@ -6,11 +6,11 @@
 mod tests;
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::error::InferError;
 
-use super::types::SamplingParams;
+use super::types::{SamplingExtensions, SamplingParams, TokenLogprob, TopLogprobEntry};
 
 /// Device-ready sampling plan capturing all parameters for fused GPU or CPU `O(V)` sampling.
 ///
@@ -45,10 +45,44 @@ impl DeviceSamplingPlan {
         }
     }
 
+    /// Builds a [`DeviceSamplingPlan`] from [`SamplingParams`] and [`SamplingExtensions`].
+    #[must_use]
+    pub const fn from_params_with_ext(
+        params: &SamplingParams,
+        ext: &SamplingExtensions,
+    ) -> Self {
+        Self {
+            temperature: params.temperature,
+            top_p: params.top_p,
+            top_k: params.top_k,
+            min_p: params.min_p,
+            repetition_penalty: params.repetition_penalty,
+            presence_penalty: ext.presence_penalty,
+            frequency_penalty: params.frequency_penalty,
+            seed: params.seed,
+        }
+    }
+
     /// Returns `true` when sampling reduces to deterministic argmax (`temperature <= 1e-5`).
     #[must_use]
     pub fn is_greedy(&self) -> bool {
         self.temperature <= 1e-5
+    }
+
+    /// Applies `ext.logit_bias` to `logits` via [`apply_logit_bias`].
+    pub fn apply_bias(&self, logits: &mut [f32], ext: &SamplingExtensions) {
+        apply_logit_bias(logits, &ext.logit_bias);
+    }
+
+    /// Computes [`TokenLogprob`] for `chosen_token` using `ext.top_logprobs`.
+    #[must_use]
+    pub fn score_token_logprob(
+        &self,
+        logits: &[f32],
+        chosen_token: u32,
+        ext: &SamplingExtensions,
+    ) -> TokenLogprob {
+        compute_token_logprob(logits, chosen_token, ext.top_logprobs)
     }
 }
 
@@ -511,4 +545,168 @@ fn draw_unit_f32(rng_state: &mut u64) -> f32 {
     *rng_state ^= *rng_state << 25;
     *rng_state ^= *rng_state >> 27;
     ((*rng_state).wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / ((1u64 << 24) as f32)
+}
+
+
+/// Applies finite additive logit biases to in-range finite vocabulary logits.
+pub fn apply_logit_bias(logits: &mut [f32], bias: &HashMap<u32, f32>) {
+    if bias.is_empty() {
+        return;
+    }
+    for (&token_id, &delta) in bias {
+        if !delta.is_finite() {
+            continue;
+        }
+        if let Some(slot) = logits.get_mut(token_id as usize)
+            && slot.is_finite()
+        {
+            let updated = *slot + delta;
+            if updated.is_finite() {
+                *slot = updated;
+            }
+        }
+    }
+}
+
+/// Computes numerically stable log-softmax for `chosen_token` and the top-`top_k` candidates.
+#[must_use]
+pub fn compute_token_logprob(logits: &[f32], chosen_token: u32, top_k: u8) -> TokenLogprob {
+    let mut max_logit: Option<f32> = None;
+    for &v in logits {
+        if v.is_finite() && max_logit.is_none_or(|m| v > m) {
+            max_logit = Some(v);
+        }
+    }
+    let Some(max_val) = max_logit else {
+        return TokenLogprob {
+            token_id: chosen_token,
+            logprob: f32::NEG_INFINITY,
+            top_logprobs: Vec::new(),
+        };
+    };
+
+    let max_f64 = f64::from(max_val);
+    let mut sum_exp = 0.0f64;
+    for &v in logits {
+        if v.is_finite() {
+            sum_exp += (f64::from(v) - max_f64).exp();
+        }
+    }
+    if !sum_exp.is_finite() || sum_exp <= 0.0 {
+        return TokenLogprob {
+            token_id: chosen_token,
+            logprob: f32::NEG_INFINITY,
+            top_logprobs: Vec::new(),
+        };
+    }
+    let log_z = max_f64 + sum_exp.ln();
+
+    let chosen_logprob = logits
+        .get(chosen_token as usize)
+        .copied()
+        .filter(|v| v.is_finite())
+        .map_or(f32::NEG_INFINITY, |v| (f64::from(v) - log_z) as f32);
+
+    let top_k_usize = usize::from(top_k);
+    let top_logprobs = if top_k_usize == 0 {
+        Vec::new()
+    } else {
+        let mut candidates: Vec<(usize, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &v)| v.is_finite().then_some((idx, v)))
+            .collect();
+        if top_k_usize < candidates.len() {
+            candidates.select_nth_unstable_by(top_k_usize - 1, cmp_candidate_desc);
+            candidates.truncate(top_k_usize);
+        }
+        candidates.sort_unstable_by(cmp_candidate_desc);
+        candidates
+            .into_iter()
+            .map(|(idx, v)| TopLogprobEntry {
+                token_id: idx as u32,
+                logprob: (f64::from(v) - log_z) as f32,
+            })
+            .collect()
+    };
+
+    TokenLogprob {
+        token_id: chosen_token,
+        logprob: chosen_logprob,
+        top_logprobs,
+    }
+}
+
+#[cfg(test)]
+mod ext_tests {
+    use std::collections::HashMap;
+
+    use super::{
+        DeviceSamplingPlan, SamplingExtensions, SamplingParams, apply_logit_bias,
+        compute_token_logprob, sample_logits_fused,
+    };
+
+    #[test]
+    fn from_params_with_ext_applies_presence_penalty_and_logit_bias()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let params = SamplingParams {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let mut bias = HashMap::new();
+        bias.insert(2, 5.0);
+        bias.insert(99, 100.0); // out of range
+        bias.insert(0, f32::NAN); // non-finite bias ignored
+
+        let ext = SamplingExtensions {
+            presence_penalty: 1.5,
+            logit_bias: bias,
+            logprobs: true,
+            top_logprobs: 2,
+            thinking_budget: Some(32),
+        };
+        let plan = DeviceSamplingPlan::from_params_with_ext(&params, &ext);
+        assert_eq!(plan.presence_penalty, 1.5);
+
+        let mut logits = vec![2.0, 1.5, -2.0, f32::NEG_INFINITY];
+        apply_logit_bias(&mut logits, &ext.logit_bias);
+        // token 2: -2.0 + 5.0 = 3.0; token 0 unchanged; token 3 stays -inf
+        assert_eq!(logits[0], 2.0);
+        assert_eq!(logits[2], 3.0);
+        assert_eq!(logits[3], f32::NEG_INFINITY);
+
+        // Presence penalty of 1.5 reduces token 0 (in history) from 2.0 to 0.5 < 1.5 (token 1).
+        let no_bias_logits = vec![2.0, 1.5, 0.0];
+        let mut rng = 1;
+        let tok = sample_logits_fused(&no_bias_logits, &[0], None, &plan, &mut rng)?;
+        assert_eq!(tok, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn compute_token_logprob_is_numerically_stable_and_ranks_top_k() {
+        let logits = vec![1000.0, 999.0, 998.0, f32::NAN];
+        let lp = compute_token_logprob(&logits, 1, 2);
+        assert_eq!(lp.token_id, 1);
+        assert!(lp.logprob.is_finite());
+        assert_eq!(lp.top_logprobs.len(), 2);
+        assert_eq!(lp.top_logprobs[0].token_id, 0);
+        assert_eq!(lp.top_logprobs[1].token_id, 1);
+        assert!((lp.logprob - lp.top_logprobs[1].logprob).abs() < 1e-6);
+
+        // Probabilities across finite entries sum to ~1.0.
+        let lp_all = compute_token_logprob(&logits, 2, 10);
+        let prob_sum: f32 = lp_all.top_logprobs.iter().map(|e| e.logprob.exp()).sum();
+        assert!((prob_sum - 1.0).abs() < 1e-5, "sum={prob_sum}");
+
+        // top_k = 0 returns empty top_logprobs, out-of-range chosen_token returns -inf.
+        let lp_empty = compute_token_logprob(&logits, 999, 0);
+        assert!(lp_empty.top_logprobs.is_empty());
+        assert_eq!(lp_empty.logprob, f32::NEG_INFINITY);
+
+        // All non-finite logits fail gracefully with -inf.
+        let bad = compute_token_logprob(&[f32::NAN, f32::NEG_INFINITY], 0, 2);
+        assert_eq!(bad.logprob, f32::NEG_INFINITY);
+        assert!(bad.top_logprobs.is_empty());
+    }
 }

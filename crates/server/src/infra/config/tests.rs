@@ -123,6 +123,7 @@ max_context_len = 8192
             prism_cache_dir: Some(cli_cache),
             prism_max_disk_gb: Some(250),
             mode: Some("offline-batch".to_owned()),
+            cors_origins: Vec::new(),
         },
         Some(toml_cfg),
         None,
@@ -436,6 +437,7 @@ fn engine_example_toml_parses_cleanly_and_served_model_name_overrides_single_tom
             prism_cache_dir: None,
             prism_max_disk_gb: None,
             mode: None,
+            cors_origins: Vec::new(),
         },
         Some(parsed),
         None,
@@ -446,4 +448,163 @@ fn engine_example_toml_parses_cleanly_and_served_model_name_overrides_single_tom
     assert_eq!(plan.models[0].0.path, "/path/to/Qwen3.5-4B-Q4_K_M.gguf");
     assert_eq!(plan.models[0].0.max_context_len, 4096);
     Ok(())
+}
+
+#[test]
+fn engine_toml_parses_cache_default_salt_policy_and_propagates_to_serve_plan()
+-> Result<(), Box<dyn std::error::Error>> {
+    use prism_protocol::DefaultSaltPolicy;
+
+    let default_parsed = parse_engine_toml("[server]\nlisten = \"127.0.0.1:18100\"\n")?;
+    assert_eq!(
+        default_parsed.cache.default_salt_policy,
+        DefaultSaltPolicy::LoopbackShared
+    );
+
+    let scoped_parsed = parse_engine_toml(
+        "[cache]\ndefault_salt_policy = \"api_key_scoped\"\n",
+    )?;
+    assert_eq!(
+        scoped_parsed.cache.default_salt_policy,
+        DefaultSaltPolicy::ApiKeyScoped
+    );
+
+    let local_parsed = parse_engine_toml(
+        "[cache]\ndefault_salt_policy = \"request_local\"\n",
+    )?;
+    assert_eq!(
+        local_parsed.cache.default_salt_policy,
+        DefaultSaltPolicy::RequestLocal
+    );
+
+    let plan = resolve_serve_plan(
+        ServeCliArgs {
+            tcp: None,
+            served_model_name: None,
+            backend: None,
+            max_model_len: None,
+            max_concurrency: None,
+            model_dir: None,
+            prism: None,
+            task: None,
+            quantization: None,
+            hal_plugin_dir: None,
+            prism_cache_dir: None,
+            prism_max_disk_gb: None,
+            mode: None,
+            cors_origins: Vec::new(),
+        },
+        Some(local_parsed),
+        None,
+        None,
+    )?;
+    assert_eq!(plan.cache.default_salt_policy, DefaultSaltPolicy::RequestLocal);
+    Ok(())
+}
+
+#[test]
+fn empty_or_whitespace_api_key_scope_is_rejected_fail_fast() {
+    for bad_toml in [
+        "[[enterprise.api_keys]]\nkey_sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n",
+        "[[enterprise.api_keys]]\nkey_sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nscope = \"\"\n",
+        "[[enterprise.api_keys]]\nkey_sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nscope = \"   \t  \"\n",
+    ] {
+        let res = parse_engine_toml(bad_toml);
+        assert!(
+            matches!(res, Err(ServerError::Config(ref msg)) if msg.contains("scope")),
+            "expected Config error for empty scope, got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn auto_config_detection_respects_no_auto_config_and_cli_override_precedence()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::app::config::resolve_auto_config_path;
+
+    let tmp = tempfile::tempdir()?;
+    assert!(resolve_auto_config_path(None, false, tmp.path()).is_none());
+
+    let auto_path = tmp.path().join("engine.toml");
+    std::fs::write(
+        &auto_path,
+        "[server]\nlisten = \"127.0.0.1:18222\"\ncors_allowed_origins = [\"http://localhost:5173\"]\n\
+         [hardware]\naccel_backend = \"cuda\"\n",
+    )?;
+    assert_eq!(
+        resolve_auto_config_path(None, false, tmp.path()),
+        Some((auto_path.clone(), true))
+    );
+    assert!(resolve_auto_config_path(None, true, tmp.path()).is_none());
+
+    let explicit = tmp.path().join("custom.toml");
+    assert_eq!(
+        resolve_auto_config_path(Some(&explicit), false, tmp.path()),
+        Some((explicit, false))
+    );
+
+    let parsed = load_engine_toml_file(&auto_path)?;
+    let plan = resolve_serve_plan(
+        ServeCliArgs {
+            tcp: Some("127.0.0.1:19999".to_owned()),
+            served_model_name: None,
+            backend: Some("cpu".to_owned()),
+            max_model_len: None,
+            max_concurrency: Some(4),
+            model_dir: None,
+            prism: None,
+            task: None,
+            quantization: None,
+            hal_plugin_dir: None,
+            prism_cache_dir: None,
+            prism_max_disk_gb: None,
+            mode: None,
+            cors_origins: vec![
+                "http://localhost:5173/".to_owned(),
+                "https://studio.example.test".to_owned(),
+            ],
+        },
+        Some(parsed),
+        None,
+        None,
+    )?;
+    assert_eq!(plan.server.listen, "127.0.0.1:19999");
+    assert_eq!(plan.hardware.accel_backend, AccelBackend::Cpu);
+    assert_eq!(plan.max_concurrency, 4);
+    assert_eq!(
+        plan.server.cors_allowed_origins,
+        vec![
+            "http://localhost:5173".to_owned(),
+            "https://studio.example.test".to_owned()
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn inject_cli_api_keys_hashes_plaintext_supports_roles_and_never_exposes_secret() {
+    let mut enterprise = EnterpriseConfig::default();
+    let secret_a = "cli-secret-token-alpha";
+    let secret_b = "cli-secret-token-beta";
+    let prefixes = inject_cli_api_keys(
+        &mut enterprise,
+        &[
+            "  ".to_owned(),
+            secret_a.to_owned(),
+            secret_b.to_owned(),
+            secret_a.to_owned(),
+        ],
+        ApiKeyRole::Inference,
+    );
+    assert_eq!(prefixes.len(), 2);
+    assert_eq!(enterprise.api_keys.len(), 2);
+    assert!(enterprise.api_keys.iter().all(|k| k.role == ApiKeyRole::Inference));
+    assert!(enterprise.api_keys.iter().all(|k| !k.key_sha256.contains("cli-secret")));
+    assert_ne!(enterprise.api_keys[0].scope, enterprise.api_keys[1].scope);
+
+    // Passing the same key with Admin role promotes it without duplicating.
+    let promoted = inject_cli_api_keys(&mut enterprise, &[secret_a.to_owned()], ApiKeyRole::Admin);
+    assert_eq!(promoted.len(), 1);
+    assert_eq!(enterprise.api_keys.len(), 2);
+    assert_eq!(enterprise.api_keys[0].role, ApiKeyRole::Admin);
 }

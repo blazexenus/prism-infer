@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
-import { createPrismClient } from "../src/index.ts";
+import {
+  buildPrismHeaders,
+  createPrismClient,
+  iterateSseEvents,
+  PrismHttpError,
+  streamAnthropicMessages,
+  streamChatCompletions,
+  streamSseJson,
+} from "../src/index.ts";
 
 async function readJsonBody(req) {
   const chunks = [];
@@ -318,4 +326,215 @@ test("SDK supports SSE streaming responses with audit headers", { timeout: 5000 
     .map((line) => JSON.parse(line).choices[0].delta.content)
     .join("");
   assert.equal(tokens, "42");
+});
+
+test("buildPrismHeaders serializes X-Prism-* headers, auth styles, and validates bounds", () => {
+  assert.deepEqual(buildPrismHeaders({}), {});
+
+  assert.deepEqual(
+    buildPrismHeaders({
+      cacheSalt: "  org:1:ws:2  ",
+      noDiskCache: true,
+      priority: -5,
+      lane: "batch",
+      apiKey: " secret-key ",
+      authStyle: "bearer",
+    }),
+    {
+      "X-Prism-Cache-Salt": "org:1:ws:2",
+      "X-Prism-No-Disk-Cache": "true",
+      "X-Prism-Priority": "-5",
+      "X-Prism-Lane": "batch",
+      Authorization: "Bearer secret-key",
+    },
+  );
+
+  assert.deepEqual(
+    buildPrismHeaders({
+      noDiskCache: false,
+      cacheSalt: "   ",
+      priority: 10,
+      lane: "interactive",
+      apiKey: "anth-key",
+      authStyle: "x-api-key",
+      anthropicVersion: "2023-06-01",
+    }),
+    {
+      "X-Prism-Priority": "10",
+      "X-Prism-Lane": "interactive",
+      "x-api-key": "anth-key",
+      "anthropic-version": "2023-06-01",
+    },
+  );
+
+  assert.throws(() => buildPrismHeaders({ priority: 1.5 }), RangeError);
+  assert.throws(() => buildPrismHeaders({ lane: "invalid" }), RangeError);
+});
+
+test("iterateSseEvents handles chunked UTF-8, CRLF/LF, multi-line data, event names, and [DONE]", async () => {
+  const encoder = new TextEncoder();
+  const partA = encoder.encode(": keepalive\r\nevent: notice\r\nid: 7\r\ndata: 你好");
+  const utf8Split = encoder.encode("世界🚀");
+  const splitPoint = Math.floor(utf8Split.length / 2);
+  const partB = utf8Split.slice(0, splitPoint);
+  const partC = utf8Split.slice(splitPoint);
+  const partD = encoder.encode("\r\ndata: line2\r");
+  const partE = encoder.encode("\n\ndata: {\"ok\":true}\n\ndata: [DONE]\n\ndata: trailing\n\n");
+
+  const stream = new ReadableStream({
+    start(ctrl) {
+      ctrl.enqueue(partA);
+      ctrl.enqueue(partB);
+      ctrl.enqueue(partC);
+      ctrl.enqueue(partD);
+      ctrl.enqueue(partE);
+      ctrl.close();
+    },
+  });
+
+  const events = [];
+  for await (const ev of iterateSseEvents(new Response(stream, { status: 200 }))) {
+    events.push(ev);
+  }
+
+  assert.deepEqual(events, [
+    { event: "notice", id: "7", data: "你好世界🚀\nline2" },
+    { data: '{"ok":true}' },
+  ]);
+});
+
+test("iterateSseEvents throws PrismHttpError on non-2xx responses and supports AbortSignal cancellation", async () => {
+  const errResp = new Response(
+    JSON.stringify({
+      error: {
+        type: "authentication_error",
+        code: "invalid_api_key",
+        message: "API key is invalid",
+      },
+    }),
+    { status: 401, statusText: "Unauthorized", headers: { "Content-Type": "application/json" } },
+  );
+
+  await assert.rejects(
+    async () => {
+      for await (const _ev of iterateSseEvents(errResp)) {
+        // unreachable
+      }
+    },
+    (err) =>
+      err instanceof PrismHttpError &&
+      err.status === 401 &&
+      err.code === "invalid_api_key" &&
+      err.errorType === "authentication_error" &&
+      err.message === "API key is invalid",
+  );
+
+  const controller = new AbortController();
+  let streamCtrl = null;
+  const liveStream = new ReadableStream({
+    start(ctrl) {
+      streamCtrl = ctrl;
+      ctrl.enqueue(new TextEncoder().encode('data: {"step":1}\n\n'));
+    },
+  });
+
+  const collected = [];
+  await assert.rejects(
+    async () => {
+      for await (const ev of streamSseJson(new Response(liveStream, { status: 200 }), {
+        signal: controller.signal,
+      })) {
+        collected.push(ev.data);
+        controller.abort();
+        if (streamCtrl) {
+          try {
+            streamCtrl.enqueue(new TextEncoder().encode('data: {"step":2}\n\n'));
+          } catch {
+            // Stream may already be cancelled.
+          }
+        }
+      }
+    },
+    (err) => err instanceof Error && err.name === "AbortError",
+  );
+  assert.deepEqual(collected, [{ step: 1 }]);
+});
+
+test("streamChatCompletions and streamAnthropicMessages inject headers and decode typed SSE streams", { timeout: 5000 }, async (t) => {
+  const seenRequests = [];
+  const server = createServer(async (req, res) => {
+    const body = await readJsonBody(req);
+    seenRequests.push({
+      url: req.url,
+      headers: req.headers,
+      body,
+    });
+    if (req.headers["x-api-key"] === "deny") {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          type: "error",
+          error: { type: "permission_error", message: "forbidden by policy" },
+        }),
+      );
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (req.url === "/v1/chat/completions") {
+      res.write('data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n');
+      res.end("data: [DONE]\n\n");
+      return;
+    }
+    if (req.url === "/v1/messages") {
+      res.write('event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":3,"output_tokens":0}}}\n\n');
+      res.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Ok"}}\n\n');
+      res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+    }
+  });
+  t.after(() => server.close());
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const client = createPrismClient({ baseUrl });
+
+  const chatChunks = [];
+  for await (const ev of streamChatCompletions(
+    client,
+    { model: "qwen3.5-4b", messages: [{ role: "user", content: "hi" }] },
+    { cacheSalt: "tenant-a", noDiskCache: true, priority: 2, lane: "interactive", apiKey: "k1" },
+  )) {
+    chatChunks.push(ev.data.choices[0]?.delta.content);
+  }
+  assert.deepEqual(chatChunks, ["Hi"]);
+  assert.equal(seenRequests[0]?.headers["x-prism-cache-salt"], "tenant-a");
+  assert.equal(seenRequests[0]?.headers["x-prism-no-disk-cache"], "true");
+  assert.equal(seenRequests[0]?.headers["x-prism-priority"], "2");
+  assert.equal(seenRequests[0]?.headers["x-prism-lane"], "interactive");
+  assert.equal(seenRequests[0]?.headers.authorization, "Bearer k1");
+  assert.equal(seenRequests[0]?.body.stream, true);
+
+  const anthEvents = [];
+  for await (const ev of streamAnthropicMessages(
+    client,
+    { model: "qwen3.5-4b", messages: [{ role: "user", content: "ping" }] },
+    { apiKey: "anth-secret", authStyle: "x-api-key", anthropicVersion: "2023-06-01" },
+  )) {
+    anthEvents.push(ev.event);
+  }
+  assert.deepEqual(anthEvents, ["message_start", "content_block_delta", "message_stop"]);
+  assert.equal(seenRequests[1]?.headers["x-api-key"], "anth-secret");
+  assert.equal(seenRequests[1]?.headers["anthropic-version"], "2023-06-01");
+
+  await assert.rejects(
+    async () => {
+      for await (const _ev of streamAnthropicMessages(
+        client,
+        { model: "qwen3.5-4b", messages: [{ role: "user", content: "ping" }] },
+        { apiKey: "deny", authStyle: "x-api-key" },
+      )) {
+        // unreachable
+      }
+    },
+    (err) => err instanceof PrismHttpError && err.status === 403 && err.errorType === "permission_error",
+  );
 });

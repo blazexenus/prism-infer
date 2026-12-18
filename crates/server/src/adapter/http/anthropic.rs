@@ -5,6 +5,8 @@
 //! `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`),
 //! plus `<tool_call>` -> `tool_use` content block extraction.
 
+#[path = "anthropic/convert.rs"]
+mod convert;
 #[path = "anthropic/schema.rs"]
 mod schema;
 #[path = "anthropic/sse.rs"]
@@ -14,9 +16,10 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use prism_engine::error::InferError;
@@ -24,244 +27,92 @@ use prism_engine::frontend::StructuredGrammarPlan;
 use prism_engine::policy::exact_cache::{ExactCache, ExactCacheKey};
 use prism_engine::policy::pii::RedactStreamRestorer;
 use prism_engine::policy::validate_request_media_limit;
-use prism_engine::runtime::causal_lm::GenerateChatRequest;
-use prism_engine::runtime::tokenizer::ChatMessageInput;
-use prism_engine::runtime::vision::{MediaAttachment, MediaKind, mix_media_attachments_salt};
+use prism_engine::runtime::causal_lm::{GenerateChatRequest, SamplingExtensions};
+use prism_engine::runtime::tokenizer::StructuredChatMessage;
+use prism_engine::runtime::vision::mix_media_attachments_salt;
 use prism_protocol::{EngineRuntimeStatus, ExactCacheStatus, ModelTaskKind};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::adapter::http::chat::{
-    acquire_infer_slot_with_spillover, extract_submit_envelope, parse_json_bytes,
-    resolve_causal_with_spillover,
+pub(crate) use self::convert::{
+    AnthropicCacheControl, AnthropicContentBlockIn, AnthropicImageSource,
+    AnthropicMessageContentIn, AnthropicMessageIn, AnthropicMessagesRequest,
+    AnthropicSystemPrompt, AnthropicToolDef,
 };
-use crate::adapter::http::{
-    AppState, CancellableSseStream, ConfidentialStreamDropGuard, SSE_CHANNEL_CAPACITY,
-    attach_streaming_inference_headers, authorize_headers, cached_hit_response, error_response,
-    finish_json_response,
+use self::convert::{
+    ParsedAnthropicBody, anthropic_tools_to_openai_json, build_fallback_tool_prompt,
+    parse_anthropic_body, request_has_ephemeral_cache_control,
 };
-use crate::app::dispatch::{
-    canonical_json_bytes, extract_cached_total_tokens, next_scoped_id, redact_chat_messages,
-    resolve_sampling_params, restore_tool_calls,
-};
-use crate::domain::{ApiErrorEnvelope, SamplingOverrides};
-use crate::infra::enterprise::redact_json_bytes_for_spillover;
-
 pub(crate) use self::schema::{
     AnthropicThinkingConfig, AnthropicToolChoice, AnthropicToolChoiceObject,
     AnthropicToolChoiceString,
 };
 pub(crate) use self::sse::{AnthropicContentBlockOut, AnthropicUsage};
-use self::sse::{AnthropicSseEmitter, map_stop_reason};
+use self::sse::{
+    AnthropicSseEmitter, build_anthropic_usage, compute_thinking_signature, map_stop_reason,
+};
+use crate::adapter::http::chat::{
+    acquire_infer_slot_with_spillover, parse_json_bytes_for, resolve_causal_with_spillover,
+    resolve_submit_envelope,
+};
+use crate::adapter::http::{
+    AppState, CancellableSseStream, ConfidentialStreamDropGuard, SSE_CHANNEL_CAPACITY,
+    attach_streaming_inference_headers, authorize_headers_for, cached_hit_response,
+    classify_infer_error, error_response_for, finish_json_response,
+};
+use crate::app::dispatch::{
+    canonical_json_bytes, extract_cached_total_tokens, fallback_flatten_structured_tools,
+    next_scoped_id, redact_chat_messages, reject_remote_media_urls, resolve_sampling_params,
+    restore_tool_calls, structured_to_chat_inputs,
+};
+use crate::infra::enterprise::redact_json_bytes_for_spillover;
 
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
-#[serde(untagged)]
-pub(crate) enum AnthropicSystemPrompt {
-    Text(String),
-    Blocks(Vec<AnthropicContentBlockIn>),
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub(crate) struct AnthropicErrorBody {
+    #[serde(rename = "type")]
+    pub(crate) kind: String,
+    pub(crate) message: String,
 }
 
-impl AnthropicSystemPrompt {
-    fn into_text(self) -> String {
-        match self {
-            Self::Text(s) => s,
-            Self::Blocks(blocks) => blocks
-                .into_iter()
-                .filter_map(|b| b.text)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        }
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub(crate) struct AnthropicErrorEnvelope {
+    #[serde(rename = "type")]
+    pub(crate) kind: &'static str,
+    pub(crate) error: AnthropicErrorBody,
+}
+
+pub(crate) const fn map_anthropic_error_type(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::BAD_REQUEST => "invalid_request_error",
+        StatusCode::UNAUTHORIZED => "authentication_error",
+        StatusCode::FORBIDDEN => "permission_error",
+        StatusCode::NOT_FOUND => "not_found_error",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+        StatusCode::SERVICE_UNAVAILABLE => "overloaded_error",
+        _ => "api_error",
     }
 }
 
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
-#[serde(untagged)]
-pub(crate) enum AnthropicMessageContentIn {
-    Text(String),
-    Blocks(Vec<AnthropicContentBlockIn>),
-}
-
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
-pub(crate) struct AnthropicImageSource {
-    #[serde(default)]
-    media_type: String,
-    #[serde(default)]
-    data: String,
-    #[serde(default)]
-    url: Option<String>,
-}
-
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
-pub(crate) struct AnthropicContentBlockIn {
-    #[serde(rename = "type", default)]
-    kind: String,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    content: Option<serde_json::Value>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    input: Option<serde_json::Value>,
-    #[serde(default)]
-    source: Option<AnthropicImageSource>,
-}
-
-const MAX_TOOL_RESULT_DEPTH: usize = 8;
-
-fn push_image_source(
-    src: AnthropicImageSource,
-    texts: &mut Vec<String>,
-    media: &mut Vec<MediaAttachment>,
-) {
-    let attachment = match src.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-        Some(url) => MediaAttachment::from_image_uri(url),
-        None => MediaAttachment::from_base64(MediaKind::Image, src.media_type, src.data),
+pub(crate) fn build_anthropic_error_response(
+    status: StatusCode,
+    retry_after: Option<&str>,
+    message: String,
+) -> Response {
+    let body = AnthropicErrorEnvelope {
+        kind: "error",
+        error: AnthropicErrorBody {
+            kind: map_anthropic_error_type(status).to_owned(),
+            message,
+        },
     };
-    media.push(attachment);
-    texts.push("<|image_pad|>".to_owned());
-}
-
-fn collect_block_in(
-    block: AnthropicContentBlockIn,
-    texts: &mut Vec<String>,
-    media: &mut Vec<MediaAttachment>,
-    depth: usize,
-) {
-    match block.kind.as_str() {
-        "text" | "" => {
-            if let Some(t) = block.text {
-                texts.push(t);
-            }
-        }
-        "image" => {
-            if let Some(src) = block.source {
-                push_image_source(src, texts, media);
-            }
-        }
-        "tool_use" => {
-            let mut payload = serde_json::Map::new();
-            payload.insert(
-                "name".to_owned(),
-                serde_json::Value::String(block.name.unwrap_or_default()),
-            );
-            payload.insert(
-                "arguments".to_owned(),
-                block.input.unwrap_or(serde_json::Value::Null),
-            );
-            if let Ok(serialized) = serde_json::to_string(&serde_json::Value::Object(payload)) {
-                texts.push(format!("<tool_call>{serialized}</tool_call>"));
-            }
-        }
-        "tool_result" => {
-            if let Some(v) = block.content {
-                collect_tool_result_value(v, texts, media, depth + 1);
-            }
-        }
-        _ => {
-            if let Some(t) = block.text {
-                texts.push(t);
-            }
-        }
+    let mut resp = (status, Json(body)).into_response();
+    if let Some(secs) = retry_after
+        && let Ok(val) = HeaderValue::from_str(secs)
+    {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
     }
-}
-
-fn collect_tool_result_value(
-    value: serde_json::Value,
-    texts: &mut Vec<String>,
-    media: &mut Vec<MediaAttachment>,
-    depth: usize,
-) {
-    match value {
-        serde_json::Value::String(s) => texts.push(s),
-        serde_json::Value::Null => {}
-        serde_json::Value::Array(items) if depth < MAX_TOOL_RESULT_DEPTH => {
-            for item in items {
-                collect_tool_result_value(item, texts, media, depth + 1);
-            }
-        }
-        serde_json::Value::Object(map) if depth < MAX_TOOL_RESULT_DEPTH => {
-            let is_block = map
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|t| matches!(t, "text" | "image" | "tool_use" | "tool_result"));
-            let obj_val = serde_json::Value::Object(map);
-            if is_block
-                && let Ok(block) = serde_json::from_value::<AnthropicContentBlockIn>(obj_val.clone())
-            {
-                collect_block_in(block, texts, media, depth);
-            } else {
-                texts.push(obj_val.to_string());
-            }
-        }
-        other => texts.push(other.to_string()),
-    }
-}
-
-impl AnthropicMessageContentIn {
-    fn into_text_and_media(self) -> (String, Vec<MediaAttachment>) {
-        match self {
-            Self::Text(s) => (s, Vec::new()),
-            Self::Blocks(blocks) => {
-                let mut texts = Vec::new();
-                let mut media = Vec::new();
-                for b in blocks {
-                    collect_block_in(b, &mut texts, &mut media, 0);
-                }
-                (texts.join("\n"), media)
-            }
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
-pub(crate) struct AnthropicMessageIn {
-    role: String,
-    content: AnthropicMessageContentIn,
-}
-
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
-pub(crate) struct AnthropicToolDef {
-    name: String,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    input_schema: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
-pub(crate) struct AnthropicMessagesRequest {
-    model: String,
-    messages: Vec<AnthropicMessageIn>,
-    #[serde(default)]
-    system: Option<AnthropicSystemPrompt>,
-    #[serde(default)]
-    max_tokens: Option<usize>,
-    #[serde(default)]
-    temperature: Option<f32>,
-    #[serde(default)]
-    top_p: Option<f32>,
-    #[serde(default)]
-    top_k: Option<usize>,
-    #[serde(default)]
-    min_p: Option<f32>,
-    #[serde(default)]
-    repetition_penalty: Option<f32>,
-    #[serde(default)]
-    frequency_penalty: Option<f32>,
-    #[serde(default)]
-    seed: Option<u64>,
-    #[serde(default)]
-    stop_sequences: Vec<String>,
-    #[serde(default)]
-    stream: bool,
-    #[serde(default)]
-    tools: Vec<AnthropicToolDef>,
-    #[serde(default)]
-    tool_choice: Option<AnthropicToolChoice>,
-    #[serde(default)]
-    thinking: Option<AnthropicThinkingConfig>,
+    resp
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -277,121 +128,6 @@ pub(crate) struct AnthropicMessagesResponse {
     usage: AnthropicUsage,
 }
 
-struct PreparedAnthropicCall {
-    model_name: String,
-    messages: Vec<ChatMessageInput>,
-    media_attachments: Vec<MediaAttachment>,
-    sampling_overrides: SamplingOverrides,
-    stop_sequences: Vec<String>,
-    native_tools: Vec<serde_json::Value>,
-    is_stream: bool,
-}
-
-fn anthropic_tools_to_openai_json(tools: &[AnthropicToolDef]) -> Vec<serde_json::Value> {
-    tools
-        .iter()
-        .map(|t| {
-            let mut func = serde_json::Map::new();
-            func.insert("name".to_owned(), serde_json::Value::String(t.name.clone()));
-            if let Some(desc) = &t.description {
-                func.insert(
-                    "description".to_owned(),
-                    serde_json::Value::String(desc.clone()),
-                );
-            }
-            func.insert(
-                "parameters".to_owned(),
-                t.input_schema.clone().unwrap_or_else(|| {
-                    let mut m = serde_json::Map::new();
-                    m.insert(
-                        "type".to_owned(),
-                        serde_json::Value::String("object".to_owned()),
-                    );
-                    serde_json::Value::Object(m)
-                }),
-            );
-            let mut outer = serde_json::Map::new();
-            outer.insert(
-                "type".to_owned(),
-                serde_json::Value::String("function".to_owned()),
-            );
-            outer.insert("function".to_owned(), serde_json::Value::Object(func));
-            serde_json::Value::Object(outer)
-        })
-        .collect()
-}
-
-fn build_chat_messages(
-    req: AnthropicMessagesRequest,
-    openai_tools_json: Vec<serde_json::Value>,
-    supports_native_tools: bool,
-    tools_disabled: bool,
-    thinking_budget: Option<usize>,
-) -> PreparedAnthropicCall {
-    let mut messages = Vec::new();
-    let mut media_attachments = Vec::new();
-    let mut system_parts = Vec::new();
-    if let Some(sys) = req.system {
-        let txt = sys.into_text();
-        if !txt.trim().is_empty() {
-            system_parts.push(txt);
-        }
-    }
-    let native_tools = if tools_disabled || req.tools.is_empty() {
-        Vec::new()
-    } else if supports_native_tools {
-        openai_tools_json
-    } else {
-        let mut tool_desc = String::from(
-            "Available tools (invoke using <tool_call>{\"name\":...,\"arguments\":...}</tool_call>):\n",
-        );
-        for t in &req.tools {
-            tool_desc.push_str(&format!("- {}", t.name));
-            if let Some(d) = &t.description {
-                tool_desc.push_str(&format!(": {d}"));
-            }
-            if let Some(schema) = &t.input_schema {
-                tool_desc.push_str(&format!(" | schema: {schema}"));
-            }
-            tool_desc.push('\n');
-        }
-        system_parts.push(tool_desc);
-        Vec::new()
-    };
-    if !system_parts.is_empty() {
-        messages.push(ChatMessageInput {
-            role: "system".to_owned(),
-            content: system_parts.join("\n\n"),
-        });
-    }
-    for m in req.messages {
-        let (content, media) = m.content.into_text_and_media();
-        media_attachments.extend(media);
-        messages.push(ChatMessageInput { role: m.role, content });
-    }
-    let default_max_tokens = thinking_budget.map_or(1024, |b| 1024usize.max(b.saturating_add(256)));
-    let sampling_overrides = SamplingOverrides {
-        max_tokens: req.max_tokens,
-        default_max_tokens,
-        temperature: req.temperature,
-        top_p: req.top_p,
-        top_k: req.top_k,
-        min_p: req.min_p,
-        repetition_penalty: req.repetition_penalty,
-        frequency_penalty: req.frequency_penalty,
-        seed: req.seed,
-    };
-    PreparedAnthropicCall {
-        model_name: req.model,
-        messages,
-        media_attachments,
-        sampling_overrides,
-        stop_sequences: req.stop_sequences,
-        native_tools,
-        is_stream: req.stream,
-    }
-}
-
 #[utoipa::path(
     post,
     path = "/v1/messages",
@@ -400,11 +136,13 @@ fn build_chat_messages(
     request_body = AnthropicMessagesRequest,
     responses(
         (status = 200, description = "Anthropic Messages API response (or SSE stream when stream=true)", body = AnthropicMessagesResponse),
-        (status = 400, description = "Invalid request", body = ApiErrorEnvelope),
-        (status = 401, description = "Unauthorized", body = ApiErrorEnvelope),
-        (status = 404, description = "Model not found", body = ApiErrorEnvelope),
-        (status = 429, description = "Rate limit or queue capacity exceeded", body = ApiErrorEnvelope),
-        (status = 503, description = "Service or device unavailable", body = ApiErrorEnvelope)
+        (status = 400, description = "Invalid request", body = AnthropicErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = AnthropicErrorEnvelope),
+        (status = 403, description = "Forbidden", body = AnthropicErrorEnvelope),
+        (status = 404, description = "Model not found", body = AnthropicErrorEnvelope),
+        (status = 429, description = "Rate limit or queue capacity exceeded", body = AnthropicErrorEnvelope),
+        (status = 500, description = "Internal server error", body = AnthropicErrorEnvelope),
+        (status = 503, description = "Service or device unavailable", body = AnthropicErrorEnvelope)
     )
 )]
 pub(crate) async fn handle_anthropic_messages(
@@ -412,18 +150,18 @@ pub(crate) async fn handle_anthropic_messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let mut api_key_lease = match authorize_headers(&state, &headers) {
+    let mut api_key_lease = match authorize_headers_for(&state, &headers, true) {
         Ok(lease) => lease,
         Err(resp) => return resp,
     };
-    let req: AnthropicMessagesRequest = match parse_json_bytes(&body) {
+    let req: AnthropicMessagesRequest = match parse_json_bytes_for(&body, true) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     let (explicit_thinking, thinking_budget) = match req.thinking {
         Some(cfg) => match cfg.resolve() {
             Ok((enabled, budget)) => (Some(enabled), budget),
-            Err(e) => return error_response(e),
+            Err(e) => return error_response_for(true, e),
         },
         None => (None, None),
     };
@@ -431,32 +169,57 @@ pub(crate) async fn handle_anthropic_messages(
         .tool_choice
         .as_ref()
         .is_some_and(AnthropicToolChoice::is_none);
+    let allow_parallel = req
+        .tool_choice
+        .as_ref()
+        .is_none_or(AnthropicToolChoice::allow_parallel_tool_use);
     let openai_tools_json = if tools_disabled || req.tools.is_empty() {
         Vec::new()
     } else {
         anthropic_tools_to_openai_json(&req.tools)
     };
-    let grammar_plan = match StructuredGrammarPlan::from_tool_choice(
+    let fallback_tool_prompt =
+        (!tools_disabled && !req.tools.is_empty()).then(|| build_fallback_tool_prompt(&req.tools));
+    let grammar_plan = match StructuredGrammarPlan::from_request_with_tool_choice_with_parallel(
+        None,
         req.tool_choice.as_ref().map(AnthropicToolChoice::as_constraint),
         &openai_tools_json,
         explicit_thinking,
+        allow_parallel,
     ) {
         Ok(plan) => plan,
-        Err(e) => return error_response(e),
+        Err(e) => return error_response_for(true, e),
     };
-    let mut envelope = extract_submit_envelope(&headers);
+    let has_cache_control = request_has_ephemeral_cache_control(&req);
+    let acc_scope = has_cache_control.then_some("ephemeral");
+    let spec = state.pool.model_spec(&req.model);
+    let parsed = parse_anthropic_body(req, thinking_budget);
+    if let Err(e) = reject_remote_media_urls(&parsed.media_attachments)
+        .and_then(|()| validate_request_media_limit(&parsed.media_attachments, spec.as_ref()))
+    {
+        return error_response_for(true, e);
+    }
+
+    let (mut envelope, resolved_salt) = resolve_submit_envelope(
+        &state,
+        &headers,
+        api_key_lease.as_ref(),
+        None,
+        acc_scope,
+    );
+    mix_media_attachments_salt(&mut envelope, &parsed.media_attachments);
     let mut pii_session = state
         .enterprise
         .config
         .pii_redaction
         .then(|| state.enterprise.pii.start_session());
-    let outbound_json = if state.enterprise.config.pii_redaction && state.enterprise.spillover.is_enabled() {
-        redact_json_bytes_for_spillover(&body, pii_session.as_mut())
-    } else {
-        body.to_vec()
-    };
+    let outbound_json =
+        if state.enterprise.config.pii_redaction && state.enterprise.spillover.is_enabled() {
+            redact_json_bytes_for_spillover(&body, pii_session.as_mut())
+        } else {
+            body.to_vec()
+        };
 
-    let spec = state.pool.model_spec(&req.model);
     let canonical_body = canonical_json_bytes(&body);
     let request_hash = ExactCache::hash_parts(&[
         b"messages",
@@ -470,22 +233,24 @@ pub(crate) async fn handle_anthropic_messages(
             spec_ref.task,
             ModelTaskKind::Chat | ModelTaskKind::ChatMultimodal
         )
-        && !req.stream
+        && !parsed.is_stream
         && !envelope.no_disk_cache
+        && resolved_salt.reusable
         && state.enterprise.exact_cache.is_enabled()
         && state.pool.list_states().into_iter().any(|m| {
             m.model_id == spec_ref.id && m.runtime_status == EngineRuntimeStatus::Sleeping
         })
-        && req
+        && parsed
+            .sampling_overrides
             .temperature
             .unwrap_or(spec_ref.defaults.temperature)
             .abs()
             <= f32::EPSILON
-        && let Some(weight_fp) = state.pool.weight_fingerprint(&req.model)
+        && let Some(weight_fp) = state.pool.weight_fingerprint(&parsed.model_name)
     {
         let key = ExactCacheKey {
             cache_salt: envelope.cache_salt.clone(),
-            model_id: req.model.clone(),
+            model_id: parsed.model_name.clone(),
             weight_fingerprint: weight_fp,
             request_hash: request_hash.clone(),
         };
@@ -505,7 +270,7 @@ pub(crate) async fn handle_anthropic_messages(
 
     let model = match resolve_causal_with_spillover(
         &state,
-        &req.model,
+        &parsed.model_name,
         &envelope,
         "/v1/messages",
         &outbound_json,
@@ -518,29 +283,48 @@ pub(crate) async fn handle_anthropic_messages(
         Ok(m) => m,
         Err(resp) => return resp,
     };
-    let PreparedAnthropicCall {
+    let ParsedAnthropicBody {
         model_name,
-        mut messages,
+        system_text,
+        user_messages,
         media_attachments,
         sampling_overrides,
         stop_sequences,
-        native_tools,
         is_stream,
-    } = build_chat_messages(
-        req,
-        openai_tools_json,
-        model.tokenizer.supports_native_tools(),
-        tools_disabled,
-        thinking_budget,
-    );
-    if let Err(e) = validate_request_media_limit(&media_attachments, spec.as_ref()) {
-        return error_response(e);
+    } = parsed;
+    let supports_native = model.tokenizer.supports_native_tools();
+    let mut system_parts = Vec::new();
+    if let Some(sys) = system_text {
+        system_parts.push(sys);
     }
+    let native_tools = if tools_disabled || openai_tools_json.is_empty() {
+        Vec::new()
+    } else if supports_native {
+        openai_tools_json
+    } else {
+        if let Some(prompt) = fallback_tool_prompt {
+            system_parts.push(prompt);
+        }
+        Vec::new()
+    };
+    let mut messages =
+        Vec::with_capacity(user_messages.len() + usize::from(!system_parts.is_empty()));
+    if !system_parts.is_empty() {
+        messages.push(StructuredChatMessage {
+            role: "system".to_owned(),
+            content: system_parts.join("\n\n"),
+            ..Default::default()
+        });
+    }
+    messages.extend(user_messages);
     redact_chat_messages(&mut messages, pii_session.as_mut());
+    if !supports_native {
+        fallback_flatten_structured_tools(&mut messages);
+    }
     let params = resolve_sampling_params(sampling_overrides, spec.as_ref(), &model);
-    mix_media_attachments_salt(&mut envelope, &media_attachments);
 
-    let cache_eligible = !is_stream && params.temperature.abs() <= f32::EPSILON;
+    let cache_eligible =
+        resolved_salt.reusable && !is_stream && params.temperature.abs() <= f32::EPSILON;
     let (cache_key, cache_status) = if let Some((key, status)) = prechecked_cache {
         (key, status)
     } else {
@@ -565,18 +349,23 @@ pub(crate) async fn handle_anthropic_messages(
         (key, status)
     };
 
-    let prepared = match model.prepare_chat(
+    let mut prepared = match model.prepare_chat_structured(
         &messages,
         !media_attachments.is_empty(),
         grammar_plan.as_ref(),
         Some(&native_tools),
         explicit_thinking,
     ) {
-        Ok(prompt) if headers.get("x-prism-cache-salt")
-            .and_then(|value| value.to_str().ok()).is_some_and(|s| !s.trim().is_empty()) => prompt,
+        Ok(prompt) if resolved_salt.reusable => prompt,
         Ok(prompt) => prompt.request_local(),
-        Err(err) => return error_response(err),
+        Err(err) => return error_response_for(true, err),
     };
+    if let Some(budget) = thinking_budget {
+        prepared = prepared.with_sampling_extensions(SamplingExtensions {
+            thinking_budget: Some(u32::try_from(budget).unwrap_or(u32::MAX)),
+            ..Default::default()
+        });
+    }
     let slot = match acquire_infer_slot_with_spillover(
         &state,
         &headers,
@@ -610,20 +399,29 @@ pub(crate) async fn handle_anthropic_messages(
         let vegas_lease = slot.vegas_lease;
         let lane = slot.lane;
         let req_start = slot.req_start;
+        let legacy_messages = structured_to_chat_inputs(&messages);
         let exact_input_tokens = {
             let exact = prepared.tokens().len();
             if exact > 0 {
                 exact
             } else {
-                model.estimate_chat_prompt_tokens(&messages)
+                model.estimate_chat_prompt_tokens(&legacy_messages)
             }
         };
+        let mut extra_sensitive = vec![outbound_json];
+        if no_disk_cache {
+            for m in &messages {
+                if let Some(rc) = m.reasoning_content.as_ref().filter(|s| !s.is_empty()) {
+                    extra_sensitive.push(rc.as_bytes().to_vec());
+                }
+            }
+        }
         let mut drop_guard = ConfidentialStreamDropGuard::new(
             Arc::clone(&pool),
             no_disk_cache,
             envelope.cache_salt.clone(),
-            messages,
-            vec![outbound_json],
+            legacy_messages,
+            extra_sensitive,
         );
 
         tokio::task::spawn_blocking(move || {
@@ -702,25 +500,32 @@ pub(crate) async fn handle_anthropic_messages(
                     }
                 },
             );
-            let mut tail = parser.finish();
-            if let Some(sess) = pii_session.as_ref() {
-                let mut c_tail = content_restorer.push(&tail.content, sess);
-                c_tail.push_str(&content_restorer.finish());
-                tail.content = c_tail;
-                let mut r_tail = reasoning_restorer.push(&tail.reasoning_content, sess);
-                r_tail.push_str(&reasoning_restorer.finish());
-                tail.reasoning_content = r_tail;
-                restore_tool_calls(&mut tail.tool_calls, Some(sess));
-            }
-            let _ = emitter.emit_delta(tail);
             match out {
                 Ok(o) => {
+                    let mut tail = parser.finish();
+                    if let Some(sess) = pii_session.as_ref() {
+                        let mut c_tail = content_restorer.push(&tail.content, sess);
+                        c_tail.push_str(&content_restorer.finish());
+                        tail.content = c_tail;
+                        let mut r_tail = reasoning_restorer.push(&tail.reasoning_content, sess);
+                        r_tail.push_str(&reasoning_restorer.finish());
+                        tail.reasoning_content = r_tail;
+                        restore_tool_calls(&mut tail.tool_calls, Some(sess));
+                    }
+                    let _ = emitter.emit_delta(tail);
                     if let Some(lease) = api_key_lease {
                         lease.record_tokens((o.prompt_tokens + o.completion_tokens) as u64);
                     }
+                    let usage = build_anthropic_usage(
+                        o.prompt_tokens,
+                        o.completion_tokens,
+                        o.radix_hit_tokens,
+                        resolved_salt.reusable,
+                        has_cache_control,
+                    );
                     emitter.emit_finish(
                         &o.finish_reason,
-                        o.completion_tokens,
+                        usage,
                         parser.is_stopped(),
                         parser.matched_stop_sequence().map(str::to_owned),
                     );
@@ -756,7 +561,8 @@ pub(crate) async fn handle_anthropic_messages(
                         };
                         lease.record_tokens((exact_input_tokens + completion_tokens) as u64);
                     }
-                    emitter.emit_error("api_error", &err.to_string());
+                    let (status, _, _, _) = classify_infer_error(&err);
+                    emitter.emit_error(map_anthropic_error_type(status), &err.to_string());
                     worker_guard.mark_aborted();
                 }
             }
@@ -801,8 +607,9 @@ pub(crate) async fn handle_anthropic_messages(
         let mut ttft_recorded = false;
         let cancel_flag = worker_guard.cancel_flag();
         let stop_abort = AtomicBool::new(false);
+        let legacy_messages = structured_to_chat_inputs(&messages);
         let gen_req = GenerateChatRequest {
-            messages: &messages,
+            messages: &legacy_messages,
             media: &media_attachments,
             params: &params,
             envelope: &envelope,
@@ -869,8 +676,10 @@ pub(crate) async fn handle_anthropic_messages(
             let has_tools = !tool_calls.is_empty();
             let mut blocks = Vec::new();
             if !reasoning.is_empty() {
+                let signature = compute_thinking_signature(&reasoning);
                 blocks.push(AnthropicContentBlockOut::Thinking {
                     thinking: reasoning,
+                    signature,
                 });
             }
             if !text.is_empty() || (!has_tools && blocks.is_empty()) {
@@ -893,15 +702,19 @@ pub(crate) async fn handle_anthropic_messages(
                 content: blocks,
                 stop_reason: map_stop_reason(&out.finish_reason, has_tools, hit_stop_seq),
                 stop_sequence: if has_tools { None } else { matched_stop },
-                usage: AnthropicUsage {
-                    input_tokens: out.prompt_tokens,
-                    output_tokens: out.completion_tokens,
-                },
+                usage: build_anthropic_usage(
+                    out.prompt_tokens,
+                    out.completion_tokens,
+                    out.radix_hit_tokens,
+                    resolved_salt.reusable,
+                    has_cache_control,
+                ),
             };
             let Ok(bytes) = serde_json::to_vec(&dto) else {
-                return error_response(InferError::InvalidRequest(
-                    "failed to serialize anthropic response".to_owned(),
-                ));
+                return error_response_for(
+                    true,
+                    InferError::InvalidRequest("failed to serialize anthropic response".to_owned()),
+                );
             };
             finish_json_response(
                 &state,
@@ -913,86 +726,10 @@ pub(crate) async fn handle_anthropic_messages(
                 disk_write_bytes,
             )
         }
-        Ok(Err(e)) => error_response(e),
-        Err(e) => error_response(InferError::InvalidRequest(format!("worker join error: {e}"))),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn anthropic_content_extracts_base64_and_url_media_attachments()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let json = r#"[
-            {"type":"text","text":"inspect"},
-            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},
-            {"type":"image","source":{"type":"url","url":"data:image/jpeg;base64,BBBB"}}
-        ]"#;
-        let content: AnthropicMessageContentIn = serde_json::from_str(json)?;
-        let (text, media) = content.into_text_and_media();
-        assert_eq!(text, "inspect\n<|image_pad|>\n<|image_pad|>");
-        assert_eq!(media.len(), 2);
-        assert_eq!(
-            media[0],
-            MediaAttachment::from_base64(MediaKind::Image, "image/png", "AAAA")
-        );
-        assert_eq!(
-            media[1],
-            MediaAttachment::from_image_uri("data:image/jpeg;base64,BBBB")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn anthropic_tool_result_recursively_parses_text_and_image_arrays()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let json = r#"[
-            {
-                "type":"tool_result",
-                "content":[
-                    {"type":"text","text":"screen:"},
-                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"CCCC"}},
-                    {"type":"tool_result","content":[{"type":"image","source":{"type":"url","url":"data:image/webp;base64,DDDD"}}]},
-                    {"ok":true}
-                ]
-            }
-        ]"#;
-        let content: AnthropicMessageContentIn = serde_json::from_str(json)?;
-        let (text, media) = content.into_text_and_media();
-        assert_eq!(text, "screen:\n<|image_pad|>\n<|image_pad|>\n{\"ok\":true}");
-        assert_eq!(media.len(), 2);
-        assert_eq!(
-            media[0],
-            MediaAttachment::from_base64(MediaKind::Image, "image/png", "CCCC")
-        );
-        assert_eq!(
-            media[1],
-            MediaAttachment::from_image_uri("data:image/webp;base64,DDDD")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn anthropic_tool_use_escapes_special_characters_as_valid_json()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let json = r#"[
-            {
-                "type":"tool_use",
-                "name":"quote\"\\name",
-                "input":{"cmd":"echo \"hi\"\nnext"}
-            }
-        ]"#;
-        let content: AnthropicMessageContentIn = serde_json::from_str(json)?;
-        let (text, _) = content.into_text_and_media();
-        let inner = text
-            .strip_prefix("<tool_call>")
-            .and_then(|s| s.strip_suffix("</tool_call>"))
-            .ok_or("missing tool_call tags")?;
-        let parsed: serde_json::Value = serde_json::from_str(inner)?;
-        assert_eq!(parsed["name"].as_str(), Some("quote\"\\name"));
-        assert_eq!(parsed["arguments"]["cmd"].as_str(), Some("echo \"hi\"\nnext"));
-        Ok(())
+        Ok(Err(e)) => error_response_for(true, e),
+        Err(e) => error_response_for(
+            true,
+            InferError::InvalidRequest(format!("worker join error: {e}")),
+        ),
     }
 }

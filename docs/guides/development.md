@@ -8,7 +8,7 @@
 | :--- | :--- | :--- |
 | Rust Toolchain | `1.99.1`（Edition 2024） | 编译 `crates/{protocol,hal,engine,server}` 与 `apps/desktop` |
 | Node.js 与 `pnpm` | `24` 与 `11.3.0` | 管理 `apps/web` 与 `packages/sdk` 工作区 |
-| Python | `3.11+` | 运行 `scripts/check_arch.py` 分层检查 |
+| `cargo xtask`（内置） | Rust 工作区子命令 | 运行 `check-arch`、`check-spirv` 与发布流水线检查 |
 | `cargo-nextest`（推荐） | 最新稳定版 | 加速运行工作区测试 |
 
 ## 2. 初始化配置
@@ -87,8 +87,11 @@ HF_TOKEN=hf_xxx $PRISM pull --source huggingface --repo Qwen/Qwen3-4B-GGUF \
 # 格式化（Biome + rustfmt）
 pnpm format
 
-# 静态检查（Biome + scripts/check_arch.py + cargo clippy --workspace --all-targets -- -D warnings）
+# 静态检查（Biome + cargo xtask check-arch + cargo clippy --workspace --all-targets -- -D warnings）
 pnpm lint
+
+# 校验 HAL 内置 Vulkan SPIR-V 头文件与生成器一致
+cargo xtask check-spirv
 
 # 类型检查与测试
 pnpm typecheck

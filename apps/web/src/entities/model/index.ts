@@ -8,6 +8,8 @@ export {
 export { ModelStatusBadge, type ModelStatusBadgeProps } from "./ModelStatusBadge.tsx";
 export {
   CHAT_TASK_KINDS,
+  filterModelListItems,
   filterSelectableModels,
   formatSelectableModelLabel,
+  hasLegacyUntypedModels,
 } from "./selectors.ts";

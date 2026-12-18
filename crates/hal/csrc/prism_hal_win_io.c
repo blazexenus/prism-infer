@@ -1,3 +1,6 @@
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -31,13 +34,18 @@ typedef struct PrismWinIoCtx {
     PrismWinFileEntry* entry;
     uint64_t user_tag;
     int32_t sync_status;
-    uint32_t reserved;
+    volatile LONG cancel_requested;
+    struct PrismWinIoCtx* prev;
+    struct PrismWinIoCtx* next;
 } PrismWinIoCtx;
 
 static INIT_ONCE g_win_init_once = INIT_ONCE_STATIC_INIT;
 static HANDLE g_iocp = NULL;
 static CRITICAL_SECTION g_win_lock;
 static PrismWinFileEntry* g_win_files = NULL;
+static PrismWinIoCtx* g_win_active_ctxs = NULL;
+static PrismWinIoCtx* g_win_fallback_head = NULL;
+static PrismWinIoCtx* g_win_fallback_tail = NULL;
 static uint64_t g_win_next_handle = 1u;
 
 static BOOL CALLBACK init_win_storage_once(
@@ -98,6 +106,52 @@ static void release_win_file_entry(PrismWinFileEntry* entry) {
         }
         free(entry);
     }
+}
+
+static void link_win_ctx_locked(PrismWinIoCtx* ctx) {
+    ctx->prev = NULL;
+    ctx->next = g_win_active_ctxs;
+    if (g_win_active_ctxs != NULL) {
+        g_win_active_ctxs->prev = ctx;
+    }
+    g_win_active_ctxs = ctx;
+}
+
+static void unlink_win_ctx_locked(PrismWinIoCtx* ctx) {
+    if (ctx->prev != NULL) {
+        ctx->prev->next = ctx->next;
+    } else if (g_win_active_ctxs == ctx) {
+        g_win_active_ctxs = ctx->next;
+    }
+    if (ctx->next != NULL) {
+        ctx->next->prev = ctx->prev;
+    }
+    ctx->prev = NULL;
+    ctx->next = NULL;
+}
+
+static void push_win_fallback_locked(PrismWinIoCtx* ctx) {
+    ctx->prev = NULL;
+    ctx->next = NULL;
+    if (g_win_fallback_tail != NULL) {
+        g_win_fallback_tail->next = ctx;
+        g_win_fallback_tail = ctx;
+    } else {
+        g_win_fallback_head = ctx;
+        g_win_fallback_tail = ctx;
+    }
+}
+
+static PrismWinIoCtx* pop_win_fallback_locked(void) {
+    PrismWinIoCtx* ctx = g_win_fallback_head;
+    if (ctx != NULL) {
+        g_win_fallback_head = ctx->next;
+        if (g_win_fallback_head == NULL) {
+            g_win_fallback_tail = NULL;
+        }
+        ctx->next = NULL;
+    }
+    return ctx;
 }
 
 static PrismWinFileEntry* lookup_and_retain_win_file(uint64_t handle_id) {
@@ -253,30 +307,64 @@ static int win_submit_batch_read(const PrismDirectReadReq* reqs, uint32_t count)
         }
     }
 
+    PrismWinIoCtx** ctxs = (PrismWinIoCtx**)calloc(count, sizeof(PrismWinIoCtx*));
+    if (ctxs == NULL) {
+        for (uint32_t i = 0; i < count; ++i) {
+            release_win_file_entry(resolved[i]);
+        }
+        free(resolved);
+        return PRISM_STORAGE_ERR_NOMEM;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        ctxs[i] = (PrismWinIoCtx*)calloc(1, sizeof(PrismWinIoCtx));
+        if (ctxs[i] == NULL) {
+            for (uint32_t j = 0; j < i; ++j) {
+                free(ctxs[j]);
+            }
+            free(ctxs);
+            for (uint32_t j = 0; j < count; ++j) {
+                release_win_file_entry(resolved[j]);
+            }
+            free(resolved);
+            return PRISM_STORAGE_ERR_NOMEM;
+        }
+        ctxs[i]->entry = resolved[i];
+        ctxs[i]->user_tag = reqs[i].user_tag;
+        ctxs[i]->ov.Offset = (DWORD)(reqs[i].file_offset & 0xFFFFFFFFULL);
+        ctxs[i]->ov.OffsetHigh = (DWORD)((reqs[i].file_offset >> 32) & 0xFFFFFFFFULL);
+    }
+    free(resolved);
+    resolved = NULL;
+
     for (uint32_t tier = PRISM_IO_PRIO_DUE_PARKED; tier <= PRISM_IO_PRIO_READ_AHEAD; ++tier) {
         for (uint32_t i = 0; i < count; ++i) {
             if (reqs[i].priority != tier) {
                 continue;
             }
-            if (resolved[i] == NULL) {
+            PrismWinIoCtx* ctx = ctxs[i];
+            if (ctx == NULL) {
                 continue;
             }
-            PrismWinIoCtx* ctx = (PrismWinIoCtx*)calloc(1, sizeof(PrismWinIoCtx));
-            if (ctx == NULL) {
-                for (uint32_t j = 0; j < count; ++j) {
-                    if (resolved[j] != NULL) {
-                        release_win_file_entry(resolved[j]);
-                        resolved[j] = NULL;
-                    }
+            ctxs[i] = NULL;
+
+            EnterCriticalSection(&g_win_lock);
+            link_win_ctx_locked(ctx);
+            LONG cancelled_before_read = InterlockedCompareExchange(&ctx->cancel_requested, 0, 0);
+            LeaveCriticalSection(&g_win_lock);
+
+            if (cancelled_before_read != 0) {
+                ctx->sync_status = PRISM_STORAGE_ERR_CANCELLED;
+                if (!PostQueuedCompletionStatus(g_iocp, 0, PRISM_WIN_IOCP_KEY_ERR, &ctx->ov)) {
+                    EnterCriticalSection(&g_win_lock);
+                    unlink_win_ctx_locked(ctx);
+                    PrismWinFileEntry* rel_entry = ctx->entry;
+                    ctx->entry = NULL;
+                    push_win_fallback_locked(ctx);
+                    LeaveCriticalSection(&g_win_lock);
+                    release_win_file_entry(rel_entry);
                 }
-                free(resolved);
-                return PRISM_STORAGE_ERR_NOMEM;
+                continue;
             }
-            ctx->entry = resolved[i];
-            resolved[i] = NULL;
-            ctx->user_tag = reqs[i].user_tag;
-            ctx->ov.Offset = (DWORD)(reqs[i].file_offset & 0xFFFFFFFFULL);
-            ctx->ov.OffsetHigh = (DWORD)((reqs[i].file_offset >> 32) & 0xFFFFFFFFULL);
 
             BOOL ok = ReadFile(
                 ctx->entry->h_file,
@@ -295,23 +383,20 @@ static int win_submit_batch_read(const PrismDirectReadReq* reqs, uint32_t count)
                         ? PRISM_STORAGE_OK
                         : PRISM_STORAGE_ERR_IO;
                     if (!PostQueuedCompletionStatus(g_iocp, 0, key, &ctx->ov)) {
-                        release_win_file_entry(ctx->entry);
-                        free(ctx);
-                        for (uint32_t j = 0; j < count; ++j) {
-                            if (resolved[j] != NULL) {
-                                release_win_file_entry(resolved[j]);
-                                resolved[j] = NULL;
-                            }
-                        }
-                        free(resolved);
-                        return PRISM_STORAGE_ERR_IO;
+                        EnterCriticalSection(&g_win_lock);
+                        unlink_win_ctx_locked(ctx);
+                        PrismWinFileEntry* rel_entry = ctx->entry;
+                        ctx->entry = NULL;
+                        push_win_fallback_locked(ctx);
+                        LeaveCriticalSection(&g_win_lock);
+                        release_win_file_entry(rel_entry);
                     }
                 }
             }
         }
     }
 
-    free(resolved);
+    free(ctxs);
     return PRISM_STORAGE_OK;
 }
 
@@ -336,6 +421,27 @@ static int win_poll_completions(
     ULONGLONG start_tick = GetTickCount64();
 
     while (collected < max_count) {
+        EnterCriticalSection(&g_win_lock);
+        while (collected < max_count) {
+            PrismWinIoCtx* fb = pop_win_fallback_locked();
+            if (fb == NULL) {
+                break;
+            }
+            LONG cancelled = InterlockedCompareExchange(&fb->cancel_requested, 0, 0);
+            out_completions[collected].user_tag = fb->user_tag;
+            out_completions[collected].bytes_read = 0u;
+            out_completions[collected].status = (cancelled != 0)
+                ? PRISM_STORAGE_ERR_CANCELLED
+                : fb->sync_status;
+            out_completions[collected].reserved = 0u;
+            collected += 1u;
+            free(fb);
+        }
+        LeaveCriticalSection(&g_win_lock);
+        if (collected >= max_count) {
+            break;
+        }
+
         DWORD wait_ms = 0;
         if (collected < target_wait) {
             ULONGLONG elapsed = GetTickCount64() - start_tick;
@@ -354,7 +460,7 @@ static int win_poll_completions(
             g_iocp, stack_entries, batch_cap, &removed, wait_ms, FALSE);
         if (!ok) {
             DWORD err = GetLastError();
-            if (err == WAIT_TIMEOUT) {
+            if (err == WAIT_TIMEOUT || collected > 0u) {
                 break;
             }
             return PRISM_STORAGE_ERR_IO;
@@ -368,9 +474,17 @@ static int win_poll_completions(
             if (ctx == NULL) {
                 continue;
             }
+            EnterCriticalSection(&g_win_lock);
+            unlink_win_ctx_locked(ctx);
+            LONG cancelled = InterlockedCompareExchange(&ctx->cancel_requested, 0, 0);
+            LeaveCriticalSection(&g_win_lock);
+
             uint64_t bytes_read = 0;
             int32_t status = PRISM_STORAGE_OK;
-            if (stack_entries[i].lpCompletionKey == PRISM_WIN_IOCP_KEY_EOF) {
+            if (cancelled != 0) {
+                bytes_read = 0;
+                status = PRISM_STORAGE_ERR_CANCELLED;
+            } else if (stack_entries[i].lpCompletionKey == PRISM_WIN_IOCP_KEY_EOF) {
                 bytes_read = 0;
                 status = PRISM_STORAGE_OK;
             } else if (stack_entries[i].lpCompletionKey == PRISM_WIN_IOCP_KEY_ERR) {
@@ -382,12 +496,18 @@ static int win_poll_completions(
                 if (ov_ok) {
                     bytes_read = (uint64_t)xfer;
                     status = PRISM_STORAGE_OK;
-                } else if (GetLastError() == ERROR_HANDLE_EOF) {
-                    bytes_read = (uint64_t)xfer;
-                    status = PRISM_STORAGE_OK;
                 } else {
-                    bytes_read = 0;
-                    status = PRISM_STORAGE_ERR_IO;
+                    DWORD ov_err = GetLastError();
+                    if (ov_err == ERROR_HANDLE_EOF) {
+                        bytes_read = (uint64_t)xfer;
+                        status = PRISM_STORAGE_OK;
+                    } else if (ov_err == ERROR_OPERATION_ABORTED) {
+                        bytes_read = 0;
+                        status = PRISM_STORAGE_ERR_CANCELLED;
+                    } else {
+                        bytes_read = 0;
+                        status = PRISM_STORAGE_ERR_IO;
+                    }
                 }
             }
 
@@ -618,6 +738,41 @@ static int win_probe_storage_tier(const char* path_utf8, PrismStorageProbeInfo* 
     return PRISM_STORAGE_OK;
 }
 
+static int win_tag_in_batch(uint64_t tag, const uint64_t* user_tags, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (user_tags[i] == tag) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int32_t win_cancel_batch(const uint64_t* user_tags, uint32_t count) {
+    if (user_tags == NULL && count > 0u) {
+        return PRISM_STORAGE_ERR_INVALID;
+    }
+    if (count == 0u || ensure_win_init() != PRISM_STORAGE_OK) {
+        return PRISM_STORAGE_OK;
+    }
+
+    EnterCriticalSection(&g_win_lock);
+    for (PrismWinIoCtx* cur = g_win_active_ctxs; cur != NULL; cur = cur->next) {
+        if (win_tag_in_batch(cur->user_tag, user_tags, count)) {
+            InterlockedExchange(&cur->cancel_requested, 1);
+            if (cur->entry != NULL && cur->entry->h_file != INVALID_HANDLE_VALUE) {
+                (void)CancelIoEx(cur->entry->h_file, &cur->ov);
+            }
+        }
+    }
+    for (PrismWinIoCtx* cur = g_win_fallback_head; cur != NULL; cur = cur->next) {
+        if (win_tag_in_batch(cur->user_tag, user_tags, count)) {
+            InterlockedExchange(&cur->cancel_requested, 1);
+        }
+    }
+    LeaveCriticalSection(&g_win_lock);
+    return PRISM_STORAGE_OK;
+}
+
 static const PrismAsyncStorageVTable g_win_storage_vtable = {
     PRISM_STORAGE_ABI_VERSION,
     0u,
@@ -626,7 +781,8 @@ static const PrismAsyncStorageVTable g_win_storage_vtable = {
     win_submit_batch_read,
     win_poll_completions,
     win_close_direct,
-    win_probe_storage_tier
+    win_probe_storage_tier,
+    win_cancel_batch
 };
 
 const PrismAsyncStorageVTable* prism_hal_async_storage_vtable(void) {

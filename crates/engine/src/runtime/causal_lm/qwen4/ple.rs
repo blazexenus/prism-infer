@@ -12,7 +12,9 @@ use crate::loader::safetensors::{SafeTensorRowReader, SafeTensorsStore};
 use crate::runtime::linear::LinearLayer;
 
 use super::super::ops::safe_silu;
-use super::{grouped_rmsnorm_f32, load_linear_f32, read_unit_offset_norm, safe_sigmoid};
+use super::{
+    grouped_rmsnorm_f32, load_linear_f32_candidates, read_unit_offset_norm_candidates, safe_sigmoid,
+};
 
 /// On-demand sharded Per-Layer N-gram Embedding (`Qwen4MoeTextPLELayer`).
 pub(in crate::runtime::causal_lm) struct Qwen4PleLayer {
@@ -102,7 +104,16 @@ impl Qwen4PleLayer {
         quant: QuantizationMode,
     ) -> Result<Self, InferError> {
         let pp = format!("{layer_prefix}.ple");
-        let ep = format!("{pp}.ple_embedding");
+        let ep_hf = format!("{pp}.ple_embedding");
+        let ep_flat = format!("{layer_prefix}.ple_embedding");
+        let blk_prefix = format!("blk.{layer_idx}");
+        let ep = if store.contains(&format!("{ep_hf}.layer_multipliers")) {
+            ep_hf
+        } else if store.contains(&format!("{ep_flat}.layer_multipliers")) {
+            ep_flat
+        } else {
+            format!("{blk_prefix}.ple.ple_embedding")
+        };
         let (_, layer_multipliers) = store.read_i64(&format!("{ep}.layer_multipliers"))?;
         let (_, head_vocab_sizes) = store.read_i64(&format!("{ep}.ngram_heads_vocab_sizes"))?;
         let (_, head_offsets) = store.read_i64(&format!("{ep}.ngram_heads_offsets"))?;
@@ -112,6 +123,10 @@ impl Qwen4PleLayer {
         let mut running_rows = 0usize;
         if store.contains(&format!("{ep}.ngram_embedding.weight")) {
             let reader = store.open_row_reader(&format!("{ep}.ngram_embedding.weight"))?;
+            shard_row_starts.push(0);
+            shards.push(reader);
+        } else if store.contains(&format!("{ep}.ngram_embedding")) {
+            let reader = store.open_row_reader(&format!("{ep}.ngram_embedding"))?;
             shard_row_starts.push(0);
             shards.push(reader);
         } else {
@@ -134,12 +149,59 @@ impl Qwen4PleLayer {
             )));
         }
 
-        let key_proj = load_linear_f32(store, device, &format!("{pp}.key_proj"), quant)?;
-        let value_proj = load_linear_f32(store, device, &format!("{pp}.value_proj"), quant)?;
-        let norm_key = read_unit_offset_norm(store, &format!("{pp}.norm_key.weight"))?;
-        let norm_query = read_unit_offset_norm(store, &format!("{pp}.norm_query.weight"))?;
-        let norm_conv = read_unit_offset_norm(store, &format!("{pp}.norm_conv.weight"))?;
-        let (_, conv1d_weight) = store.read_f32(&format!("{pp}.conv1d.weight"))?;
+        let key_cands = [
+            format!("{pp}.key_proj.weight"),
+            format!("{pp}.key_proj"),
+            format!("{blk_prefix}.ple_key.weight"),
+            format!("{blk_prefix}.ple_key"),
+        ];
+        let val_cands = [
+            format!("{pp}.value_proj.weight"),
+            format!("{pp}.value_proj"),
+            format!("{blk_prefix}.ple_value.weight"),
+            format!("{blk_prefix}.ple_value"),
+        ];
+        let nk_cands = [
+            format!("{pp}.norm_key.weight"),
+            format!("{pp}.norm_key"),
+            format!("{blk_prefix}.ple_key_norm.weight"),
+            format!("{blk_prefix}.ple_key_norm"),
+        ];
+        let nq_cands = [
+            format!("{pp}.norm_query.weight"),
+            format!("{pp}.norm_query"),
+            format!("{blk_prefix}.ple_query_norm.weight"),
+            format!("{blk_prefix}.ple_query_norm"),
+        ];
+        let nc_cands = [
+            format!("{pp}.norm_conv.weight"),
+            format!("{pp}.norm_conv"),
+            format!("{blk_prefix}.ple_conv_norm.weight"),
+            format!("{blk_prefix}.ple_conv_norm"),
+        ];
+        let conv_cands = [
+            format!("{pp}.conv1d.weight"),
+            format!("{pp}.conv1d"),
+            format!("{blk_prefix}.ple_conv1d.weight"),
+            format!("{blk_prefix}.ple_conv1d"),
+        ];
+
+        let key_proj = load_linear_f32_candidates(store, device, &key_cands, quant, "ple_key")?;
+        let value_proj =
+            load_linear_f32_candidates(store, device, &val_cands, quant, "ple_value")?;
+        let norm_key = read_unit_offset_norm_candidates(store, &nk_cands, "ple_norm_key")?;
+        let norm_query = read_unit_offset_norm_candidates(store, &nq_cands, "ple_norm_query")?;
+        let norm_conv = read_unit_offset_norm_candidates(store, &nc_cands, "ple_norm_conv")?;
+        let conv_name = conv_cands
+            .iter()
+            .find(|name| store.contains(name))
+            .ok_or_else(|| {
+                InferError::InvalidArtifact(format!(
+                    "missing Qwen4 PLE conv1d tensor (tried: {})",
+                    conv_cands.join(", ")
+                ))
+            })?;
+        let (_, conv1d_weight) = store.read_f32(conv_name)?;
 
         let eos_token_id = arch.eos_token_ids.first().copied().unwrap_or(0);
         let ngram_size = arch.ngram_size.max(2);

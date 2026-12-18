@@ -8,11 +8,27 @@ use crate::error::InferError;
 
 use super::{ResponseFormatDto, StructuredGrammarPlan};
 
-const TOOL_CALL_LARK_GRAMMAR: &str = concat!(
+const TOOL_CALL_PARALLEL_LARK_GRAMMAR: &str = concat!(
     "start: WS? tool_call (WS? tool_call)* WS?\n",
     "tool_call: \"<tool_call>\" WS? @tool_payload WS? \"</tool_call>\"\n",
     "WS: /[ \\t\\r\\n]{1,4}/\n",
 );
+
+const TOOL_CALL_SINGLE_LARK_GRAMMAR: &str = concat!(
+    "start: WS? tool_call WS?\n",
+    "tool_call: \"<tool_call>\" WS? @tool_payload WS? \"</tool_call>\"\n",
+    "WS: /[ \\t\\r\\n]{1,4}/\n",
+);
+
+/// Returns the Lark wrapper grammar for `<tool_call>` decoding with parallel or single-call enforcement.
+#[must_use]
+pub const fn build_tool_call_lark_grammar(allow_parallel: bool) -> &'static str {
+    if allow_parallel {
+        TOOL_CALL_PARALLEL_LARK_GRAMMAR
+    } else {
+        TOOL_CALL_SINGLE_LARK_GRAMMAR
+    }
+}
 
 /// Strongly typed `tool_choice` constraint for constrained tool-call decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +48,17 @@ impl StructuredGrammarPlan {
         tools: &[Value],
         explicit_thinking: Option<bool>,
     ) -> Result<Option<Self>, InferError> {
+        Self::from_tool_choice_with_parallel(tool_choice, tools, explicit_thinking, true)
+    }
+
+    /// Builds a `StructuredGrammarPlan` constraining assistant output to `<tool_call>{...}</tool_call>`,
+    /// permitting either parallel calls (`allow_parallel = true`) or strictly a single call (`false`).
+    pub fn from_tool_choice_with_parallel(
+        tool_choice: Option<ToolChoiceConstraint<'_>>,
+        tools: &[Value],
+        explicit_thinking: Option<bool>,
+        allow_parallel: bool,
+    ) -> Result<Option<Self>, InferError> {
         let Some(choice) = tool_choice else {
             return Ok(None);
         };
@@ -41,7 +68,8 @@ impl StructuredGrammarPlan {
             ToolChoiceConstraint::Named(name) => build_named_tool_payload_schema(tools, name)?,
         };
 
-        let mut root = GrammarWithLexer::from_lark(TOOL_CALL_LARK_GRAMMAR.to_owned());
+        let mut root =
+            GrammarWithLexer::from_lark(build_tool_call_lark_grammar(allow_parallel).to_owned());
         root.name = Some("root".to_owned());
         let mut payload = GrammarWithLexer::from_json_schema(payload_schema);
         payload.name = Some("tool_payload".to_owned());
@@ -70,6 +98,23 @@ impl StructuredGrammarPlan {
         tools: &[Value],
         explicit_thinking: Option<bool>,
     ) -> Result<Option<Self>, InferError> {
+        Self::from_request_with_tool_choice_with_parallel(
+            response_format,
+            tool_choice,
+            tools,
+            explicit_thinking,
+            true,
+        )
+    }
+
+    /// Resolves a unified `StructuredGrammarPlan` from `response_format`, `tool_choice`, and `allow_parallel`.
+    pub fn from_request_with_tool_choice_with_parallel(
+        response_format: Option<&ResponseFormatDto>,
+        tool_choice: Option<ToolChoiceConstraint<'_>>,
+        tools: &[Value],
+        explicit_thinking: Option<bool>,
+        allow_parallel: bool,
+    ) -> Result<Option<Self>, InferError> {
         match tool_choice {
             None | Some(ToolChoiceConstraint::Auto | ToolChoiceConstraint::None) => {
                 Self::from_request(response_format, explicit_thinking)
@@ -83,7 +128,12 @@ impl StructuredGrammarPlan {
                             .to_owned(),
                     ));
                 }
-                Self::from_tool_choice(tool_choice, tools, explicit_thinking)
+                Self::from_tool_choice_with_parallel(
+                    tool_choice,
+                    tools,
+                    explicit_thinking,
+                    allow_parallel,
+                )
             }
         }
     }
@@ -432,5 +482,41 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"))
             .is_some()
         );
+    }
+    #[test]
+    fn single_tool_grammar_rejects_parallel_tool_calls_when_disallowed() {
+        let tools = vec![
+            make_tool_def("get_weather", "city", true),
+            make_tool_def("get_time", "tz", false),
+        ];
+        let tok_env = ByteTokEnv::build_tok_env();
+        let factory = ParserFactory::new_simple(&tok_env)
+            .unwrap_or_else(|e| panic!("ParserFactory::new_simple failed: {e}"));
+
+        let single_plan = StructuredGrammarPlan::from_tool_choice_with_parallel(
+            Some(ToolChoiceConstraint::Required),
+            &tools,
+            None,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("expected single tool plan"));
+
+        let parallel_plan = StructuredGrammarPlan::from_tool_choice_with_parallel(
+            Some(ToolChoiceConstraint::Required),
+            &tools,
+            None,
+            true,
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("expected parallel tool plan"));
+
+        let one_call = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"NYC\"}}</tool_call>";
+        let two_calls = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"NYC\"}}</tool_call>\n<tool_call>{\"name\":\"get_time\",\"arguments\":{\"tz\":\"UTC\"}}</tool_call>";
+
+        assert!(accepts_text(&factory, &single_plan, one_call));
+        assert!(!accepts_text(&factory, &single_plan, two_calls));
+        assert!(accepts_text(&factory, &parallel_plan, one_call));
+        assert!(accepts_text(&factory, &parallel_plan, two_calls));
     }
 }

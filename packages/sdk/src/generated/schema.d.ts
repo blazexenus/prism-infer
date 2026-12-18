@@ -267,7 +267,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** HTTP handler for `GET /v1/batches`. */
+        get: operations["handle_list_batches"];
         put?: never;
         post: operations["handle_create_batch"];
         delete?: never;
@@ -347,9 +348,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** HTTP handler for `GET /v1/files`. */
+        get: operations["handle_list_files"];
         put?: never;
-        /** HTTP handler for `POST /v1/files` (accepts `multipart/form-data`, JSON, or raw JSONL). */
+        /** HTTP handler for `POST /v1/files` (accepts streaming `multipart/form-data`, bounded JSON, or raw JSONL). */
         post: operations["handle_upload_file"];
         delete?: never;
         options?: never;
@@ -367,7 +369,8 @@ export interface paths {
         get: operations["handle_get_file"];
         put?: never;
         post?: never;
-        delete?: never;
+        /** HTTP handler for `DELETE /v1/files/{id}`. */
+        delete: operations["handle_delete_file"];
         options?: never;
         head?: never;
         patch?: never;
@@ -462,12 +465,21 @@ export interface components {
          * @enum {string}
          */
         AccelBackend: "auto" | "metal" | "cuda" | "rocm" | "cann" | "vulkan" | "cpu";
+        AnthropicCacheControl: {
+            ttl?: string | null;
+            type: string;
+        };
         AnthropicContentBlockIn: {
+            cache_control?: components["schemas"]["AnthropicCacheControl"] | null;
             content?: unknown;
+            id?: string | null;
             input?: unknown;
             name?: string | null;
+            signature?: string | null;
             source?: components["schemas"]["AnthropicImageSource"] | null;
             text?: string | null;
+            thinking?: string | null;
+            tool_use_id?: string | null;
             type?: string;
         };
         AnthropicContentBlockOut: {
@@ -475,6 +487,7 @@ export interface components {
             /** @enum {string} */
             type: "text";
         } | {
+            signature: string;
             thinking: string;
             /** @enum {string} */
             type: "thinking";
@@ -484,6 +497,14 @@ export interface components {
             name: string;
             /** @enum {string} */
             type: "tool_use";
+        };
+        AnthropicErrorBody: {
+            message: string;
+            type: string;
+        };
+        AnthropicErrorEnvelope: {
+            error: components["schemas"]["AnthropicErrorBody"];
+            type: string;
         };
         AnthropicImageSource: {
             data?: string;
@@ -563,11 +584,14 @@ export interface components {
         /** @enum {string} */
         AnthropicToolChoiceString: "auto" | "any" | "none" | "required";
         AnthropicToolDef: {
+            cache_control?: components["schemas"]["AnthropicCacheControl"] | null;
             description?: string | null;
             input_schema?: unknown;
             name: string;
         };
         AnthropicUsage: {
+            cache_creation_input_tokens: number;
+            cache_read_input_tokens: number;
             input_tokens: number;
             output_tokens: number;
         };
@@ -606,6 +630,11 @@ export interface components {
          * @enum {string}
          */
         BackendAvailabilityStatusDto: "available" | "standby" | "unavailable" | "not_bundled" | "not_applicable";
+        /** @description Response payload for `GET /v1/batches`. */
+        BatchListResponse: {
+            data: components["schemas"]["BatchObject"][];
+            object: string;
+        };
         /** @description OpenAI `/v1/batches` job metadata object. */
         BatchObject: {
             /** Format: int64 */
@@ -647,22 +676,35 @@ export interface components {
         ChatChoice: {
             finish_reason: string;
             index: number;
+            logprobs?: components["schemas"]["ChatChoiceLogprobs"] | null;
             message: components["schemas"]["ChatAssistantMessage"];
+        };
+        /** @description Log-probabilities container attached to [`ChatChoice`] when `logprobs=true`. */
+        ChatChoiceLogprobs: {
+            content: components["schemas"]["ChatTokenLogprob"][];
         };
         /** @description Request body for `POST /v1/chat/completions`. */
         ChatCompletionRequest: {
             enable_thinking?: boolean | null;
             /** Format: float */
             frequency_penalty?: number | null;
+            logit_bias?: {
+                [key: string]: number;
+            } | null;
+            logprobs?: boolean | null;
             max_tokens?: number | null;
             messages: components["schemas"]["ChatMessageDto"][];
             /** Format: float */
             min_p?: number | null;
             model: string;
+            parallel_tool_calls?: boolean | null;
             prediction?: {
                 content: components["schemas"]["PredictionContent"];
                 type: components["schemas"]["PredictionType"];
             } | null;
+            /** Format: float */
+            presence_penalty?: number | null;
+            prompt_cache_key?: string | null;
             reasoning_effort?: string | null;
             /** Format: float */
             repetition_penalty?: number | null;
@@ -677,6 +719,8 @@ export interface components {
             tool_choice?: (components["schemas"]["ToolChoiceMode"] | components["schemas"]["ChatToolChoiceNamedFunction"] | components["schemas"]["ResponsesToolChoiceNamedFunction"]) | null;
             tools?: unknown[];
             top_k?: number | null;
+            /** Format: int32 */
+            top_logprobs?: number | null;
             /** Format: float */
             top_p?: number | null;
         };
@@ -701,13 +745,30 @@ export interface components {
         ChatMessageDto: {
             content?: components["schemas"]["ChatContentDto"];
             name?: string | null;
+            reasoning_content?: string | null;
             role: string;
+            tool_call_id?: string | null;
             tool_calls?: unknown[];
+        };
+        /** @description Per-token log-probability record inside [`ChatChoiceLogprobs`]. */
+        ChatTokenLogprob: {
+            bytes?: number[] | null;
+            /** Format: float */
+            logprob: number;
+            token: string;
+            top_logprobs: components["schemas"]["ChatTopLogprob"][];
         };
         /** @description Chat Completions named function selector (`{"type":"function","function":{"name":"..."}}`). */
         ChatToolChoiceNamedFunction: {
             function: components["schemas"]["ToolChoiceFunctionTarget"];
             type: components["schemas"]["ToolChoiceFunctionType"];
+        };
+        /** @description Top-k candidate token log-probability entry inside [`ChatTokenLogprob`]. */
+        ChatTopLogprob: {
+            bytes?: number[] | null;
+            /** Format: float */
+            logprob: number;
+            token: string;
         };
         /** @description Request queue & slot accounting snapshot. */
         ConcurrencySnapshot: {
@@ -801,13 +862,14 @@ export interface components {
         EmbeddingInput: string | string[];
         /** @description Single embedding vector item inside [`EmbeddingResponse`]. */
         EmbeddingItem: {
-            embedding: number[];
+            embedding: components["schemas"]["EmbeddingVectorDto"];
             index: number;
             object: string;
         };
         /** @description Request body for `POST /v1/embeddings`. */
         EmbeddingRequest: {
             dimensions?: number | null;
+            encoding_format?: string | null;
             input: components["schemas"]["EmbeddingInput"];
             model: string;
         };
@@ -823,6 +885,8 @@ export interface components {
             prompt_tokens: number;
             total_tokens: number;
         };
+        /** @description Embedding vector payload serialized as float array or IEEE-754 LE base64 string. */
+        EmbeddingVectorDto: number[] | string;
         /**
          * @description Strongly typed multi-model pool runtime status.
          * @enum {string}
@@ -852,6 +916,17 @@ export interface components {
             model_type: string;
             num_layers: number;
             op_count: number;
+        };
+        /** @description Response payload for `DELETE /v1/files/{id}`. */
+        FileDeletedResponse: {
+            deleted: boolean;
+            id: string;
+            object: string;
+        };
+        /** @description Response payload for `GET /v1/files`. */
+        FileListResponse: {
+            data: components["schemas"]["FileObject"][];
+            object: string;
         };
         /** @description OpenAI `/v1/files` response metadata object. */
         FileObject: {
@@ -1000,6 +1075,7 @@ export interface components {
             placement_tier: components["schemas"]["PlacementTier"];
             quant_scheme?: string | null;
             runtime_status: components["schemas"]["EngineRuntimeStatus"];
+            task?: components["schemas"]["ModelTaskKind"] | null;
             weight_fingerprint?: string | null;
         };
         /**
@@ -1143,11 +1219,16 @@ export interface components {
         RerankDocumentInput: string | {
             text: string;
         };
+        /** @description Optional document text attached to [`RerankResultItem`] when `return_documents=true`. */
+        RerankDocumentText: {
+            text: string;
+        };
         /** @description Request body for `POST /v1/rerank`. */
         RerankRequest: {
             documents: components["schemas"]["RerankDocumentInput"][];
             model: string;
             query: string;
+            return_documents?: boolean | null;
             top_n?: number | null;
         };
         /** @description Response payload for `POST /v1/rerank`. */
@@ -1158,6 +1239,7 @@ export interface components {
         };
         /** @description Single scored document inside [`RerankResponse`]. */
         RerankResultItem: {
+            document?: components["schemas"]["RerankDocumentText"] | null;
             index: number;
             /** Format: float */
             relevance_score: number;
@@ -1174,7 +1256,10 @@ export interface components {
         };
         /** @description OpenAPI schema mirror of `prism_engine::frontend::ResponseFormatDto`. */
         ResponseFormatSchemaDto: {
+            gbnf?: string | null;
             json_schema?: components["schemas"]["JsonSchemaSpecSchemaDto"] | null;
+            lark?: string | null;
+            regex?: string | null;
             type: string;
         };
         /** @description Request body for `POST /v1/responses`. */
@@ -1187,6 +1272,8 @@ export interface components {
             /** Format: float */
             min_p?: number | null;
             model: string;
+            parallel_tool_calls?: boolean | null;
+            prompt_cache_key?: string | null;
             reasoning?: components["schemas"]["ResponsesReasoningDto"] | null;
             /** Format: float */
             repetition_penalty?: number | null;
@@ -1216,6 +1303,10 @@ export interface components {
             usage: components["schemas"]["ResponsesUsageStats"];
         };
         ResponsesInputDto: string | components["schemas"]["ChatMessageDto"][];
+        /** @description Input token cache breakdown inside [`ResponsesUsageStats`]. */
+        ResponsesInputTokensDetails: {
+            cached_tokens: number;
+        };
         ResponsesOutputContent: {
             text: string;
             type: string;
@@ -1242,6 +1333,10 @@ export interface components {
             /** @enum {string} */
             type: "function_call";
         };
+        /** @description Output token reasoning breakdown inside [`ResponsesUsageStats`]. */
+        ResponsesOutputTokensDetails: {
+            reasoning_tokens: number;
+        };
         ResponsesReasoningDto: {
             effort?: string | null;
         };
@@ -1259,7 +1354,9 @@ export interface components {
         };
         ResponsesUsageStats: {
             input_tokens: number;
+            input_tokens_details?: components["schemas"]["ResponsesInputTokensDetails"] | null;
             output_tokens: number;
+            output_tokens_details?: components["schemas"]["ResponsesOutputTokensDetails"] | null;
             total_tokens: number;
         };
         /** @description Request body for `POST /admin/v1/studio/scan-models`. */
@@ -2249,6 +2346,44 @@ export interface operations {
             };
         };
     };
+    handle_list_batches: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List of local JSONL batch jobs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchListResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Batch directory not configured */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
     handle_create_batch: {
         parameters: {
             query?: never;
@@ -2484,6 +2619,44 @@ export interface operations {
             };
         };
     };
+    handle_list_files: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List of uploaded and batch output files */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileListResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Batch directory not configured */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
     handle_upload_file: {
         parameters: {
             query?: never;
@@ -2534,6 +2707,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
+            /** @description Upload payload exceeds limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
             /** @description Batch directory not configured */
             501: {
                 headers: {
@@ -2564,6 +2746,47 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["FileObject"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description File not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    handle_delete_file: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description File identifier to delete */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted file confirmation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileDeletedResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -2655,7 +2878,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                    "application/json": components["schemas"]["AnthropicErrorEnvelope"];
                 };
             };
             /** @description Unauthorized */
@@ -2664,7 +2887,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                    "application/json": components["schemas"]["AnthropicErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnthropicErrorEnvelope"];
                 };
             };
             /** @description Model not found */
@@ -2673,7 +2905,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                    "application/json": components["schemas"]["AnthropicErrorEnvelope"];
                 };
             };
             /** @description Rate limit or queue capacity exceeded */
@@ -2682,7 +2914,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                    "application/json": components["schemas"]["AnthropicErrorEnvelope"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnthropicErrorEnvelope"];
                 };
             };
             /** @description Service or device unavailable */
@@ -2691,7 +2932,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                    "application/json": components["schemas"]["AnthropicErrorEnvelope"];
                 };
             };
         };

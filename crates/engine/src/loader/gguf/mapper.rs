@@ -331,7 +331,7 @@ pub(crate) fn hf_to_gguf_candidates(hf_name: &str) -> Vec<String> {
             "linear_attn.dt_bias" => &["ssm_dt.bias"],
             "linear_attn.norm.weight" => &["ssm_norm.weight"],
             // Qwen4 qwen4exp Hyper-Connections, QSA Indexer, and PLE
-            "attn_hyper_connection.hc_norm.weight" => &["attn_hc_norm.weight"],
+            "attn_hyper_connection.hc_norm.weight" => &["attn_hc_norm.weight", "attn_hc_norm"],
             "attn_hyper_connection.input_mix_weight_down.weight" => {
                 &["attn_hc_down.weight", "attn_hc_down"]
             }
@@ -341,42 +341,100 @@ pub(crate) fn hf_to_gguf_candidates(hf_name: &str) -> Vec<String> {
             "attn_hyper_connection.block_inject_weight.weight" => {
                 &["attn_hc_inject.weight", "attn_hc_inject"]
             }
-            "mlp_hyper_connection.hc_norm.weight" => &["mlp_hc_norm.weight", "ffn_hc_norm.weight"],
-            "mlp_hyper_connection.input_mix_weight_down.weight" => {
-                &["mlp_hc_down.weight", "mlp_hc_down", "ffn_hc_down.weight"]
+            "mlp_hyper_connection.hc_norm.weight" => {
+                &["mlp_hc_norm.weight", "mlp_hc_norm", "ffn_hc_norm.weight", "ffn_hc_norm"]
             }
-            "mlp_hyper_connection.input_mix_weight_up.weight" => {
-                &["mlp_hc_up.weight", "mlp_hc_up", "ffn_hc_up.weight"]
-            }
-            "mlp_hyper_connection.block_inject_weight.weight" => {
-                &["mlp_hc_inject.weight", "mlp_hc_inject", "ffn_hc_inject.weight"]
-            }
+            "mlp_hyper_connection.input_mix_weight_down.weight" => &[
+                "mlp_hc_down.weight",
+                "mlp_hc_down",
+                "ffn_hc_down.weight",
+                "ffn_hc_down",
+            ],
+            "mlp_hyper_connection.input_mix_weight_up.weight" => &[
+                "mlp_hc_up.weight",
+                "mlp_hc_up",
+                "ffn_hc_up.weight",
+                "ffn_hc_up",
+            ],
+            "mlp_hyper_connection.block_inject_weight.weight" => &[
+                "mlp_hc_inject.weight",
+                "mlp_hc_inject",
+                "ffn_hc_inject.weight",
+                "ffn_hc_inject",
+            ],
             "self_attn.indexer.q_proj.weight"
             | "indexer.q_proj.weight"
-            | "linear_attn.indexer.q_proj.weight" => &["indexer.q_proj.weight"],
+            | "linear_attn.indexer.q_proj.weight"
+            | "self_attn.indexer.q_proj"
+            | "indexer.q_proj"
+            | "linear_attn.indexer.q_proj" => &["indexer.q_proj.weight", "indexer.q_proj"],
             "self_attn.indexer.k_proj.weight"
             | "indexer.k_proj.weight"
-            | "linear_attn.indexer.k_proj.weight" => &["indexer.k_proj.weight"],
+            | "linear_attn.indexer.k_proj.weight"
+            | "self_attn.indexer.k_proj"
+            | "indexer.k_proj"
+            | "linear_attn.indexer.k_proj" => &["indexer.k_proj.weight", "indexer.k_proj"],
             "self_attn.indexer.q_norm.weight"
             | "indexer.q_norm.weight"
-            | "linear_attn.indexer.q_norm.weight" => &["indexer.q_norm.weight"],
+            | "linear_attn.indexer.q_norm.weight"
+            | "self_attn.indexer.q_norm"
+            | "indexer.q_norm"
+            | "linear_attn.indexer.q_norm" => &["indexer.q_norm.weight", "indexer.q_norm"],
             "self_attn.indexer.k_norm.weight"
             | "indexer.k_norm.weight"
-            | "linear_attn.indexer.k_norm.weight" => &["indexer.k_norm.weight"],
+            | "linear_attn.indexer.k_norm.weight"
+            | "self_attn.indexer.k_norm"
+            | "indexer.k_norm"
+            | "linear_attn.indexer.k_norm" => &["indexer.k_norm.weight", "indexer.k_norm"],
             "self_attn.indexer.k_norm.bias"
             | "indexer.k_norm.bias"
             | "linear_attn.indexer.k_norm.bias" => &["indexer.k_norm.bias"],
             "self_attn.indexer.weights_proj.weight"
             | "indexer.weights_proj.weight"
-            | "linear_attn.indexer.weights_proj.weight" => &["indexer.weights_proj.weight"],
-            "self_attn.indexer.wq_b.weight" | "indexer.wq_b.weight" => &["indexer.wq_b.weight"],
-            "self_attn.indexer.wk.weight" | "indexer.wk.weight" => &["indexer.wk.weight"],
-            "ple.key_proj.weight" => &["ple.key_proj.weight", "ple_key.weight"],
-            "ple.value_proj.weight" => &["ple.value_proj.weight", "ple_value.weight"],
-            "ple.norm_key.weight" => &["ple.norm_key.weight", "ple_key_norm.weight"],
-            "ple.norm_query.weight" => &["ple.norm_query.weight", "ple_query_norm.weight"],
-            "ple.norm_conv.weight" => &["ple.norm_conv.weight", "ple_conv_norm.weight"],
-            "ple.conv1d.weight" => &["ple.conv1d.weight", "ple_conv1d.weight"],
+            | "linear_attn.indexer.weights_proj.weight"
+            | "self_attn.indexer.weights_proj"
+            | "indexer.weights_proj"
+            | "linear_attn.indexer.weights_proj" => {
+                &["indexer.weights_proj.weight", "indexer.weights_proj"]
+            }
+            "self_attn.indexer.wq_b.weight"
+            | "indexer.wq_b.weight"
+            | "self_attn.indexer.wq_b"
+            | "indexer.wq_b" => &["indexer.wq_b.weight", "indexer.wq_b"],
+            "self_attn.indexer.wk.weight"
+            | "indexer.wk.weight"
+            | "self_attn.indexer.wk"
+            | "indexer.wk" => &["indexer.wk.weight", "indexer.wk"],
+            "ple.key_proj.weight" | "ple.key_proj" => {
+                &["ple.key_proj.weight", "ple.key_proj", "ple_key.weight", "ple_key"]
+            }
+            "ple.value_proj.weight" | "ple.value_proj" => {
+                &["ple.value_proj.weight", "ple.value_proj", "ple_value.weight", "ple_value"]
+            }
+            "ple.norm_key.weight" | "ple.norm_key" => &[
+                "ple.norm_key.weight",
+                "ple.norm_key",
+                "ple_key_norm.weight",
+                "ple_key_norm",
+            ],
+            "ple.norm_query.weight" | "ple.norm_query" => &[
+                "ple.norm_query.weight",
+                "ple.norm_query",
+                "ple_query_norm.weight",
+                "ple_query_norm",
+            ],
+            "ple.norm_conv.weight" | "ple.norm_conv" => &[
+                "ple.norm_conv.weight",
+                "ple.norm_conv",
+                "ple_conv_norm.weight",
+                "ple_conv_norm",
+            ],
+            "ple.conv1d.weight" | "ple.conv1d" => &[
+                "ple.conv1d.weight",
+                "ple.conv1d",
+                "ple_conv1d.weight",
+                "ple_conv1d",
+            ],
             // Mamba-2 SSM (`mixer.*` / `mamba.*`)
             "mixer.in_proj.weight" | "mamba.in_proj.weight" => &["ssm_in.weight"],
             "mixer.in_proj.bias" | "mamba.in_proj.bias" => &["ssm_in.bias"],
@@ -393,6 +451,13 @@ pub(crate) fn hf_to_gguf_candidates(hf_name: &str) -> Vec<String> {
         };
         for cand in mapped {
             out.push(format!("blk.{idx_str}.{cand}"));
+        }
+        if let Some(sub) = suffix
+            .strip_prefix("ple.ple_embedding.")
+            .or_else(|| suffix.strip_prefix("ple_embedding."))
+        {
+            out.push(format!("blk.{idx_str}.ple.ple_embedding.{sub}"));
+            out.push(format!("blk.{idx_str}.ple_embedding.{sub}"));
         }
     }
 
@@ -440,6 +505,12 @@ pub(crate) fn gguf_to_hf_canonical(gguf_name: &str) -> String {
             }
             _ => {}
         }
+        if let Some(sub) = suffix
+            .strip_prefix("ple.ple_embedding.")
+            .or_else(|| suffix.strip_prefix("ple_embedding."))
+        {
+            return format!("model.layers.{idx_str}.ple.ple_embedding.{sub}");
+        }
         let hf_suffix = match suffix {
             "attn_norm.weight" => Some("input_layernorm.weight"),
             "attn_qkv.weight" => Some("self_attn.qkv_proj.weight"),
@@ -465,7 +536,7 @@ pub(crate) fn gguf_to_hf_canonical(gguf_name: &str) -> String {
             "attn_q_a_norm.weight" => Some("self_attn.q_a_layernorm.weight"),
             "attn_kv_a_norm.weight" => Some("self_attn.kv_a_layernorm.weight"),
             "attn_sinks.weight" | "attn_sinks" => Some("self_attn.sinks"),
-            "attn_hc_norm.weight" => Some("attn_hyper_connection.hc_norm.weight"),
+            "attn_hc_norm.weight" | "attn_hc_norm" => Some("attn_hyper_connection.hc_norm.weight"),
             "attn_hc_down.weight" | "attn_hc_down" => {
                 Some("attn_hyper_connection.input_mix_weight_down.weight")
             }
@@ -475,32 +546,48 @@ pub(crate) fn gguf_to_hf_canonical(gguf_name: &str) -> String {
             "attn_hc_inject.weight" | "attn_hc_inject" => {
                 Some("attn_hyper_connection.block_inject_weight.weight")
             }
-            "mlp_hc_norm.weight" | "ffn_hc_norm.weight" => {
+            "mlp_hc_norm.weight" | "mlp_hc_norm" | "ffn_hc_norm.weight" | "ffn_hc_norm" => {
                 Some("mlp_hyper_connection.hc_norm.weight")
             }
-            "mlp_hc_down.weight" | "mlp_hc_down" | "ffn_hc_down.weight" => {
+            "mlp_hc_down.weight" | "mlp_hc_down" | "ffn_hc_down.weight" | "ffn_hc_down" => {
                 Some("mlp_hyper_connection.input_mix_weight_down.weight")
             }
-            "mlp_hc_up.weight" | "mlp_hc_up" | "ffn_hc_up.weight" => {
+            "mlp_hc_up.weight" | "mlp_hc_up" | "ffn_hc_up.weight" | "ffn_hc_up" => {
                 Some("mlp_hyper_connection.input_mix_weight_up.weight")
             }
-            "mlp_hc_inject.weight" | "mlp_hc_inject" | "ffn_hc_inject.weight" => {
-                Some("mlp_hyper_connection.block_inject_weight.weight")
-            }
-            "indexer.q_proj.weight" => Some("self_attn.indexer.q_proj.weight"),
-            "indexer.k_proj.weight" => Some("self_attn.indexer.k_proj.weight"),
-            "indexer.q_norm.weight" => Some("self_attn.indexer.q_norm.weight"),
-            "indexer.k_norm.weight" => Some("self_attn.indexer.k_norm.weight"),
+            "mlp_hc_inject.weight"
+            | "mlp_hc_inject"
+            | "ffn_hc_inject.weight"
+            | "ffn_hc_inject" => Some("mlp_hyper_connection.block_inject_weight.weight"),
+            "indexer.q_proj.weight" | "indexer.q_proj" => Some("self_attn.indexer.q_proj.weight"),
+            "indexer.k_proj.weight" | "indexer.k_proj" => Some("self_attn.indexer.k_proj.weight"),
+            "indexer.q_norm.weight" | "indexer.q_norm" => Some("self_attn.indexer.q_norm.weight"),
+            "indexer.k_norm.weight" | "indexer.k_norm" => Some("self_attn.indexer.k_norm.weight"),
             "indexer.k_norm.bias" => Some("self_attn.indexer.k_norm.bias"),
-            "indexer.weights_proj.weight" => Some("self_attn.indexer.weights_proj.weight"),
-            "indexer.wq_b.weight" => Some("self_attn.indexer.wq_b.weight"),
-            "indexer.wk.weight" => Some("self_attn.indexer.wk.weight"),
-            "ple_key.weight" => Some("ple.key_proj.weight"),
-            "ple_value.weight" => Some("ple.value_proj.weight"),
-            "ple_key_norm.weight" => Some("ple.norm_key.weight"),
-            "ple_query_norm.weight" => Some("ple.norm_query.weight"),
-            "ple_conv_norm.weight" => Some("ple.norm_conv.weight"),
-            "ple_conv1d.weight" => Some("ple.conv1d.weight"),
+            "indexer.weights_proj.weight" | "indexer.weights_proj" => {
+                Some("self_attn.indexer.weights_proj.weight")
+            }
+            "indexer.wq_b.weight" | "indexer.wq_b" => Some("self_attn.indexer.wq_b.weight"),
+            "indexer.wk.weight" | "indexer.wk" => Some("self_attn.indexer.wk.weight"),
+            "ple.key_proj.weight" | "ple.key_proj" | "ple_key.weight" | "ple_key" => {
+                Some("ple.key_proj.weight")
+            }
+            "ple.value_proj.weight" | "ple.value_proj" | "ple_value.weight" | "ple_value" => {
+                Some("ple.value_proj.weight")
+            }
+            "ple.norm_key.weight" | "ple.norm_key" | "ple_key_norm.weight" | "ple_key_norm" => {
+                Some("ple.norm_key.weight")
+            }
+            "ple.norm_query.weight"
+            | "ple.norm_query"
+            | "ple_query_norm.weight"
+            | "ple_query_norm" => Some("ple.norm_query.weight"),
+            "ple.norm_conv.weight" | "ple.norm_conv" | "ple_conv_norm.weight" | "ple_conv_norm" => {
+                Some("ple.norm_conv.weight")
+            }
+            "ple.conv1d.weight" | "ple.conv1d" | "ple_conv1d.weight" | "ple_conv1d" => {
+                Some("ple.conv1d.weight")
+            }
             "ssm_in.weight" => Some("mixer.in_proj.weight"),
             "ssm_in.bias" => Some("mixer.in_proj.bias"),
             "ssm_conv1d.weight" => Some("mixer.conv1d.weight"),
@@ -715,6 +802,37 @@ mod tests {
             assert!(
                 hf_to_gguf_candidates(hf).contains(&gguf.to_owned()),
                 "expected '{hf}' to map to '{gguf}'"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_ple_and_suffixless_hc_indexer_map_bidirectionally() {
+        for (gguf, hf) in [
+            ("blk.1.ple.key_proj.weight", "model.layers.1.ple.key_proj.weight"),
+            ("blk.1.ple_key.weight", "model.layers.1.ple.key_proj.weight"),
+            ("blk.1.ple_key", "model.layers.1.ple.key_proj.weight"),
+            ("blk.1.ple_value.weight", "model.layers.1.ple.value_proj.weight"),
+            ("blk.1.ple_key_norm", "model.layers.1.ple.norm_key.weight"),
+            ("blk.1.ple_query_norm.weight", "model.layers.1.ple.norm_query.weight"),
+            ("blk.1.ple_conv_norm", "model.layers.1.ple.norm_conv.weight"),
+            ("blk.1.ple_conv1d.weight", "model.layers.1.ple.conv1d.weight"),
+            (
+                "blk.1.ple.ple_embedding.ngram_embedding.weight",
+                "model.layers.1.ple.ple_embedding.ngram_embedding.weight",
+            ),
+            (
+                "blk.1.ple_embedding.layer_multipliers",
+                "model.layers.1.ple.ple_embedding.layer_multipliers",
+            ),
+            ("blk.2.attn_hc_norm", "model.layers.2.attn_hyper_connection.hc_norm.weight"),
+            ("blk.2.ffn_hc_norm", "model.layers.2.mlp_hyper_connection.hc_norm.weight"),
+            ("blk.4.indexer.q_proj", "model.layers.4.self_attn.indexer.q_proj.weight"),
+        ] {
+            assert_eq!(gguf_to_hf_canonical(gguf), hf);
+            assert!(
+                hf_to_gguf_candidates(hf).contains(&gguf.to_owned()),
+                "expected '{hf}' candidates to contain '{gguf}'"
             );
         }
     }

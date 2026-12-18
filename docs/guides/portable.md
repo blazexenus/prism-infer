@@ -56,7 +56,7 @@ curl -fsS http://127.0.0.1:18100/v1/chat/completions \
 
 升级时请解压到新目录，先用包内默认配置试跑再迁移自定义配置，并保留上个版本目录以便回退，不要混用不同版本的插件。
 
-服务默认监听回环地址。端口冲突时修改 `engine.toml` 的 `server.listen` 并同步调整访问地址；当前守护进程只监听 TCP，非空 `server.uds_path` 会被拒绝。需要预设模型时参考包内 `engine.example.toml`，用 `[[models]]` 替换空的 `models = []`。
+服务默认监听回环地址。端口冲突时修改 `engine.toml` 的 `server.listen` 并同步调整访问地址；Unix（macOS/Linux）支持通过 `server.uds_path` 监听 Unix Domain Socket，Windows 仅支持 TCP（非空 `server.uds_path` 会被拒绝）。需要预设模型时参考包内 `engine.example.toml`，用 `[[models]]` 替换空的 `models = []`。
 
 ## 3. 模型基线与配置要点
 
@@ -72,21 +72,21 @@ curl -fsS http://127.0.0.1:18100/v1/chat/completions \
 - 普通与流式对话均支持 `enable_thinking`，显式布尔值优先于 `reasoning_effort`，`none` 表示关闭思考。开启思考时，较小的 `max_tokens` 预算可能全部用于 `reasoning_content`（需模型模板支持）。
 - `residency = "on_demand"` 启动时只登记模型，首个请求触发加载。设置 `idle_unload_secs` 后，后台确认无在途请求才开始空闲计时；未设置时不自动卸载。
 - `mtp_steps = "auto"` 上限为 3，`"0"` 关闭，`"1"` 至 `"7"` 指定草稿上限；实际是否生效取决于模型与后端，分页卸载路径不启用。
-- 聊天默认不跨请求复用匿名前缀。需要复用时由调用方为同一缓存域传入稳定的 `x-prism-cache-salt`，通过 `usage.prompt_tokens_details.cached_tokens` 核对命中。多槽位前缀切换仍为单序列 GPU 解码；压力回收覆盖可释放的 KV 余量及空闲槽位，活跃序列整体换出和重算待后续实现。
+- 前缀缓存默认隔离策略由 `[cache].default_salt_policy` 控制（默认 `loopback_shared` 在回环监听下共享本地前缀，可选 `api_key_scoped` 按 API Key `scope` 共享，或 `request_local` 强制逐请求隔离且不写入 `ExactCache`）。无鉴权的非回环监听会自动隔离匿名请求；调用方也可显式传入 `x-prism-cache-salt`、`prompt_cache_key` 或 Anthropic `cache_control` 指定复用域，而高密硬锁 `X-Prism-No-Disk-Cache=true` 在未显式传入 `x-prism-cache-salt` 时会强制落入 `request_local` 隔离。可通过 `usage.prompt_tokens_details.cached_tokens` 核对命中。多槽位前缀切换仍为单序列 GPU 解码；压力回收覆盖可释放的 KV 余量及空闲槽位，活跃序列整体换出和重算待后续实现。
 
 ## 4. 维护者复测
 
-在源码根目录运行（需要 Python `3.11+`），参数指向解压后的 CLI 目录。脚本会校验 `engine.toml` 并执行 `prism --json doctor`，随后启动临时本地服务核对 Studio 资源、鉴权边界与实际后端；传入 `--model` 时会检验普通与流式短答及结束标记，预热 1 次后计时 3 次（要求无缓存命中且生成 32 个 token，记录客户端整次请求耗时，包含预填充与网络开销）。对比结果前请确认模型文件、后端、思考模式、输入 token 数和输出摘要一致：
+在源码根目录运行（内置纯 Rust `cargo xtask`，无需 Python），参数指向解压后的 CLI 目录。命令会校验 `engine.toml` 并执行 `prism --json doctor`，随后启动临时本地服务核对 Studio 资源、鉴权边界与实际后端；传入 `--model` 时会检验普通与流式短答及结束标记，先验证默认前缀缓存复用再注入唯一 `X-Prism-Cache-Salt` 预热 1 次并冷跑计时 3 次（要求无缓存命中且生成 32 个 token，记录客户端整次请求耗时，包含预填充与网络开销）。对比结果前请确认模型文件、后端、思考模式、输入 token 数和输出摘要一致：
 
 ```sh
-python3 scripts/verify_release.py "$PACKAGE"
-python3 scripts/verify_release.py "$PACKAGE" --model "$GGUF" --backend metal
-python3 scripts/verify_release.py "$PACKAGE" --model "$GGUF" --backend cpu --thinking --runs 5
+cargo xtask verify-release "$PACKAGE" --allow-no-model
+cargo xtask verify-release "$PACKAGE" --model "$GGUF" --backend metal
+cargo xtask verify-release "$PACKAGE" --model "$GGUF" --backend cpu --thinking --runs 5
 ```
 
 ## 5. 生成发行候选包
 
-[Release Packages 工作流](../../.github/workflows/release.yml) 可手动运行或由匹配 `VERSION` 的 `v` 标签触发。各平台会基于锁文件同时构建 **CLI 压缩包（`prism-infer-cli-*`）** 与 **GUI 原生安装包（`prism-infer-gui-*`）**，对 CLI 包试跑空配置验收（`verify_release.py --allow-no-model`），并上传产物与 `.sha256`（Linux x64 任务同时生成同版源码归档）。
+[Release Packages 工作流](../../.github/workflows/release.yml) 可手动运行或由匹配 `VERSION` 的 `v` 标签触发。各平台会基于锁文件同时构建 **CLI 压缩包（`prism-infer-cli-*`）** 与 **GUI 原生安装包（`prism-infer-gui-*`）**，对 CLI 包试跑空配置验收（`cargo xtask verify-release ... --allow-no-model`），并将 `prism` / `prism.exe` Sidecar 与对应 HAL 插件一同打入 GUI 资源目录，最后上传产物与 `.sha256`（Linux x64 任务同时生成同版源码归档）。
 
 本地打包命令示例（以 `macos-arm64` 为例）：
 
@@ -96,12 +96,16 @@ pnpm --filter @prism-infer/web build
 
 # 1. 构建并打包 CLI（含内嵌 Web Studio）
 cargo build --locked --release -p prism-server --bin prism --features embed-web-ui
-python3 scripts/collect_notices.py
-python3 scripts/package_release.py macos-arm64 --mode cli --binary target/release/prism
+cargo xtask collect-notices
+cargo xtask package-release macos-arm64 --mode cli --binary target/release/prism
 
-# 2. 构建并收集 GUI 原生安装包（Tauri 2.x）
-(cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --ci --features desktop-shell --bundles dmg --config '{"build":{"beforeBuildCommand":""}}')
-python3 scripts/package_release.py macos-arm64 --mode gui --bundle-dir target/release/bundle
+# 2. 暂存 Sidecar 并构建收集 GUI 原生安装包（Tauri 2.x）
+mkdir -p target/gui-stage/sidecar
+cp target/release/prism target/gui-stage/sidecar/prism
+chmod +x target/gui-stage/sidecar/prism
+cargo xtask write-tauri-gui-config --sidecar "../../target/gui-stage/sidecar/prism"
+(cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --ci --features desktop-shell --bundles dmg --config ../../target/tauri-gui-config.json)
+cargo xtask package-release macos-arm64 --mode gui --bundle-dir target/release/bundle
 ```
 
-其他平台将平台名替换为 `windows-x64`、`linux-x64` 或 `linux-arm64`（Windows CLI 主程序带 `.exe`）。打包前将匹配的插件放在 `target/hal`：`package_release.py --mode cli` 会将同目录存在的 `cuda13`、`cuda12`、legacy `cuda` 与 `vulkan` 插件打入 CLI 压缩包；Tauri GUI 构建通过 `bundle.resources` 将匹配插件一并打入 `hal/` 资源目录。Windows x64 可在开发者命令提示符运行 `scripts\build-windows-hal.cmd cuda`（或显式传入 `cuda13` / `cuda12` / `cuda-legacy`）构建 Vulkan 与 `sm_75`..`sm_120` CUDA 插件；Linux 构建见 [HAL 动态插件指南](hal-plugins.md)。交付前复核第三方许可、源码对应关系、平台签名和驱动兼容范围。
+其他平台将平台名替换为 `windows-x64`、`linux-x64` 或 `linux-arm64`（Windows CLI 与 Sidecar 主程序带 `.exe`）。打包前将匹配的插件放在 `target/hal`：`cargo xtask package-release ... --mode cli` 会将同目录存在的 `cuda13`、`cuda12`、legacy `cuda` 与 `vulkan` 插件打入 CLI 压缩包；`apps/desktop/tauri.conf.json` 默认不包含平台特定的 `bundle.resources`，本地或 CI 打包 GUI 时需通过 `cargo xtask write-tauri-gui-config`（传入 `--sidecar` 与平台对应的 `--hal-glob`）生成 `target/tauri-gui-config.json`，将 Sidecar 注入 `sidecar/` 并将匹配平台的 HAL 插件注入 `hal/` 资源目录。Windows x64 可在开发者命令提示符运行 `scripts\build-windows-hal.cmd cuda`（或显式传入 `cuda13` / `cuda12` / `cuda-legacy`）构建 Vulkan 与 `sm_75`..`sm_120a` CUDA 插件；Linux 构建见 [HAL 动态插件指南](hal-plugins.md)。交付前复核第三方许可、源码对应关系、平台签名和驱动兼容范围。

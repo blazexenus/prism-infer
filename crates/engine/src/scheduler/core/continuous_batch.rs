@@ -238,6 +238,35 @@ impl ContinuousBatchPlanner {
         Ok(())
     }
 
+    /// Admits waiting or swapped-in sequences up to `max_batch_size` honoring LPM & priority.
+    pub fn admit_ready_requests(&mut self, kv: &mut GranulePagedKvAllocator) -> Result<Vec<u64>, InferError> {
+        let _ = self.run_preemptions(kv)?;
+        let _ = self.try_swap_in_resumed(kv, None)?;
+        self.try_admit_waiting(kv, None)
+    }
+
+    /// Synchronizes a sequence's matched prefix length after GPU/Radix slot preparation.
+    pub fn sync_prefilled_tokens(
+        &mut self,
+        request_id: u64,
+        prefilled_tokens: usize,
+        kv: &mut GranulePagedKvAllocator,
+    ) -> Result<(), InferError> {
+        let Some(seq) = self.sequences.get_mut(&request_id) else {
+            return Ok(());
+        };
+        let clamped = prefilled_tokens.min(seq.prompt_tokens.len());
+        seq.matched_prefix_len = clamped;
+        seq.prefilled_tokens = clamped;
+        seq.phase = if clamped >= seq.prompt_tokens.len() {
+            SequenceExecPhase::Decoding
+        } else {
+            SequenceExecPhase::Prefilling
+        };
+        kv.ensure_tokens_capacity(request_id, clamped.max(1))?;
+        Ok(())
+    }
+
     /// Cancels a waiting, active, or swapped request and frees/zeroes its KV blocks.
     pub fn cancel_request(&mut self, request_id: u64, kv: &mut GranulePagedKvAllocator) -> bool {
         let mut found = self.wait_queue.remove(request_id).is_some();
@@ -252,6 +281,61 @@ impl ContinuousBatchPlanner {
     /// Plans one mixed chunked-prefill + multi-sequence decode step without OS pressure signal.
     pub fn plan_step(&mut self, kv: &mut GranulePagedKvAllocator) -> Result<BatchStepPlan, InferError> {
         self.plan_step_internal(kv, None)
+    }
+
+    /// Plans the next single-sequence GPU execution step for `request_id` while factoring in all
+    /// concurrently active decode/prefill sequences for `Solo` vs `Piggyback` chunk sizing.
+    pub fn plan_step_for_request(
+        &mut self,
+        request_id: u64,
+        kv: &mut GranulePagedKvAllocator,
+    ) -> Result<BatchStepPlan, InferError> {
+        let mut preemptions = self.run_preemptions(kv)?;
+        let swapped_in = self.try_swap_in_resumed(kv, None)?;
+        let admitted = self.try_admit_waiting(kv, None)?;
+        preemptions.extend(self.ensure_decode_headroom(kv)?);
+
+        let decode_ids = self.ordered_phase_ids(SequenceExecPhase::Decoding);
+        let prefill_ids = self.ordered_phase_ids(SequenceExecPhase::Prefilling);
+        let pending_prefill_tokens: usize = prefill_ids
+            .iter()
+            .filter_map(|id| self.sequences.get(id))
+            .map(|s| s.prompt_tokens.len().saturating_sub(s.prefilled_tokens))
+            .sum();
+        let chunk_decision = self.prefill_ctrl.plan_chunk(decode_ids.len(), pending_prefill_tokens);
+
+        let target_decode: Vec<u64> = decode_ids
+            .into_iter()
+            .filter(|&id| id == request_id)
+            .collect();
+        let target_prefill: Vec<u64> = prefill_ids
+            .into_iter()
+            .filter(|&id| id == request_id)
+            .collect();
+        let decode_steps = self.build_decode_steps(&target_decode, kv);
+        let prefill_steps = if target_prefill.is_empty() {
+            Vec::new()
+        } else {
+            let budget = if chunk_decision.chunk_tokens == 0 {
+                super::CHUNK_ALIGNMENT
+            } else {
+                chunk_decision.chunk_tokens
+            };
+            self.build_prefill_steps(&target_prefill, budget, kv)?
+        };
+
+        Ok(BatchStepPlan {
+            step_index: self.step_index,
+            prefill_mode: chunk_decision.mode,
+            chunk_decision,
+            admitted,
+            swapped_in,
+            preemptions,
+            decode_steps,
+            prefill_steps,
+            admission_paused: self.preemption_policy.is_admission_paused(),
+            yield_decision: None,
+        })
     }
 
     /// Evaluates desktop OS memory pressure, yields `GranulePool` & paged KV ceilings at this
@@ -475,5 +559,35 @@ impl ContinuousBatchPlanner {
         }
         self.step_index = self.step_index.saturating_add(1);
         finished
+    }
+
+    /// Advances decode progress for a single request (including multi-token speculative acceptances),
+    /// releasing its KV allocation upon completion or EOS.
+    pub fn commit_decoded_tokens(
+        &mut self,
+        request_id: u64,
+        decoded_count: usize,
+        eos: bool,
+        kv: &mut GranulePagedKvAllocator,
+    ) -> Result<bool, InferError> {
+        let mut finished = eos;
+        if let Some(seq) = self.sequences.get_mut(&request_id) {
+            if decoded_count > 0 {
+                let target_tokens = seq.total_tokens().saturating_add(decoded_count);
+                let _ = kv.ensure_tokens_capacity(request_id, target_tokens);
+                seq.decoded_tokens = seq.decoded_tokens.saturating_add(decoded_count);
+            }
+            if seq.phase == SequenceExecPhase::Decoding && seq.decoded_tokens >= seq.max_new_tokens {
+                finished = true;
+            }
+        } else {
+            finished = true;
+        }
+        if finished {
+            self.sequences.remove(&request_id);
+            kv.release_sequence(request_id);
+        }
+        self.step_index = self.step_index.saturating_add(1);
+        Ok(finished)
     }
 }

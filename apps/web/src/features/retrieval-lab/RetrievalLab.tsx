@@ -1,7 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
-import { ArrowUpDown, Cpu, Grid3x3 } from "lucide-react";
+import { AlertTriangle, ArrowUpDown, Cpu, Grid3x3 } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
-import { filterSelectableModels, formatSelectableModelLabel } from "@/entities/model";
+import {
+  filterModelListItems,
+  formatSelectableModelLabel,
+  hasLegacyUntypedModels,
+} from "@/entities/model";
+import { parseSdkError } from "@/shared/api";
 import { useStudio } from "@/shared/platform";
 import {
   Badge,
@@ -14,7 +19,6 @@ import {
   SkeletonBlock,
 } from "@/shared/ui";
 import { EmbeddingsPanel } from "./EmbeddingsPanel.tsx";
-import { parseRetrievalSdkError } from "./math.ts";
 import { RerankPanel } from "./RerankPanel.tsx";
 
 export interface RetrievalLabProps {
@@ -28,12 +32,12 @@ export function RetrievalLab({ onNavigateModels }: RetrievalLabProps) {
   const [activeTab, setActiveTab] = useState<"embeddings" | "rerank">("embeddings");
   const [selectedModel, setSelectedModel] = useState("");
 
-  const runtimeQuery = useQuery({
-    queryKey: ["studio-runtime", connectionMode, remoteBaseUrl],
+  const modelsQuery = useQuery({
+    queryKey: ["v1-models", connectionMode, remoteBaseUrl],
     queryFn: async () => {
-      const { data, error, response } = await sdkClient.GET("/admin/v1/studio/runtime");
+      const { data, error, response } = await sdkClient.GET("/v1/models");
       if (error || !data) {
-        const parsed = parseRetrievalSdkError(error, response);
+        const parsed = parseSdkError(error, response);
         throw Object.assign(new Error(parsed.message), {
           status: parsed.status,
           code: parsed.code,
@@ -46,12 +50,13 @@ export function RetrievalLab({ onNavigateModels }: RetrievalLabProps) {
 
   const selectableModels = useMemo(() => {
     const allowedTask = activeTab === "embeddings" ? "embedding" : "rerank";
-    return filterSelectableModels(
-      runtimeQuery.data?.models ?? [],
-      runtimeQuery.data?.loaded_specs ?? [],
-      [allowedTask],
-    );
-  }, [activeTab, runtimeQuery.data?.loaded_specs, runtimeQuery.data?.models]);
+    return filterModelListItems(modelsQuery.data?.data ?? [], [allowedTask]);
+  }, [activeTab, modelsQuery.data?.data]);
+
+  const hasLegacyTaskFallback = useMemo(
+    () => hasLegacyUntypedModels(selectableModels),
+    [selectableModels],
+  );
 
   useEffect(() => {
     if (selectableModels.length === 0) {
@@ -60,13 +65,13 @@ export function RetrievalLab({ onNavigateModels }: RetrievalLabProps) {
       }
       return;
     }
-    const stillExists = selectableModels.some((m) => m.model_id === selectedModel);
+    const stillExists = selectableModels.some((m) => m.id === selectedModel);
     if (!stillExists) {
-      setSelectedModel(selectableModels[0]?.model_id ?? "");
+      setSelectedModel(selectableModels[0]?.id ?? "");
     }
   }, [selectableModels, selectedModel]);
 
-  const runtimeErr = runtimeQuery.error as (Error & { status?: number; code?: string }) | null;
+  const modelsErr = modelsQuery.error as (Error & { status?: number; code?: string }) | null;
 
   return (
     <section aria-label="Retrieval Lab" className="space-y-6 p-4 sm:p-6">
@@ -99,7 +104,7 @@ export function RetrievalLab({ onNavigateModels }: RetrievalLabProps) {
                 </option>
               ) : (
                 selectableModels.map((model) => (
-                  <option key={model.model_id} value={model.model_id}>
+                  <option key={model.id} value={model.id}>
                     {formatSelectableModelLabel(model)}
                   </option>
                 ))
@@ -129,25 +134,39 @@ export function RetrievalLab({ onNavigateModels }: RetrievalLabProps) {
               Rerank
             </Button>
           </div>
-          <Badge variant="muted">Live API</Badge>
+          <Badge variant="muted">/v1/models</Badge>
         </div>
       </header>
 
-      {runtimeQuery.isPending ? (
+      {hasLegacyTaskFallback ? (
+        <div
+          role="status"
+          className="flex flex-wrap items-center gap-2 rounded-[var(--radius-sm)] border-[3px] border-double border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3 py-2 text-xs text-[var(--status-warning-fg)]"
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <Badge variant="double">Task Metadata Missing</Badge>
+          <span>
+            Server returned models without <code>task</code> classification; displaying unclassified
+            models in compatibility fallback mode.
+          </span>
+        </div>
+      ) : null}
+
+      {modelsQuery.isPending ? (
         <div className="space-y-4">
           <SkeletonBlock className="h-44" />
           <SkeletonBlock className="h-44" />
         </div>
-      ) : runtimeErr ? (
-        runtimeErr.status === 401 || runtimeErr.status === 403 ? (
-          <ForbiddenNotice title="Authentication Required" reason={runtimeErr.message} />
+      ) : modelsErr ? (
+        modelsErr.status === 401 || modelsErr.status === 403 ? (
+          <ForbiddenNotice title="Authentication Required" reason={modelsErr.message} />
         ) : (
           <ErrorRetryBanner
-            title="Runtime Unavailable"
-            errorCode={runtimeErr.code}
-            message={runtimeErr.message}
-            onRetry={() => void runtimeQuery.refetch()}
-            retrying={runtimeQuery.isFetching}
+            title="Models Endpoint Unavailable"
+            errorCode={modelsErr.code}
+            message={modelsErr.message}
+            onRetry={() => void modelsQuery.refetch()}
+            retrying={modelsQuery.isFetching}
           />
         )
       ) : selectableModels.length === 0 ? (

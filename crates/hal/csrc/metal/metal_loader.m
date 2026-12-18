@@ -39,8 +39,18 @@ static inline int prism_upload_quant_slot_25(
 #include "metal_msl_moe_gather.h"
 #include "metal_msl_m4_tensor.h"
 #include "metal_msl_m4_ggml.h"
+#include "metal_msl_qsa.h"
+#import "metal_qsa.h"
 
-@implementation PrismMetalLayerBuffers
+@implementation PrismMetalLayerBuffers {
+    uint32_t _qsaSeqLens[PRISM_MAX_KV_SLOTS];
+}
+- (uint32_t)qsaSeqLenForSlot:(uint32_t)slot {
+    return (slot < PRISM_MAX_KV_SLOTS) ? _qsaSeqLens[slot] : 0u;
+}
+- (void)setQsaSeqLen:(uint32_t)len forSlot:(uint32_t)slot {
+    if (slot < PRISM_MAX_KV_SLOTS) _qsaSeqLens[slot] = len;
+}
 @end
 
 @implementation PrismMetalGraphModel {
@@ -193,6 +203,16 @@ id<MTLComputePipelineState> g_p_q4_hc_inj_norm = nil;
 id<MTLComputePipelineState> g_p_rmsnorm_gather = nil;
 id<MTLComputePipelineState> g_p_q4_router = nil;
 id<MTLComputePipelineState> g_p_q4_ple = nil;
+id<MTLComputePipelineState> g_p_q4_embed_batch = nil;
+id<MTLComputePipelineState> g_p_q4_hc_norm_batch = nil;
+id<MTLComputePipelineState> g_p_q4_hc_down_batch = nil;
+id<MTLComputePipelineState> g_p_q4_hc_up_batch = nil;
+id<MTLComputePipelineState> g_p_q4_hc_inj_batch = nil;
+id<MTLComputePipelineState> g_p_q4_hc_inj_norm_batch = nil;
+id<MTLComputePipelineState> g_p_qsa_k_append = nil;
+id<MTLComputePipelineState> g_p_qsa_block_mean = nil;
+id<MTLComputePipelineState> g_p_qsa_select = nil;
+id<MTLComputePipelineState> g_p_qsa_sparse_attn = nil;
 int g_init_done = 0;
 int g_init_ok = 0;
 
@@ -215,14 +235,15 @@ static int ensure_graph_metal(void) {
         g_queue = [g_dev newCommandQueue];
         if (!g_queue) { pthread_mutex_unlock(&g_init_mutex); return 0; }
         NSError* err = nil;
-        NSString* mslSource = [NSString stringWithFormat:@"%@%@%@%@%@%@%@",
+        NSString* mslSource = [NSString stringWithFormat:@"%@%@%@%@%@%@%@%@",
             kPrismMetalMslCore,
             kPrismMetalMslAttnGdn,
             kPrismMetalMslGgml,
             kPrismMetalMslMoeQwen4,
             kPrismMetalMslFp8MoeExt,
             kPrismMetalMslMoeGatherCommon,
-            kPrismMetalMslMoeGather];
+            kPrismMetalMslMoeGather,
+            kPrismMetalMslQsa];
         id<MTLLibrary> lib = [g_dev newLibraryWithSource:mslSource options:nil error:&err];
         if (!lib || err) {
             NSLog(@"prism_hal_metal_graph: MSL compile failed: %@", err);
@@ -328,6 +349,16 @@ static int ensure_graph_metal(void) {
         LOAD_PSO(g_p_rmsnorm_gather, "g_rmsnorm_gather");
         LOAD_PSO(g_p_q4_router, "g_qwen4_router_topk");
         LOAD_PSO(g_p_q4_ple, "g_qwen4_ple_apply");
+        LOAD_PSO(g_p_q4_embed_batch, "g_qwen4_embed_broadcast_batch");
+        LOAD_PSO(g_p_q4_hc_norm_batch, "g_qwen4_hc_group_norm_batch");
+        LOAD_PSO(g_p_q4_hc_down_batch, "g_qwen4_hc_down_inj_batch");
+        LOAD_PSO(g_p_q4_hc_up_batch, "g_qwen4_hc_up_mix_batch");
+        LOAD_PSO(g_p_q4_hc_inj_batch, "g_qwen4_hc_inject_batch");
+        LOAD_PSO(g_p_q4_hc_inj_norm_batch, "g_qwen4_hc_inject_and_norm_batch");
+        LOAD_PSO(g_p_qsa_k_append, "g_qsa_k_append");
+        LOAD_PSO(g_p_qsa_block_mean, "g_qsa_block_mean_update");
+        LOAD_PSO(g_p_qsa_select, "g_qsa_select_tokens");
+        LOAD_PSO(g_p_qsa_sparse_attn, "g_qsa_sparse_attn");
         #undef LOAD_PSO_SIMD32
         #undef LOAD_PSO
 
@@ -484,7 +515,7 @@ static int validate_model_config(const PrismMetalModelConfig* cfg, const PrismMe
             return 0;
         }
     }
-    if (cfg->moe_num_experts > 256 || cfg->moe_top_k > 16) {
+    if (cfg->moe_num_experts > 1024 || cfg->moe_top_k > 16) {
         return 0;
     }
     if (cfg->moe_num_experts > 0 && (cfg->moe_top_k == 0 || cfg->moe_top_k > cfg->moe_num_experts || cfg->moe_inter_dim == 0)) {
@@ -780,7 +811,6 @@ uint64_t prism_metal_graph_create(
         size_t h = cfg->hidden_size;
         size_t inter = cfg->intermediate_size;
         size_t g_h = (h + cfg->group_size - 1) / cfg->group_size;
-        m.q4PleLayerIdx = -1;
 
         m.embedF16 = mk_f16_from_f32(embed_tokens, (size_t)cfg->vocab_size * h);
         m.finalNorm = mk_buf(final_norm, h * sizeof(float));
@@ -1269,6 +1299,8 @@ static int attach_qwen4_ple_on_layer_locked(
     lb.q4PleConvDilation = ple_conv_dilation;
     lb.q4PleStateLen = slen;
     lb.q4PleConvCursor = 0u;
+    lb.q4PleNeedsReset = YES;
+    lb.q4PleNextPos = 0u;
     lb.q4PleKeyW4 = kw4;
     lb.q4PleValW4 = vw4;
     lb.q4PleKeyW = mk_buf(ple_key_w, quant_weight_bytes(hc_h, pe, kw4));
@@ -1308,9 +1340,6 @@ static int attach_qwen4_ple_on_layer_locked(
     if (ple_embed_dim > m.q4PleEmbedDim) {
         m.q4PleEmbedDim = ple_embed_dim;
     }
-    if (m.q4PleLayerIdx < 0) {
-        m.q4PleLayerIdx = ple_layer_idx;
-    }
     return 0;
 }
 
@@ -1323,7 +1352,6 @@ static void rollback_qwen4_attach_locked(PrismMetalGraphModel* m) {
     m.bufHcLow = nil;
     m.bufHcInject = nil;
     m.bufQ4SharedGate = nil;
-    m.q4PleLayerIdx = -1;
     m.q4PleEmbedDim = 0u;
     for (PrismMetalLayerBuffers* lb in m.layers) {
         lb.q4AttnHcNorm = nil;
@@ -1336,6 +1364,9 @@ static void rollback_qwen4_attach_locked(PrismMetalGraphModel* m) {
         lb.q4MlpHcInjF16 = nil;
         lb.q4SharedGateF16 = nil;
         lb.hasQ4Ple = NO;
+        lb.q4PleConvCursor = 0u;
+        lb.q4PleNeedsReset = NO;
+        lb.q4PleNextPos = 0u;
     }
 }
 
@@ -1423,7 +1454,6 @@ int prism_metal_graph_attach_qwen4(
                 return -1;
             }
         }
-        m.q4PleLayerIdx = -1;
         if (ple_layer_idx >= 0) {
             if (attach_qwen4_ple_on_layer_locked(
                     m, ple_layer_idx, ple_embed_dim, ple_conv_kernel, ple_conv_dilation,
@@ -1485,10 +1515,10 @@ int prism_metal_graph_set_qwen4_ple_embed(
             return -1;
         }
         memcpy([m.bufQ4PleEmbed contents], ple_embed, (size_t)m.q4PleEmbedDim * sizeof(float));
-        if (m.q4PleLayerIdx >= 0 && (uint32_t)m.q4PleLayerIdx < m.cfg.num_layers) {
-            PrismMetalLayerBuffers* lb = m.layers[(NSUInteger)m.q4PleLayerIdx];
-            if (lb.q4PleEmbed && lb.q4PleEmbedDim > 0u) {
+        for (PrismMetalLayerBuffers* lb in m.layers) {
+            if (lb.hasQ4Ple && lb.q4PleEmbed && lb.q4PleEmbedDim > 0u) {
                 memcpy([lb.q4PleEmbed contents], ple_embed, (size_t)lb.q4PleEmbedDim * sizeof(float));
+                break;
             }
         }
         [m unlockModel];
@@ -1517,9 +1547,6 @@ int prism_metal_graph_set_qwen4_ple_layer_embed(
             return -1;
         }
         memcpy([lb.q4PleEmbed contents], ple_embed, (size_t)lb.q4PleEmbedDim * sizeof(float));
-        if (m.q4PleLayerIdx == ple_layer_idx && m.bufQ4PleEmbed && [m.bufQ4PleEmbed length] >= (size_t)lb.q4PleEmbedDim * sizeof(float)) {
-            memcpy([m.bufQ4PleEmbed contents], ple_embed, (size_t)lb.q4PleEmbedDim * sizeof(float));
-        }
         [m unlockModel];
         return 0;
     }
@@ -1557,12 +1584,13 @@ static void reset_kv_slot_locked(PrismMetalGraphModel* m, uint32_t slot_idx, int
                 if (lb.q4PleConvRing) memset([lb.q4PleConvRing contents], 0, [lb.q4PleConvRing length]);
             }
             lb.q4PleConvCursor = 0u;
+            lb.q4PleNeedsReset = YES;
+            lb.q4PleNextPos = 0u;
         }
+        prism_qsa_reset_slot_locked(lb, slot_idx, secure_zero);
     }
     if (reset_active_recurrent) {
         if (secure_zero) {
-            metal_volatile_zero_buf(m.q4PleConvRing);
-            metal_volatile_zero_buf(m.q4PleConvRingShadow);
             metal_volatile_zero_buf(m.bufX);
             metal_volatile_zero_buf(m.bufNorm);
             metal_volatile_zero_buf(m.bufNormWht);
@@ -1627,10 +1655,17 @@ static void reset_kv_slot_locked(PrismMetalGraphModel* m, uint32_t slot_idx, int
             metal_volatile_zero_buf(m.bufSampleHistoryB);
             metal_volatile_zero_buf(m.bufSampleMaskB);
             metal_volatile_zero_buf(m.bufSampleOutB);
-        } else if (m.q4PleConvRing) {
-            memset([m.q4PleConvRing contents], 0, [m.q4PleConvRing length]);
+            metal_volatile_zero_buf(m.bufQsaQ);
+            metal_volatile_zero_buf(m.bufQsaK);
+            metal_volatile_zero_buf(m.bufQsaW);
+            metal_volatile_zero_buf(m.bufQsaActiveIdx);
+            metal_volatile_zero_buf(m.bufQsaActiveCnt);
+            metal_volatile_zero_buf(m.bufQsaBlockScores);
+            metal_volatile_zero_buf(m.bufQsaBlockOrder);
+            metal_volatile_zero_buf(m.bufQsaCandPos);
+            metal_volatile_zero_buf(m.bufQsaCandScore);
+            metal_volatile_zero_buf(m.bufQsaSelectedBits);
         }
-        m.q4PleConvCursor = 0u;
         m.shadowCaptured = NO;
     }
 }
@@ -1649,6 +1684,13 @@ int32_t prism_metal_graph_select_kv_slot(PrismMetalGraphHandle handle, uint32_t 
         if (m.activeKvSlot != slot_idx) {
             m.activeKvSlot = slot_idx;
             m.shadowCaptured = NO;
+            for (PrismMetalLayerBuffers* lb in m.layers) {
+                if (lb.hasQ4Ple) {
+                    lb.q4PleConvCursor = 0u;
+                    lb.q4PleNeedsReset = YES;
+                    lb.q4PleNextPos = 0u;
+                }
+            }
         }
         [m unlockModel];
         return 0;
@@ -1833,6 +1875,22 @@ int prism_metal_ensure_kv_capacity_ex(PrismMetalGraphModel* m, uint32_t required
         lb.vScale = nvs;
         lb.kvCap = new_cap;
     }
-    return 1;
+    return prism_qsa_ensure_cap_locked(m, required_len);
+}
+
+int32_t prism_metal_graph_attach_qsa_layer(
+    PrismMetalGraphHandle handle,
+    const PrismQsaLayerDesc* desc
+) {
+    if (handle == 0 || !g_models || !desc) return -1;
+    @autoreleasepool {
+        PrismMetalGraphModel* m = prism_metal_lookup_model(handle);
+        if (!m) return -1;
+        [m lockModel];
+        prism_metal_drain_pending_async_locked(m);
+        int rc = prism_qsa_attach_layer_locked(m, desc);
+        [m unlockModel];
+        return rc;
+    }
 }
 

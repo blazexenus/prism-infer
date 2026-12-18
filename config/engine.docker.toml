@@ -1,5 +1,6 @@
 # prism container runtime configuration
-# Zero-model default config so containers boot cleanly and Studio can scan /models.
+# Zero-model default config so containers boot cleanly and Studio can scan /models (preinstalled read-only host mount)
+# and /var/cache/prism-infer/models (writable persistent volume for Studio Pull/Pack output).
 # Mount your own `config/engine.toml` to pre-declare [[models]] or override defaults.
 
 models = []
@@ -22,9 +23,20 @@ audit_headers = true
 pii_redaction = false
 exact_cache_mb = 0
 vegas_ttft_control = true
+# `/models` is mounted read-only (`:ro`) in docker-compose.yml for preinstalled host models;
+# use `/var/cache/prism-infer/models` (backed by the writable `prism-cache` volume) as `out_dir`/`output_path`
+# for Studio Pull/Pack jobs unless you explicitly change `/models` to `:rw`.
 studio_allowed_roots = ["/models", "/var/cache/prism-infer"]
-# Non-loopback Docker serving (`0.0.0.0:18100`) keeps `/admin/v1/*` mutations fail-closed (403)
+# Non-loopback Docker serving (`0.0.0.0:18100`) keeps all `/admin/v1/*` routes fail-closed (403)
 # unless at least one `role = "admin"` key is configured:
 #   - Recommended in containers: set `PRISM_ADMIN_API_KEY` (SHA-256 hashed at startup, never
 #     written to disk or logged) or `PRISM_ADMIN_API_KEY_SHA256` in the container environment.
 #   - Or declare `[[enterprise.api_keys]]` with `role = "admin"` and `key_sha256` in a custom config.
+
+[cache]
+# Default prefix-cache isolation salt when a request omits `x-prism-cache-salt`,
+# `prompt_cache_key`, and Anthropic `cache_control`:
+# - "loopback_shared" (default): auto-isolated to `request_local` on non-loopback listeners without API key auth
+# - "api_key_scoped": shared per API key `scope` (`apikey:<scope>`) when [[enterprise.api_keys]] is configured
+# - "request_local": strict per-request isolation (never reuses cross-request Radix or ExactCache)
+default_salt_policy = "loopback_shared"

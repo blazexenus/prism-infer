@@ -116,6 +116,7 @@ fn build_plugin_stub(
         qwen4_hc_count: 2,
         qwen4_hc_lowrank: 4,
         has_gdn: false,
+        has_sliding_window: false,
         kv_cache_dtype: PRISM_KV_DTYPE_INT8,
         kv_slot_count: 1,
         qwen4_attached: AtomicBool::new(true),

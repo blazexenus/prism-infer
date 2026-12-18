@@ -7,8 +7,10 @@ use crate::scheduler::ChunkedPrefillController;
 use crate::scheduler::kv_pool::GdnAnchorBoundary;
 use crate::scheduler::nvme_kv::NvmeKvTierPool;
 
+use super::super::super::kv_prefix_pool::compute_slot_prefix_match;
 use super::super::super::{CausalLmModel, GpuKvPrefixPool};
 use super::super::chunked_prefill::MetalChunkPrefillArgs;
+use super::super::interleave::StepAcquireArgs;
 use super::gdn_anchors::{
     CaptureMetalGdnAnchorArgs, DEFAULT_METAL_GDN_ANCHOR_BUDGET_BYTES, MetalGdnAnchorCache,
 };
@@ -31,6 +33,8 @@ impl MetalWave4Runtime {
 
 pub(crate) struct PrepareMetalSlotArgs<'a> {
     pub(crate) graph: &'a MetalCausalGraph,
+    pub(crate) leased_slot: usize,
+    pub(crate) leased_slots: &'a [bool],
     pub(crate) cache_salt: &'a str,
     pub(crate) prompt_ids: &'a [u32],
     pub(crate) min_sliding_window: Option<usize>,
@@ -41,7 +45,6 @@ pub(crate) struct PrepareMetalSlotArgs<'a> {
 }
 
 pub(in crate::runtime::causal_lm::generation) struct MetalSlotPrepareOutcome {
-    pub(in crate::runtime::causal_lm::generation) slot_idx: usize,
     pub(in crate::runtime::causal_lm::generation) radix_hit_tokens: usize,
     pub(in crate::runtime::causal_lm::generation) disk_write_bytes: u64,
 }
@@ -100,6 +103,8 @@ impl CausalLmModel {
     ) -> Result<MetalSlotPrepareOutcome, InferError> {
         let PrepareMetalSlotArgs {
             graph,
+            leased_slot,
+            leased_slots,
             cache_salt,
             prompt_ids,
             min_sliding_window,
@@ -108,16 +113,18 @@ impl CausalLmModel {
             has_gdn,
             nvme,
         } = args;
+        let slot_idx = leased_slot.min(guard.slots.len().saturating_sub(1));
         let mut wave4 = self.lock_wave4()?;
         if no_disk_cache {
             wave4.slot_swap.purge_salt(cache_salt);
             wave4.gdn_anchors.purge_salt(cache_salt, &self.device);
             for s in guard.slots_for_salt(cache_salt) {
-                guard.clear_slot(s);
-                self.sync_metal_prefix_snapshot(guard);
-                graph.reset_kv_slot(s as u32, true)?;
+                if s == slot_idx || !leased_slots.get(s).copied().unwrap_or(true) {
+                    guard.clear_slot(s);
+                    self.sync_metal_prefix_snapshot(guard);
+                    graph.reset_kv_slot(s as u32, true)?;
+                }
             }
-            let slot_idx = guard.pick_free_or_lru_slot();
             if let Some(evicted) = guard.slots[slot_idx].take() {
                 let _ = self.evict_slot_entry_to_l2_l3(EvictSlotEntryArgs {
                     graph,
@@ -133,7 +140,6 @@ impl CausalLmModel {
             graph.select_kv_slot(slot_idx as u32)?;
             graph.reset_kv_slot(slot_idx as u32, true)?;
             return Ok(MetalSlotPrepareOutcome {
-                slot_idx,
                 radix_hit_tokens: 0,
                 disk_write_bytes: 0,
             });
@@ -145,6 +151,8 @@ impl CausalLmModel {
                 &mut wave4,
                 &PrepareMetalSlotArgs {
                     graph,
+                    leased_slot: slot_idx,
+                    leased_slots,
                     cache_salt,
                     prompt_ids,
                     min_sliding_window,
@@ -158,13 +166,20 @@ impl CausalLmModel {
 
         let mut disk_write_bytes = 0u64;
         if allow_reuse {
-            let (res_slot, res_hit) = guard.select_slot_for_prompt(
-                cache_salt,
-                prompt_ids,
-                min_sliding_window,
-                true,
-                false,
-            );
+            let res_hit = guard
+                .slots
+                .get(slot_idx)
+                .and_then(Option::as_ref)
+                .map_or(0, |entry| {
+                    compute_slot_prefix_match(
+                        &entry.cache_salt,
+                        &entry.tokens,
+                        cache_salt,
+                        prompt_ids,
+                        min_sliding_window,
+                        false,
+                    )
+                });
             let swapped_best =
                 wave4
                     .slot_swap
@@ -172,13 +187,12 @@ impl CausalLmModel {
             if let Some((swap_id, swap_hit)) = swapped_best
                 && swap_hit > res_hit
             {
-                let target_slot = guard.pick_free_or_lru_slot();
-                if let Some(evicted) = guard.slots[target_slot].take() {
+                if let Some(evicted) = guard.slots[slot_idx].take() {
                     disk_write_bytes = disk_write_bytes.saturating_add(
                         self.evict_slot_entry_to_l2_l3(EvictSlotEntryArgs {
                             graph,
                             wave4: &mut wave4,
-                            slot_idx: target_slot,
+                            slot_idx,
                             evicted,
                             min_swa: min_sliding_window,
                             no_disk_cache: false,
@@ -190,30 +204,27 @@ impl CausalLmModel {
                     swap_id,
                     graph,
                     &self.device,
-                    target_slot as u32,
+                    slot_idx as u32,
                     nvme,
                 ) {
-                    guard.touch(target_slot, cache_salt.to_owned(), meta.tokens);
+                    graph.select_kv_slot(slot_idx as u32)?;
+                    guard.touch(slot_idx, cache_salt.to_owned(), meta.tokens);
                     self.sync_metal_prefix_snapshot(guard);
-                    graph.select_kv_slot(target_slot as u32)?;
                     return Ok(MetalSlotPrepareOutcome {
-                        slot_idx: target_slot,
                         radix_hit_tokens: swap_hit,
                         disk_write_bytes,
                     });
                 }
             }
             if res_hit > 0 {
-                graph.select_kv_slot(res_slot as u32)?;
+                graph.select_kv_slot(slot_idx as u32)?;
                 return Ok(MetalSlotPrepareOutcome {
-                    slot_idx: res_slot,
                     radix_hit_tokens: res_hit,
                     disk_write_bytes,
                 });
             }
         }
 
-        let slot_idx = guard.pick_free_or_lru_slot();
         if let Some(evicted) = guard.slots[slot_idx].take()
             && allow_reuse
         {
@@ -234,7 +245,6 @@ impl CausalLmModel {
         graph.select_kv_slot(slot_idx as u32)?;
         graph.reset_kv_slot(slot_idx as u32, false)?;
         Ok(MetalSlotPrepareOutcome {
-            slot_idx,
             radix_hit_tokens: 0,
             disk_write_bytes,
         })
@@ -248,6 +258,7 @@ impl CausalLmModel {
     ) -> Result<MetalSlotPrepareOutcome, InferError> {
         let PrepareMetalSlotArgs {
             graph,
+            leased_slot,
             cache_salt,
             prompt_ids,
             min_sliding_window,
@@ -256,28 +267,23 @@ impl CausalLmModel {
         } = *args;
         let fp = self.weight_fingerprint();
         let mut best_resident: Option<(usize, usize, u64, Vec<u8>)> = None;
-        for (idx, slot) in guard.slots.iter().enumerate() {
-            let Some(entry) = slot.as_ref() else { continue };
-            if entry.cache_salt != cache_salt {
-                continue;
-            }
-            if let Some(anchor) = wave4.gdn_anchors.match_longest_with_kv_tokens(
+        if let Some(entry) = guard.slots.get(leased_slot).and_then(Option::as_ref)
+            && entry.cache_salt == cache_salt
+            && let Some(anchor) = wave4.gdn_anchors.match_longest_with_kv_tokens(
                 cache_salt,
                 &self.model_id,
                 fp,
                 prompt_ids,
                 &entry.tokens,
                 min_sliding_window,
-            ) {
-                let len = anchor.tokens.len();
-                let seq = entry.last_used_seq;
-                if best_resident
-                    .as_ref()
-                    .is_none_or(|(_, blen, bseq, _)| (len, seq) > (*blen, *bseq))
-                {
-                    best_resident = Some((idx, len, seq, anchor.gdn_bytes.clone()));
-                }
-            }
+            )
+        {
+            best_resident = Some((
+                leased_slot,
+                anchor.tokens.len(),
+                entry.last_used_seq,
+                anchor.gdn_bytes.clone(),
+            ));
         }
 
         let mut best_swapped: Option<(u64, usize, u64, Vec<u8>)> = None;
@@ -310,7 +316,7 @@ impl CausalLmModel {
         if let Some((swap_id, len, _, gdn_bytes)) = best_swapped
             && swap_len > res_len
         {
-            let target_slot = guard.pick_free_or_lru_slot();
+            let target_slot = leased_slot;
             if let Some(evicted) = guard.slots[target_slot].take() {
                 disk_write_bytes = disk_write_bytes.saturating_add(
                     self.evict_slot_entry_to_l2_l3(EvictSlotEntryArgs {
@@ -331,12 +337,11 @@ impl CausalLmModel {
                 target_slot as u32,
                 nvme,
             ) {
-                guard.touch(target_slot, cache_salt.to_owned(), meta.tokens);
-                self.sync_metal_prefix_snapshot(guard);
                 graph.select_kv_slot(target_slot as u32)?;
                 graph.gdn_restore(&gdn_bytes)?;
+                guard.touch(target_slot, cache_salt.to_owned(), meta.tokens);
+                self.sync_metal_prefix_snapshot(guard);
                 return Ok(MetalSlotPrepareOutcome {
-                    slot_idx: target_slot,
                     radix_hit_tokens: len,
                     disk_write_bytes,
                 });
@@ -347,13 +352,12 @@ impl CausalLmModel {
             graph.select_kv_slot(res_slot as u32)?;
             graph.gdn_restore(&gdn_bytes)?;
             return Ok(MetalSlotPrepareOutcome {
-                slot_idx: res_slot,
                 radix_hit_tokens: len,
                 disk_write_bytes,
             });
         }
 
-        let slot_idx = guard.pick_free_or_lru_slot();
+        let slot_idx = leased_slot;
         if let Some(evicted) = guard.slots[slot_idx].take() {
             disk_write_bytes = disk_write_bytes.saturating_add(self.evict_slot_entry_to_l2_l3(
                 EvictSlotEntryArgs {
@@ -372,7 +376,6 @@ impl CausalLmModel {
         graph.select_kv_slot(slot_idx as u32)?;
         graph.reset_kv_slot(slot_idx as u32, false)?;
         Ok(MetalSlotPrepareOutcome {
-            slot_idx,
             radix_hit_tokens: 0,
             disk_write_bytes,
         })
@@ -415,6 +418,10 @@ impl CausalLmModel {
     ) -> Result<u32, InferError> {
         let MetalChunkPrefillArgs {
             graph,
+            req_id,
+            slot_idx,
+            priority,
+            slot_dirtied,
             start_pos,
             emit_final_logits,
             logits,
@@ -434,6 +441,10 @@ impl CausalLmModel {
                 prefill_ctrl,
                 MetalChunkPrefillArgs {
                     graph,
+                    req_id,
+                    slot_idx,
+                    priority,
+                    slot_dirtied,
                     tokens: &prompt_ids[cur_pos..cp_end],
                     start_pos: cur_pos,
                     emit_final_logits: is_final && emit_final_logits,
@@ -443,6 +454,18 @@ impl CausalLmModel {
                     stop_abort,
                 },
             )?;
+            let _step_permit = self.step_coordinator.acquire_step_token(StepAcquireArgs {
+                req_id,
+                slot_idx,
+                priority,
+                urgent_cleanup: false,
+                check_stop_abort: true,
+                graph,
+                metal_kv_prefix: &self.metal_kv_prefix,
+                metal_prefix_snapshot: &self.metal_prefix_snapshot,
+                cancel,
+                stop_abort,
+            })?;
             self.capture_metal_gdn_anchor(
                 graph,
                 cache_salt,
@@ -460,6 +483,7 @@ impl CausalLmModel {
         graph: &MetalCausalGraph,
         guard: &mut GpuKvPrefixPool,
         active_slot: usize,
+        leased_slots: &[bool],
         no_disk_cache: bool,
         nvme: Option<&NvmeKvTierPool>,
     ) -> Result<u64, InferError> {
@@ -468,6 +492,7 @@ impl CausalLmModel {
         let mut disk_write_bytes = 0u64;
         for index in 0..guard.slots.len() {
             if index != active_slot
+                && !leased_slots.get(index).copied().unwrap_or(false)
                 && let Some(evicted) = guard.slots[index].take()
             {
                 let written = self.evict_slot_entry_to_l2_l3(EvictSlotEntryArgs {

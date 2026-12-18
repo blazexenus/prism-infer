@@ -14,13 +14,16 @@ use prism_protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::InferError;
+use crate::frontend::StructuredGrammarPlan;
 use crate::policy::exact_cache::{CachedPayload, ExactCache, ExactCacheKey};
 use crate::policy::pii::{PiiRedactor, RedactStreamRestorer};
 use crate::policy::{normalize_submit_envelope, validate_request_media_limit};
 use crate::scheduler::telemetry::{TelemetryStructuredSummary, global_telemetry};
-use crate::runtime::causal_lm::{GenerateChatRequest, GenerationOutput, SamplingParams};
+use crate::runtime::causal_lm::{
+    GenerateChatRequest, GenerationOutput, PreparedChat, SamplingParams,
+};
 use crate::runtime::pool::ModelPool;
-use crate::runtime::tokenizer::ChatMessageInput;
+use crate::runtime::tokenizer::{ChatMessageInput, StructuredChatMessage};
 use crate::runtime::vision::{MediaAttachment, mix_media_attachments_salt};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +166,21 @@ impl InProcessEngine {
 
     pub fn list_models(&self) -> Vec<ReconcileModelState> {
         self.pool.list_states()
+    }
+
+    /// Prepares structured chat messages (supporting `name`, `tool_call_id`,
+    /// `reasoning_content`, and `tool_calls`) via the target model's Jinja `chat_template`.
+    pub fn prepare_chat_structured(
+        &self,
+        model_id: &str,
+        messages: &[StructuredChatMessage],
+        has_media: bool,
+        grammar: Option<&StructuredGrammarPlan>,
+        tools: Option<&[serde_json::Value]>,
+        explicit_thinking: Option<bool>,
+    ) -> Result<PreparedChat, InferError> {
+        let model = self.pool.get_causal(model_id)?;
+        model.prepare_chat_structured(messages, has_media, grammar, tools, explicit_thinking)
     }
 
     pub fn chat<F>(
@@ -958,6 +976,151 @@ mod tests {
         )?;
         assert!((r1 - r1_hit).abs() < 1e-6);
         assert_eq!(engine.exact_cache().snapshot().hits, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn in_process_prepare_chat_structured_renders_structured_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let cfg = r#"{
+            "model_type": "qwen3",
+            "architectures": ["Qwen3ForCausalLM"],
+            "vocab_size": 16,
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "max_position_embeddings": 64,
+            "tie_word_embeddings": true,
+            "eos_token_id": 15
+        }"#;
+        std::fs::write(dir.join("config.json"), cfg)?;
+        let tok = r#"{
+            "added_tokens": [
+                {"id": 14, "content": "<|im_start|>", "special": true},
+                {"id": 15, "content": "<|im_end|>", "special": true}
+            ],
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "h": 0, "e": 1, "l": 2, "o": 3, "a": 4, "b": 5, "c": 6, "d": 7,
+                    "r": 8, "t": 9, "k": 10, " ": 11, ":": 12, "\n": 13,
+                    "<|im_start|>": 14, "<|im_end|>": 15
+                },
+                "merges": []
+            }
+        }"#;
+        std::fs::write(dir.join("tokenizer.json"), tok)?;
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            r#"{"chat_template":"{% for m in messages %}{{ m.role }}:{{ m.content }}{% if m.reasoning_content %}:{{ m.reasoning_content }}{% endif %}{% if m.tool_call_id %}:{{ m.tool_call_id }}{% endif %}\n{% endfor %}"}"#,
+        )?;
+        let ones_16 = vec![1.0f32; 16];
+        let ones_8 = vec![1.0f32; 8];
+        let w16_16 = vec![0.02f32; 16 * 16];
+        let w8_16 = vec![0.02f32; 8 * 16];
+        let w32_16 = vec![0.02f32; 32 * 16];
+        let w16_32 = vec![0.02f32; 16 * 32];
+        let tensors = [
+            ("model.embed_tokens.weight", vec![16, 16], w16_16.clone()),
+            ("model.norm.weight", vec![16], ones_16.clone()),
+            ("model.layers.0.input_layernorm.weight", vec![16], ones_16.clone()),
+            ("model.layers.0.self_attn.q_proj.weight", vec![16, 16], w16_16.clone()),
+            ("model.layers.0.self_attn.k_proj.weight", vec![8, 16], w8_16.clone()),
+            ("model.layers.0.self_attn.v_proj.weight", vec![8, 16], w8_16),
+            ("model.layers.0.self_attn.o_proj.weight", vec![16, 16], w16_16),
+            ("model.layers.0.self_attn.q_norm.weight", vec![8], ones_8.clone()),
+            ("model.layers.0.self_attn.k_norm.weight", vec![8], ones_8),
+            ("model.layers.0.post_attention_layernorm.weight", vec![16], ones_16),
+            ("model.layers.0.mlp.gate_proj.weight", vec![32, 16], w32_16.clone()),
+            ("model.layers.0.mlp.up_proj.weight", vec![32, 16], w32_16),
+            ("model.layers.0.mlp.down_proj.weight", vec![16, 32], w16_32),
+        ];
+        let mut header = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for (name, shape, data) in &tensors {
+            let start = payload.len() as u64;
+            for &v in data {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+            let end = payload.len() as u64;
+            let mut entry = serde_json::Map::new();
+            entry.insert("dtype".to_owned(), serde_json::Value::String("F32".to_owned()));
+            entry.insert(
+                "shape".to_owned(),
+                serde_json::Value::Array(shape.iter().map(|&d| serde_json::Value::from(d)).collect()),
+            );
+            entry.insert(
+                "data_offsets".to_owned(),
+                serde_json::Value::Array(vec![start.into(), end.into()]),
+            );
+            header.insert((*name).to_owned(), serde_json::Value::Object(entry));
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header))?;
+        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(&payload);
+        std::fs::write(dir.join("model.safetensors"), file_bytes)?;
+
+        let engine = InProcessEngine::initialize(HardwareConfig {
+            accel_backend: prism_protocol::AccelBackend::Cpu,
+            ..Default::default()
+        })?;
+        let state = engine.load_model(
+            ModelSpec {
+                id: "tiny-structured".to_owned(),
+                aliases: Vec::new(),
+                path: dir.to_string_lossy().into_owned(),
+                task: prism_protocol::ModelTaskKind::Chat,
+                quantization: prism_protocol::QuantizationMode::Float,
+                kv_cache_dtype: prism_protocol::KvCacheDtype::Fp16,
+                residency: ResidencyMode::Always,
+                max_context_len: 64,
+                sla_min_kv_tokens: 64,
+                sla_target_tpot_ms: 50,
+                hard_fuse_tpot_ms: 500,
+                mtp_steps: "auto".to_owned(),
+                default_dimensions: None,
+                idle_unload_secs: None,
+                mm_max_images_per_req: None,
+                mm_max_pixels: None,
+                defaults: Default::default(),
+            },
+            None,
+        );
+        assert_eq!(state.runtime_status, EngineRuntimeStatus::Ready);
+
+        let msgs = vec![
+            StructuredChatMessage {
+                role: "assistant".to_owned(),
+                content: "ok".to_owned(),
+                reasoning_content: Some("abc".to_owned()),
+                ..Default::default()
+            },
+            StructuredChatMessage {
+                role: "tool".to_owned(),
+                content: "ok".to_owned(),
+                tool_call_id: Some("call".to_owned()),
+                ..Default::default()
+            },
+        ];
+        let prep =
+            engine.prepare_chat_structured("tiny-structured", &msgs, false, None, None, None)?;
+        let model = engine.pool().get_causal("tiny-structured")?;
+        let decoded = model.tokenizer.decode(prep.tokens());
+        assert!(
+            decoded.contains("abc"),
+            "expected reasoning_content in rendered prompt: {decoded}"
+        );
+        assert!(
+            decoded.contains("call"),
+            "expected tool_call_id in rendered prompt: {decoded}"
+        );
         Ok(())
     }
 }

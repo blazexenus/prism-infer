@@ -361,6 +361,33 @@ impl SafeTensorsStore {
         None
     }
 
+    /// Returns the logical tensor shape without reading or dequantizing tensor data.
+    pub fn tensor_shape(&self, name: &str) -> Result<Vec<usize>, InferError> {
+        if let Some(prism) = &self.prism {
+            let entry = prism
+                .entry(name)
+                .ok_or_else(|| InferError::InvalidArtifact(format!("missing tensor '{name}'")))?;
+            return Ok(entry.shape.clone());
+        }
+        if let Some(gguf) = &self.gguf {
+            let resolved = gguf
+                .resolve_name(name)
+                .ok_or_else(|| InferError::InvalidArtifact(format!("missing tensor '{name}'")))?;
+            return Ok(gguf.tensors[resolved].hf_shape());
+        }
+        let meta = self
+            .meta(name)
+            .ok_or_else(|| InferError::InvalidArtifact(format!("missing tensor '{name}'")))?;
+        let mut shape = meta.shape.clone();
+        if meta.dtype == SafeDtype::U8
+            && self.find_companion_scale_key(name).is_some()
+            && let Some(last) = shape.last_mut()
+        {
+            *last = last.saturating_mul(2);
+        }
+        Ok(shape)
+    }
+
     pub fn tensor_names(&self) -> Vec<String> {
         self.tensors.keys().cloned().collect()
     }
@@ -1028,6 +1055,125 @@ mod tests {
             Err(e) => e,
         };
         assert!(matches!(err2, InferError::InvalidArtifact(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn tensor_shape_covers_safetensors_prism_and_gguf_without_full_dequant()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use half::f16;
+
+        use crate::loader::prism_pack::{PrismWriteTensor, write_prism_v2};
+
+        let dir = tempfile::tempdir()?;
+
+        // 1. Native Safetensors: F32, FP8 + scale_inv, and packed U8 NVFP4 + scale
+        let st_path = dir.path().join("shapes.safetensors");
+        let header = r#"{
+            "w.f32":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]},
+            "w.fp8":{"dtype":"F8_E4M3","shape":[2,4],"data_offsets":[24,32]},
+            "w.fp8_scale_inv":{"dtype":"F32","shape":[2,2],"data_offsets":[32,48]},
+            "w.nvfp4":{"dtype":"U8","shape":[2,4],"data_offsets":[48,56]},
+            "w.nvfp4_scale":{"dtype":"F32","shape":[2,1],"data_offsets":[56,64]}
+        }"#;
+        let mut st = File::create(&st_path)?;
+        st.write_all(&(header.len() as u64).to_le_bytes())?;
+        st.write_all(header.as_bytes())?;
+        for v in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0] {
+            st.write_all(&v.to_le_bytes())?;
+        }
+        st.write_all(&[0x38u8; 8])?;
+        for s in [1.0f32, 2.0, 3.0, 4.0] {
+            st.write_all(&s.to_le_bytes())?;
+        }
+        st.write_all(&[0x21u8; 8])?;
+        for s in [0.5f32, 1.0] {
+            st.write_all(&s.to_le_bytes())?;
+        }
+        drop(st);
+
+        let st_store = SafeTensorsStore::open_file(&st_path)?;
+        assert_eq!(st_store.tensor_shape("w.f32")?, vec![2, 3]);
+        assert_eq!(st_store.tensor_shape("w.fp8")?, vec![2, 4]);
+        assert_eq!(st_store.tensor_shape("w.nvfp4")?, vec![2, 8]);
+        assert_eq!(st_store.tensor_shape("w.nvfp4")?, st_store.read_f32("w.nvfp4")?.0);
+        assert!(matches!(
+            st_store.tensor_shape("w.missing"),
+            Err(InferError::InvalidArtifact(_))
+        ));
+
+        // 2. `.prism` container
+        let prism_path = dir.path().join("shapes.prism");
+        let prism_vals = vec![0.5f32; 15];
+        write_prism_v2(
+            &prism_path,
+            &[PrismWriteTensor::F32 {
+                name: "model.layers.0.self_attn.qkv_proj.weight".to_owned(),
+                shape: vec![3, 5],
+                data: &prism_vals,
+            }],
+        )?;
+        let prism_store = SafeTensorsStore::open_file(&prism_path)?;
+        assert_eq!(
+            prism_store.tensor_shape("model.layers.0.self_attn.qkv_proj.weight")?,
+            vec![3, 5]
+        );
+        assert!(matches!(
+            prism_store.tensor_shape("missing.weight"),
+            Err(InferError::InvalidArtifact(_))
+        ));
+
+        // 3. `.gguf` container (raw GGUF name + HF canonical alias)
+        let gguf_path = dir.path().join("shapes.gguf");
+        let mut buf = Vec::new();
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor
+        buf.extend_from_slice(&1u64.to_le_bytes()); // 1 KV
+        push_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, "qwen3");
+
+        // Tensor: blk.0.attn_q.weight with GGUF dims [32, 4] -> HF shape [4, 32], Q8_0 (type 8)
+        push_str(&mut buf, "blk.0.attn_q.weight");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&32u64.to_le_bytes());
+        buf.extend_from_slice(&4u64.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        while !buf.len().is_multiple_of(32) {
+            buf.push(0);
+        }
+        for _ in 0..4 {
+            buf.extend_from_slice(&f16::from_f32(0.5).to_le_bytes());
+            buf.extend(std::iter::repeat_n(2u8, 32));
+        }
+        std::fs::write(&gguf_path, &buf)?;
+
+        let gguf_store = SafeTensorsStore::open_file(&gguf_path)?;
+        assert_eq!(
+            gguf_store.tensor_shape("blk.0.attn_q.weight")?,
+            vec![4, 32]
+        );
+        assert_eq!(
+            gguf_store.tensor_shape("model.layers.0.self_attn.q_proj.weight")?,
+            vec![4, 32]
+        );
+        assert_eq!(
+            gguf_store.tensor_shape("model.layers.0.self_attn.q_proj.weight")?,
+            gguf_store
+                .read_f32("model.layers.0.self_attn.q_proj.weight")?
+                .0
+        );
+        assert!(matches!(
+            gguf_store.tensor_shape("blk.99.attn_q.weight"),
+            Err(InferError::InvalidArtifact(_))
+        ));
+
         Ok(())
     }
 }

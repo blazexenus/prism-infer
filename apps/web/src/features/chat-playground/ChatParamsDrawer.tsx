@@ -197,6 +197,50 @@ export function ChatParamsDrawer({
           </div>
         </div>
 
+        <div className="space-y-3 border-t border-[var(--border-subtle)] pt-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-[var(--fg-primary)]">
+              Cache Debug Headers
+            </span>
+            {params.noDiskCache ? (
+              <Badge variant="double">Zero-Disk</Badge>
+            ) : params.cacheSalt.trim() ? (
+              <Badge variant="outline">Salted</Badge>
+            ) : (
+              <Badge variant="muted">Policy Default</Badge>
+            )}
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor={`${baseId}-cache-salt`}>X-Prism-Cache-Salt</Label>
+            <Input
+              id={`${baseId}-cache-salt`}
+              value={params.cacheSalt}
+              onChange={(e) => onChange({ ...params, cacheSalt: e.target.value })}
+              placeholder="Optional prefix-cache isolation salt..."
+              className="font-mono text-xs"
+            />
+            <p className="text-[11px] text-[var(--fg-muted)]">
+              Overrides server default salt policy for Radix KV &amp; exact cache.
+            </p>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <Label htmlFor={`${baseId}-nodisk`} className="text-[var(--fg-primary)]">
+                X-Prism-No-Disk-Cache
+              </Label>
+              <p className="text-[11px] text-[var(--fg-muted)]">
+                Bypass disk persistence and isolate cache unless explicit salt is set
+              </p>
+            </div>
+            <Switch
+              id={`${baseId}-nodisk`}
+              label="Enable X-Prism-No-Disk-Cache header"
+              checked={params.noDiskCache}
+              onCheckedChange={(checked) => onChange({ ...params, noDiskCache: checked })}
+            />
+          </div>
+        </div>
+
         <div className="flex items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3">
           <div>
             <Label htmlFor={`${baseId}-thinking`} className="text-[var(--fg-primary)]">

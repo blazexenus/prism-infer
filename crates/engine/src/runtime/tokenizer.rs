@@ -19,6 +19,43 @@ pub struct ChatMessageInput {
     pub content: String,
 }
 
+/// Extended chat message carrying optional tool-call and reasoning fields for `chat_template` rendering.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StructuredChatMessage {
+    pub role: String,
+    pub content: String,
+    pub name: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub reasoning_content: Option<String>,
+    pub tool_calls: Option<Vec<serde_json::Value>>,
+}
+
+impl From<&ChatMessageInput> for StructuredChatMessage {
+    fn from(msg: &ChatMessageInput) -> Self {
+        Self {
+            role: msg.role.clone(),
+            content: msg.content.clone(),
+            name: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            tool_calls: None,
+        }
+    }
+}
+
+impl From<ChatMessageInput> for StructuredChatMessage {
+    fn from(msg: ChatMessageInput) -> Self {
+        Self {
+            role: msg.role,
+            content: msg.content,
+            name: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            tool_calls: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TokenizerKind {
     WordPiece,
@@ -780,6 +817,18 @@ impl HfTokenizer {
         enable_thinking: Option<bool>,
     ) -> String {
         self.chat_template.render(messages, tools, enable_thinking)
+    }
+
+    /// Renders structured chat messages (injecting non-empty `name`, `tool_call_id`,
+    /// `reasoning_content`, and `tool_calls`) via the model's Jinja `chat_template`.
+    pub fn apply_chat_template_structured(
+        &self,
+        messages: &[StructuredChatMessage],
+        tools: Option<&[serde_json::Value]>,
+        enable_thinking: Option<bool>,
+    ) -> String {
+        self.chat_template
+            .render_structured_messages(messages, tools, enable_thinking)
     }
 
     fn encode_wordpiece_into(&self, text: &str, out: &mut Vec<u32>) {

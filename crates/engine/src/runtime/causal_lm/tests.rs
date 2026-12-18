@@ -442,3 +442,150 @@ fn qwen3_embedding_and_reranker_produce_normalized_vec_and_prob()
     assert!((0.0..=1.0).contains(&score) && score.is_finite());
     Ok(())
 }
+
+
+#[test]
+fn generate_chat_with_options_marks_anon_and_unscoped_no_disk_cache_as_request_local()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+
+    let cfg = r#"{
+        "model_type": "qwen3",
+        "architectures": ["Qwen3ForCausalLM"],
+        "vocab_size": 16,
+        "hidden_size": 16,
+        "intermediate_size": 32,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 8,
+        "max_position_embeddings": 512,
+        "tie_word_embeddings": true,
+        "eos_token_id": 15
+    }"#;
+    std::fs::write(dir.join("config.json"), cfg)?;
+    let tok = r#"{
+        "added_tokens": [
+            {"id": 14, "content": "<|im_start|>", "special": true},
+            {"id": 15, "content": "<|im_end|>", "special": true}
+        ],
+        "model": {
+            "type": "BPE",
+            "vocab": {
+                "h": 0, "e": 1, "l": 2, "o": 3, "w": 4, "r": 5, "d": 6,
+                "a": 7, "s": 8, "i": 9, "t": 10, "yes": 11, "no": 12, "\n": 13,
+                "<|im_start|>": 14, "<|im_end|>": 15
+            },
+            "merges": []
+        }
+    }"#;
+    std::fs::write(dir.join("tokenizer.json"), tok)?;
+
+    let ones_16 = vec![1.0f32; 16];
+    let ones_8 = vec![1.0f32; 8];
+    let eye_16: Vec<f32> = (0..16 * 16)
+        .map(|i| if i / 16 == i % 16 { 0.1 } else { 0.01 })
+        .collect();
+    let kv_w = vec![0.02f32; 8 * 16];
+    let mlp_up = vec![0.02f32; 32 * 16];
+    let mlp_down = vec![0.02f32; 16 * 32];
+    let embed: Vec<f32> = (0..16 * 16).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect();
+
+    write_safetensors(
+        &dir.join("model.safetensors"),
+        &[
+            ("model.embed_tokens.weight", vec![16, 16], embed),
+            ("model.norm.weight", vec![16], ones_16.clone()),
+            ("model.layers.0.input_layernorm.weight", vec![16], ones_16.clone()),
+            ("model.layers.0.self_attn.q_proj.weight", vec![16, 16], eye_16.clone()),
+            ("model.layers.0.self_attn.k_proj.weight", vec![8, 16], kv_w.clone()),
+            ("model.layers.0.self_attn.v_proj.weight", vec![8, 16], kv_w),
+            ("model.layers.0.self_attn.o_proj.weight", vec![16, 16], eye_16),
+            ("model.layers.0.self_attn.q_norm.weight", vec![8], ones_8.clone()),
+            ("model.layers.0.self_attn.k_norm.weight", vec![8], ones_8),
+            ("model.layers.0.post_attention_layernorm.weight", vec![16], ones_16),
+            ("model.layers.0.mlp.gate_proj.weight", vec![32, 16], mlp_up.clone()),
+            ("model.layers.0.mlp.up_proj.weight", vec![32, 16], mlp_up),
+            ("model.layers.0.mlp.down_proj.weight", vec![16, 32], mlp_down),
+        ],
+    )?;
+
+    let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+    let arch = ModelArchConfig::from_model_dir(dir)?;
+    let model = CausalLmModel::load_with_quant(
+        &dev,
+        "qwen3-req-local".to_owned(),
+        dir,
+        None,
+        arch,
+        QuantizationMode::Float,
+    )?;
+    let radix = RadixPrefixCache::new(dev.clone(), 16, None);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let params = SamplingParams {
+        max_tokens: 2,
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let msgs = vec![ChatMessageInput {
+        role: "user".to_owned(),
+        content: "hello world hello world".to_owned(),
+    }];
+
+    // 1. Ephemeral `anon:` salt bypasses Radix insertion and never hits.
+    let anon_env = EngineSubmitEnvelope {
+        cache_salt: "anon:1:1:deadbeef".to_owned(),
+        no_disk_cache: false,
+        ..Default::default()
+    };
+    let anon_req = GenerateChatRequest {
+        messages: &msgs,
+        media: &[],
+        params: &params,
+        envelope: &anon_env,
+        cancel: &cancel,
+    };
+    let anon_1 = model.generate_chat(&dev, &radix, &anon_req, |_| {})?;
+    let anon_2 = model.generate_chat(&dev, &radix, &anon_req, |_| {})?;
+    assert_eq!(anon_1.radix_hit_tokens, 0);
+    assert_eq!(anon_2.radix_hit_tokens, 0);
+    assert_eq!(radix.usage_ratio(), 0.0);
+
+    // 2. `no_disk_cache: true` without explicit business salt also stays request-local.
+    let nodisk_env = EngineSubmitEnvelope {
+        cache_salt: String::new(),
+        no_disk_cache: true,
+        ..Default::default()
+    };
+    let nodisk_req = GenerateChatRequest {
+        messages: &msgs,
+        media: &[],
+        params: &params,
+        envelope: &nodisk_env,
+        cancel: &cancel,
+    };
+    let nd_out = model.generate_chat(&dev, &radix, &nodisk_req, |_| {})?;
+    assert_eq!(nd_out.radix_hit_tokens, 0);
+    assert_eq!(radix.usage_ratio(), 0.0);
+
+    // 3. Explicit business salt populates and hits Radix normally.
+    let biz_env = EngineSubmitEnvelope {
+        cache_salt: "exp:team-a:sess".to_owned(),
+        no_disk_cache: false,
+        ..Default::default()
+    };
+    let biz_req = GenerateChatRequest {
+        messages: &msgs,
+        media: &[],
+        params: &params,
+        envelope: &biz_env,
+        cancel: &cancel,
+    };
+    let biz_1 = model.generate_chat(&dev, &radix, &biz_req, |_| {})?;
+    let biz_2 = model.generate_chat(&dev, &radix, &biz_req, |_| {})?;
+    assert_eq!(biz_1.radix_hit_tokens, 0);
+    assert!(radix.usage_ratio() > 0.0);
+    assert!(biz_2.radix_hit_tokens > 0);
+    Ok(())
+}

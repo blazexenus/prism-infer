@@ -1,4 +1,4 @@
-import type { ReconcileModelState } from "@prism-infer/sdk";
+import type { ModelListItem } from "@prism-infer/sdk";
 import { RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useId } from "react";
 import { formatSelectableModelLabel, ModelStatusBadge } from "@/entities/model";
@@ -6,14 +6,16 @@ import { Badge, Button, Label, Select } from "@/shared/ui";
 import type { ChatApiMode } from "./types.ts";
 
 export interface ChatHeaderBarProps {
-  models: readonly ReconcileModelState[];
+  models: readonly ModelListItem[];
   selectedModel: string;
   onSelectModel: (modelId: string) => void;
   onRefreshModels: () => void;
   isRefreshing: boolean;
-  activeModelState: ReconcileModelState | null;
+  activeModelState: ModelListItem | null;
   apiMode: ChatApiMode;
   onApiModeChange: (mode: ChatApiMode) => void;
+  cacheSalt: string;
+  noDiskCache: boolean;
   isStreaming: boolean;
   canClearSession: boolean;
   onClearSession: () => void;
@@ -21,7 +23,7 @@ export interface ChatHeaderBarProps {
   onToggleParams: () => void;
 }
 
-/** Top control bar for ChatPlayground: model selector, protocol toggle, session reset, and params toggle. */
+/** Top control bar for ChatPlayground: model selector, persistence/cache badges, protocol toggle, and params toggle. */
 export function ChatHeaderBar({
   models,
   selectedModel,
@@ -31,6 +33,8 @@ export function ChatHeaderBar({
   activeModelState,
   apiMode,
   onApiModeChange,
+  cacheSalt,
+  noDiskCache,
   isStreaming,
   canClearSession,
   onClearSession,
@@ -38,6 +42,7 @@ export function ChatHeaderBar({
   onToggleParams,
 }: ChatHeaderBarProps) {
   const modelSelectId = useId();
+  const trimmedSalt = cacheSalt.trim();
 
   return (
     <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border-default)] bg-[var(--surface-canvas)] px-4 py-3 sm:px-6">
@@ -57,7 +62,7 @@ export function ChatHeaderBar({
               <option value="">No chat models available</option>
             ) : (
               models.map((model) => (
-                <option key={model.model_id} value={model.model_id}>
+                <option key={model.id} value={model.id}>
                   {formatSelectableModelLabel(model)}
                 </option>
               ))
@@ -79,7 +84,14 @@ export function ChatHeaderBar({
           </Button>
         </div>
         {activeModelState ? <ModelStatusBadge status={activeModelState.runtime_status} /> : null}
-        <Badge variant="muted">Ephemeral · No Disk History</Badge>
+        <Badge variant="outline">Browser LocalStorage</Badge>
+        {noDiskCache ? (
+          <Badge variant="double">No Server Disk Cache</Badge>
+        ) : trimmedSalt ? (
+          <Badge variant="outline">{`Cache Salt: ${trimmedSalt}`}</Badge>
+        ) : (
+          <Badge variant="muted">Server Cache: Default</Badge>
+        )}
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -122,7 +134,7 @@ export function ChatHeaderBar({
           disabled={!canClearSession}
           leftIcon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
         >
-          Clear Session
+          Clear Turns
         </Button>
         <Button
           variant={showParams ? "primary" : "secondary"}

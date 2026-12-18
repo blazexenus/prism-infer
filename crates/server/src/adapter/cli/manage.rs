@@ -6,11 +6,10 @@ use clap::Args;
 use prism_engine::loader::prism_pack::{
     PrismReader, optimize_prism_v3_layout, pack_model_dir_to_prism,
 };
-use prism_engine::loader::pull::{PullRequest, parse_pull_source, pull_model_file_with_auth};
 use prism_engine::placement::config::ModelArchConfig;
 use prism_hal::{HalDevice, PRISM_HAL_ABI_VERSION, cpu_simd_arch_tag};
 use prism_protocol::{
-    AccelBackend, DEFAULT_HAL_PLUGIN_DIR, ModelPullSource, PRISM_ENGINE_VERSION,
+    AccelBackend, DEFAULT_HAL_PLUGIN_DIR, PRISM_ENGINE_VERSION,
     PRISM_FORMAT_VERSION, ReconcileModelState, ReconcileModelTarget, ResidencyMode,
 };
 use serde::Serialize;
@@ -80,22 +79,6 @@ pub struct OptimizeLayoutArgs {
     pub heat: PathBuf,
     #[arg(long, alias = "out")]
     pub output: PathBuf,
-}
-
-#[derive(Debug, Clone, Args)]
-pub struct PullArgs {
-    #[arg(long)]
-    pub source: String,
-    #[arg(long)]
-    pub repo: String,
-    #[arg(long)]
-    pub file: String,
-    #[arg(long)]
-    pub out: PathBuf,
-    #[arg(long)]
-    pub sha256: Option<String>,
-    #[arg(long)]
-    pub revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -542,37 +525,6 @@ pub fn execute_optimize_layout(args: OptimizeLayoutArgs) -> Result<(), CliError>
         layers_optimized = report.layers_optimized,
         experts_reordered = report.experts_reordered,
         "optimized .prism v3 expert layout by heat profile successfully"
-    );
-    print_json(&report)
-}
-
-pub async fn execute_pull(ctx: &CliContext, args: PullArgs) -> Result<(), CliError> {
-    let parsed_source = parse_pull_source(&args.source)?;
-    let auth_token = match parsed_source {
-        ModelPullSource::ModelScope => ctx.modelscope_token.as_deref(),
-        ModelPullSource::HfMirror | ModelPullSource::HuggingFace => ctx.hf_token.as_deref(),
-        ModelPullSource::OfflineBundle => None,
-    };
-    let report = pull_model_file_with_auth(
-        PullRequest {
-            source: parsed_source,
-            repo: args.repo,
-            file: args.file,
-            out_dir: args.out,
-            sha256: args.sha256,
-            revision: args.revision,
-        },
-        auth_token,
-    )
-    .await?;
-    tracing::info!(
-        source = report.source.as_str(),
-        repo = %report.repo,
-        file = %report.file,
-        output_path = %report.output_path,
-        bytes_written = report.bytes_written,
-        verified = report.verified,
-        "pulled model artifact successfully"
     );
     print_json(&report)
 }

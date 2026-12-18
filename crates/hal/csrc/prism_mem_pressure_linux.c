@@ -125,6 +125,10 @@ int prism_mem_pressure_poll(
     out_snapshot->total_bytes = total_bytes;
     out_snapshot->psi_some_avg10 = some_avg10;
     out_snapshot->psi_full_avg10 = full_avg10;
+    out_snapshot->gpu_budget_bytes = 0u;
+    out_snapshot->gpu_current_usage_bytes = 0u;
+    out_snapshot->budget_changed = 0u;
+    out_snapshot->reserved = 0u;
     snprintf(
         out_snapshot->source_tag,
         sizeof(out_snapshot->source_tag),

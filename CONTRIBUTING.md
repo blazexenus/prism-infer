@@ -10,7 +10,7 @@ Thanks for contributing to `prism-infer`. This project is licensed under **MIT**
 
 - **Rust**: `1.99.1` (Edition 2024, pinned in [rust-toolchain.toml](rust-toolchain.toml)); `cargo-nextest` and `cargo-sweep` recommended
 - **Node.js & pnpm**: Node.js `24+` and `pnpm@11.3.0` (for `apps/web` and `packages/sdk`)
-- **Python**: `3.11+` (standard library only, used by `scripts/check_arch.py` and notice scripts)
+- **Workspace automation**: Built-in Rust `cargo xtask` (`xtask/`) and `crates/hal/tools/spirv-gen` (zero Python dependency)
 - **Optional GPU toolchains**: Xcode Command Line Tools (macOS Metal), CUDA Toolkit `12.8+` (CUDA plugin), or a C11 compiler (Vulkan plugin)
 
 ### Code & Architecture Rules
@@ -31,7 +31,7 @@ Run these checks locally before opening a pull request:
 
 ```sh
 pnpm format
-pnpm lint           # Biome + python3 scripts/check_arch.py + cargo clippy --workspace --all-targets -- -D warnings
+pnpm lint           # Biome + cargo xtask check-arch + cargo clippy --workspace --all-targets -- -D warnings
 pnpm typecheck
 pnpm test
 pnpm build:desktop  # Needed when changing apps/desktop or embedded web assets
@@ -49,7 +49,7 @@ By submitting a contribution, you agree that your work is licensed under the [MI
 
 - **Rust**：`1.99.1`（Edition 2024，锁定在 [rust-toolchain.toml](rust-toolchain.toml)），建议安装 `cargo-nextest` 和 `cargo-sweep`
 - **Node.js / pnpm**：Node.js `24+` 与 `pnpm@11.3.0`（用于 `apps/web` 和 `packages/sdk`）
-- **Python**：`3.11+`（仅依赖标准库，用于 `scripts/check_arch.py` 和声明生成脚本）
+- **工程自动化**：内置纯 Rust `cargo xtask`（`xtask/`）与 `crates/hal/tools/spirv-gen`（无需 Python）
 - **可选 GPU 工具链**：Xcode Command Line Tools（macOS Metal）、CUDA Toolkit `12.8+`（CUDA 插件）或 C11 编译器（Vulkan 插件）
 
 ### 架构与编码约定
@@ -70,7 +70,7 @@ By submitting a contribution, you agree that your work is licensed under the [MI
 
 ```sh
 pnpm format
-pnpm lint           # Biome + python3 scripts/check_arch.py + cargo clippy --workspace --all-targets -- -D warnings
+pnpm lint           # Biome + cargo xtask check-arch + cargo clippy --workspace --all-targets -- -D warnings
 pnpm typecheck
 pnpm test
 pnpm build:desktop  # 修改 apps/desktop 或内嵌前端资源时执行

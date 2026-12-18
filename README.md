@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 A local LLM inference engine and desktop app written in Rust. Single binary (`prism`), single config file (`engine.toml`), no database or external services required.
 
-`prism-infer` is currently at **`0.1.0-alpha1`** (pre-release). You can run models directly from the terminal, expose OpenAI- and Anthropic-compatible HTTP APIs, or use the built-in Studio UI (embedded in `/dashboard` or packaged as a native desktop app).
+`prism-infer` is currently at **`0.1.0-alpha2`** (pre-release). You can run models directly from the terminal, expose OpenAI- and Anthropic-compatible HTTP APIs, or use the built-in Studio UI (embedded in `/dashboard` or packaged as a native desktop app).
 
 ## Download & Run
 
@@ -36,11 +36,11 @@ Extract the archive and run `prism` (`prism.exe` on Windows) directly—there ar
 
 ## Supported Hardware
 
-| Backend | Status (`0.1.0-alpha1`) | Notes |
+| Backend | Status (`0.1.0-alpha2`) | Notes |
 | :--- | :--- | :--- |
-| **Apple Silicon (Metal)** | Supported | Built-in. Uses Metal 4 where available with Metal 3 fallback on M1–M4; supports GGUF, Safetensors, FP8/NVFP4, MoE, GDN, and Gemma 4. |
-| **NVIDIA CUDA** | Supported | Dynamic plugins (`cuda13` for R580+ / CUDA 13+, `cuda12` for CUDA 12.x, plus legacy fallback), selected automatically from the host driver. Covers `sm_75` through `sm_120`; no host CUDA Toolkit install needed. |
-| **Vulkan** | Experimental | Dynamic plugin with no Vulkan SDK dependency. Dense full-attention models only; MoE/GDN/PLE fall back to CPU. |
+| **Apple Silicon (Metal)** | Supported | Built-in. Uses Metal 4 where available with Metal 3 fallback on M1–M4; supports GGUF, Safetensors, FP8/NVFP4, MoE (up to 1024E), GDN, Gemma 4, and full Qwen4 (HC/GDN/PLE/QSA + batched prefill). |
+| **NVIDIA CUDA** | Supported | Dynamic plugins (`cuda13` for R580+ / CUDA 13+, `cuda12` for CUDA 12.x, plus legacy fallback), selected automatically from the host driver. Covers `sm_75` through `sm_120a` including Qwen4 QSA/batched prefill and >256E MoE; no host CUDA Toolkit install needed. |
+| **Vulkan** | Practical / Beta | Dynamic plugin with no Vulkan SDK dependency. Fine-grained per-model locks, optional FP16/INT8 KV cache, and dense models (including attention bias); MoE/GDN/PLE/QSA fall back to CPU. |
 | **CPU** | Supported | Built-in with runtime SIMD dispatch (`AVX-512 VNNI`, `AVX2`, `ARM64 NEON`). |
 | **ROCm / Ascend / NPU** | Planned | Config enum reserved; no runtime plugins yet. |
 | **Multi-GPU / `B > 1` GPU batching** | Planned | Current release targets single-GPU + RAM/NVMe tiering and single-sequence active GPU decode (with multi-slot KV prefix switching). |

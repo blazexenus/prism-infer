@@ -2,6 +2,7 @@
 //! and modality-agnostic [`MultimodalRegistry`] for zero-intrusion Vision/Audio dispatch.
 
 pub mod audio_gemma4;
+pub mod cache;
 pub mod gemma4;
 pub mod gemma4_unified;
 pub mod ops;
@@ -17,6 +18,10 @@ use crate::loader::safetensors::SafeTensorsStore;
 use crate::runtime::vision::{EncodedMediaSpan, MediaAttachment, MediaKind, MultimodalEncoder};
 
 pub use audio_gemma4::Gemma4AudioEncoder;
+pub use cache::{
+    CACHE_DTYPE_TAG_F32, DEFAULT_VISION_CACHE_MAX_BYTES, DEFAULT_VISION_CACHE_MAX_ENTRIES,
+    VisionFeatureCache, VisionFeatureCacheKey, VisionFeatureCacheSnapshot, VisionFeatureCacheStats,
+};
 pub use gemma4::Gemma4VisionEncoder;
 pub use gemma4_unified::Gemma4UnifiedVisionEncoder;
 pub use ops::{
@@ -35,6 +40,7 @@ pub use qwen_vl::QwenVlVisionEncoder;
 #[derive(Default)]
 pub struct MultimodalRegistry {
     encoders: Vec<Arc<dyn MultimodalEncoder>>,
+    feature_cache: VisionFeatureCache,
 }
 
 impl MultimodalRegistry {
@@ -43,12 +49,21 @@ impl MultimodalRegistry {
     pub fn empty() -> Self {
         Self {
             encoders: Vec::new(),
+            feature_cache: VisionFeatureCache::new(),
         }
+    }
+
+    /// Configures explicit byte and entry bounds for the in-memory feature cache, clearing prior entries.
+    #[must_use]
+    pub fn with_feature_cache_limits(mut self, max_bytes: usize, max_entries: usize) -> Self {
+        self.feature_cache = VisionFeatureCache::with_limits(max_bytes, max_entries);
+        self
     }
 
     /// Registers a multimodal encoder implementation into the registry.
     pub fn register(&mut self, encoder: Arc<dyn MultimodalEncoder>) {
         self.encoders.push(encoder);
+        self.feature_cache.clear();
     }
 
     /// Returns `true` if at least one multimodal encoder is registered.
@@ -69,6 +84,33 @@ impl MultimodalRegistry {
         self.encoders.iter().find(|enc| enc.supports_kind(kind))
     }
 
+    fn encoder_with_slot_for(
+        &self,
+        kind: MediaKind,
+    ) -> Option<(usize, &Arc<dyn MultimodalEncoder>)> {
+        self.encoders
+            .iter()
+            .enumerate()
+            .find(|(_, enc)| enc.supports_kind(kind))
+    }
+
+    /// Returns a point-in-time snapshot of the registry's feature cache statistics.
+    #[must_use]
+    pub fn feature_cache_stats(&self) -> VisionFeatureCacheSnapshot {
+        self.feature_cache.snapshot()
+    }
+
+    /// Returns a shared handle to the feature cache's atomic counters.
+    #[must_use]
+    pub fn feature_cache_stats_handle(&self) -> Arc<VisionFeatureCacheStats> {
+        self.feature_cache.stats_handle()
+    }
+
+    /// Purges all cached feature entries belonging to `cache_salt`.
+    pub fn purge_feature_cache_salt(&self, cache_salt: &str) {
+        self.feature_cache.purge_salt(cache_salt);
+    }
+
     /// Dispatches `attachment` to the matching registered encoder.
     pub fn encode_media(
         &self,
@@ -82,6 +124,48 @@ impl MultimodalRegistry {
             ))
         })?;
         encoder.encode_media(device, attachment)
+    }
+
+    /// Dispatches `attachment` through the bounded in-memory LRU feature cache keyed by
+    /// `(media_sha256, encoder_fingerprint, preprocess_cfg_hash, dtype_tag, cache_salt)`.
+    ///
+    /// Cache hits return the cached [`EncodedMediaSpan`] without re-running the encoder.
+    /// When `no_disk_cache == true`, features are never persisted to disk and are marked
+    /// `volatile_zeroize = true` so their `Vec<f32>` buffers are overwritten with `0.0` on
+    /// LRU eviction or `Drop`.
+    pub fn encode_media_cached(
+        &self,
+        device: &HalDevice,
+        attachment: &MediaAttachment,
+        cache_salt: &str,
+        no_disk_cache: bool,
+    ) -> Result<EncodedMediaSpan, InferError> {
+        let (encoder_slot, encoder) = self.encoder_with_slot_for(attachment.kind).ok_or_else(|| {
+            InferError::InvalidRequest(format!(
+                "no multimodal encoder registered for modality '{}'",
+                attachment.kind.as_str()
+            ))
+        })?;
+        let preprocess_cfg_hash = cache::compute_preprocess_cfg_hash(
+            encoder.vision_config(),
+            attachment.kind,
+            &attachment.mime_type,
+            encoder.output_hidden_size(),
+        );
+        let encoder_fingerprint = cache::compute_encoder_fingerprint(
+            encoder_slot,
+            encoder.as_ref(),
+            preprocess_cfg_hash,
+        );
+        let key = VisionFeatureCacheKey {
+            media_sha256: attachment.sha256,
+            encoder_fingerprint,
+            preprocess_cfg_hash,
+            dtype_tag: CACHE_DTYPE_TAG_F32,
+            cache_salt: cache_salt.to_owned(),
+        };
+        self.feature_cache
+            .get_or_encode_with(key, no_disk_cache, || encoder.encode_media(device, attachment))
     }
 
     /// Auto-detects and loads multimodal encoders from model architecture metadata and safetensors shards.
@@ -543,6 +627,89 @@ mod tests {
             MediaKind::Audio, "audio/wav", base64::engine::general_purpose::STANDARD.encode(&wav),
         ))?;
         assert_eq!((aud_span.kind, aud_span.hidden_size, aud_span.grid_thw), (MediaKind::Audio, 12, None));
+        Ok(())
+    }
+
+    #[test]
+    fn registry_encode_media_cached_hits_isolates_salts_evicts_and_volatile_zeroizes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingImageEncoder {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl MultimodalEncoder for CountingImageEncoder {
+            fn supported_kinds(&self) -> &[MediaKind] {
+                &[MediaKind::Image]
+            }
+
+            fn output_hidden_size(&self) -> usize {
+                4
+            }
+
+            fn encode_media(
+                &self,
+                _device: &HalDevice,
+                attachment: &MediaAttachment,
+            ) -> Result<EncodedMediaSpan, InferError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(EncodedMediaSpan {
+                    kind: MediaKind::Image,
+                    num_tokens: 2,
+                    hidden_size: 4,
+                    embeddings: vec![n as f32; 8],
+                    sha256: attachment.sha256,
+                    grid_thw: None,
+                    spatial_merge_size: 1,
+                })
+            }
+        }
+
+        let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        // Capacity: 2 entries * (8 floats * 4 bytes = 32 bytes) = 64 bytes
+        let mut reg = MultimodalRegistry::empty().with_feature_cache_limits(64, 2);
+        reg.register(Arc::new(CountingImageEncoder {
+            calls: Arc::clone(&calls),
+        }));
+        let stats_handle = reg.feature_cache_stats_handle();
+
+        let img_a = MediaAttachment::from_base64(MediaKind::Image, "image/png", "AAAA");
+        let img_b = MediaAttachment::from_base64(MediaKind::Image, "image/png", "BBBB");
+        let img_c = MediaAttachment::from_base64(MediaKind::Image, "image/png", "CCCC");
+
+        // 1. Same image + same salt -> 1 encode call, 2nd call is zero-reencode hit
+        let span_a1 = reg.encode_media_cached(&dev, &img_a, "tenant:1", true)?;
+        let span_a2 = reg.encode_media_cached(&dev, &img_a, "tenant:1", true)?;
+        assert_eq!(span_a1, span_a2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(reg.feature_cache_stats().hits, 1);
+        assert_eq!(reg.feature_cache_stats().misses, 1);
+
+        // 2. Same image + different salt -> isolated miss
+        let span_a_other_salt = reg.encode_media_cached(&dev, &img_a, "tenant:2", true)?;
+        assert_ne!(span_a_other_salt.embeddings, span_a1.embeddings);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 3. Different image -> miss; capacity=2 evicts LRU (img_a @ tenant:1) and volatile-zeroes 8 floats
+        let _span_b = reg.encode_media_cached(&dev, &img_b, "tenant:1", true)?;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(stats_handle.evictions(), 1);
+        assert_eq!(stats_handle.volatile_zeroized_entries(), 1);
+        assert_eq!(stats_handle.volatile_zeroized_floats(), 8);
+
+        // 4. Another image -> evicts (img_a @ tenant:2)
+        let _span_c = reg.encode_media_cached(&dev, &img_c, "tenant:1", true)?;
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(stats_handle.evictions(), 2);
+        assert_eq!(stats_handle.volatile_zeroized_entries(), 2);
+        assert_eq!(stats_handle.volatile_zeroized_floats(), 16);
+
+        // 5. Dropping registry volatile-zeroes remaining 2 no_disk_cache entries (16 more floats)
+        drop(reg);
+        assert_eq!(stats_handle.volatile_zeroized_entries(), 4);
+        assert_eq!(stats_handle.volatile_zeroized_floats(), 32);
         Ok(())
     }
 }

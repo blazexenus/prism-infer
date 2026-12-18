@@ -1,6 +1,6 @@
 {
   "name": "@prism-infer/sdk",
-  "version": "0.1.0-alpha1",
+  "version": "0.1.0-alpha2",
   "license": "MIT",
   "private": true,
   "type": "module",

@@ -62,6 +62,19 @@ impl Default for PrismVulkanProbeCapsRaw {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Default)]
+struct PrismVulkanGraphCapsRaw {
+    supports_fine_grained_locking: u32,
+    supports_fp16_kv: u32,
+    supports_int8_kv: u32,
+    supports_dense_bias: u32,
+    supports_prefill_quant_fallback_diag: u32,
+    max_head_dim: u32,
+    fp16_kv_head_dim_align: u32,
+    int8_kv_head_dim_align: u32,
+}
+
 unsafe extern "C" {
     fn prism_hal_vulkan_vtable() -> *const PrismHalVTableRaw;
     fn prism_hal_vulkan_graph_vtable() -> *const c_void;
@@ -72,6 +85,7 @@ unsafe extern "C" {
     fn prism_vulkan_quant_spirv_module_count() -> usize;
     fn prism_vulkan_ggml_spirv_module_count() -> usize;
     fn prism_vulkan_graph_spirv_module_count() -> usize;
+    fn prism_vulkan_fp16_kv_spirv_module_count() -> usize;
     fn prism_vulkan_get_spirv_module_info(
         idx: usize,
         out_name: *mut *const c_char,
@@ -104,7 +118,21 @@ unsafe extern "C" {
         out_version: *mut u32,
         out_checksum: *mut u32,
     ) -> c_int;
+    fn prism_vulkan_get_fp16_kv_spirv_module_info(
+        idx: usize,
+        out_name: *mut *const c_char,
+        out_words: *mut usize,
+        out_magic: *mut u32,
+        out_version: *mut u32,
+        out_checksum: *mut u32,
+    ) -> c_int;
     fn prism_vulkan_probe_caps(out_caps: *mut PrismVulkanProbeCapsRaw) -> c_int;
+    fn prism_vulkan_graph_caps(out_caps: *mut PrismVulkanGraphCapsRaw) -> c_int;
+    fn prism_vk_graph_diag_quant_prefill_fallbacks(
+        model_handle: u64,
+        out_calls: *mut u64,
+        out_tokens: *mut u64,
+    ) -> c_int;
 }
 
 /// Returns the statically compiled ABI 210 `PrismGpuGraphVTable` pointer for built-in Vulkan.
@@ -141,6 +169,55 @@ pub struct VulkanBackendCaps {
     pub total_memory_bytes: u64,
     pub arch_tag: String,
     pub device_name: String,
+}
+
+/// Graph runtime capability flags reported by `prism_hal_vulkan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VulkanGraphCaps {
+    pub supports_fine_grained_locking: bool,
+    pub supports_fp16_kv: bool,
+    pub supports_int8_kv: bool,
+    pub supports_dense_bias: bool,
+    pub supports_prefill_quant_fallback_diag: bool,
+    pub max_head_dim: u32,
+    pub fp16_kv_head_dim_align: u32,
+    pub int8_kv_head_dim_align: u32,
+}
+
+/// Queries the built-in Vulkan full-graph runtime capabilities (locking, KV dtypes, dense bias, diagnostics).
+pub fn query_vulkan_graph_caps() -> Result<VulkanGraphCaps, HalError> {
+    let mut raw = PrismVulkanGraphCapsRaw::default();
+    let rc = unsafe { prism_vulkan_graph_caps(&raw mut raw) };
+    if rc != 0 {
+        return Err(HalError::Unavailable(format!(
+            "prism_vulkan_graph_caps failed with code {rc}"
+        )));
+    }
+    Ok(VulkanGraphCaps {
+        supports_fine_grained_locking: raw.supports_fine_grained_locking != 0,
+        supports_fp16_kv: raw.supports_fp16_kv != 0,
+        supports_int8_kv: raw.supports_int8_kv != 0,
+        supports_dense_bias: raw.supports_dense_bias != 0,
+        supports_prefill_quant_fallback_diag: raw.supports_prefill_quant_fallback_diag != 0,
+        max_head_dim: raw.max_head_dim,
+        fp16_kv_head_dim_align: raw.fp16_kv_head_dim_align,
+        int8_kv_head_dim_align: raw.int8_kv_head_dim_align,
+    })
+}
+
+/// Queries quantized prefill 1D-GEMV fallback diagnostics `(calls, tokens)` for an active Vulkan graph handle.
+pub fn query_quant_prefill_fallbacks(model_handle: u64) -> Result<(u64, u64), HalError> {
+    let mut calls = 0u64;
+    let mut tokens = 0u64;
+    let rc = unsafe {
+        prism_vk_graph_diag_quant_prefill_fallbacks(model_handle, &raw mut calls, &raw mut tokens)
+    };
+    if rc != 0 {
+        return Err(HalError::InvalidArgument(format!(
+            "invalid Vulkan graph handle {model_handle} for prefill fallback diagnostics"
+        )));
+    }
+    Ok((calls, tokens))
 }
 
 /// Result of probing `prism_hal_vulkan` (plugin discovery + runtime hardware capability probe).
@@ -297,6 +374,15 @@ pub fn validate_graph_spirv_modules() -> Result<Vec<SpirvModuleHeaderInfo>, HalE
     )
 }
 
+/// Validates and returns header info for the FP16 KV Vulkan Full-Graph SPIR-V 1.3 compute modules
+/// (`rope_kv_f16`, `gqa_attn_kv_f16`).
+pub fn validate_fp16_kv_spirv_modules() -> Result<Vec<SpirvModuleHeaderInfo>, HalError> {
+    validate_spirv_group(
+        prism_vulkan_fp16_kv_spirv_module_count,
+        prism_vulkan_get_fp16_kv_spirv_module_info,
+    )
+}
+
 /// Probes `prism_hal_vulkan` plugin discovery and hardware capabilities across `search_dirs`.
 #[must_use]
 pub fn probe_vulkan_plugin_caps(search_dirs: &[&Path]) -> VulkanCapabilityProbe {
@@ -435,132 +521,4 @@ fn caps_from_raw(raw: &PrismVulkanProbeCapsRaw) -> VulkanBackendCaps {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    #[cfg(target_os = "macos")]
-    use crate::HalError;
-
-    use super::{
-        PRISM_SPIRV_MAGIC, PRISM_SPIRV_VERSION_1_3, PRISM_VULKAN_TDR_MAX_CHUNK_TOKENS,
-        VulkanCapabilityProbe, builtin_vulkan_graph_vtable_ptr, prism_hal_vulkan_vtable,
-        probe_vulkan_plugin_caps, validate_embedded_spirv_modules, validate_ggml_spirv_modules,
-        validate_graph_spirv_modules, validate_quantized_spirv_modules,
-    };
-
-    #[test]
-    fn embedded_spirv_modules_have_valid_magic_version_and_checksum()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let modules = validate_embedded_spirv_modules()?;
-        let names: Vec<&str> = modules.iter().map(|m| m.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["vec_rmsnorm", "silu_mul", "gemv_f32", "wht_block"]
-        );
-        for m in &modules {
-            assert_eq!(m.magic, PRISM_SPIRV_MAGIC);
-            assert_eq!(m.version, PRISM_SPIRV_VERSION_1_3);
-            assert!(m.word_count >= 64, "module {} unexpectedly tiny", m.name);
-            assert_ne!(m.checksum, 0);
-        }
-
-        let qmods = validate_quantized_spirv_modules()?;
-        let qnames: Vec<&str> = qmods.iter().map(|m| m.name.as_str()).collect();
-        assert_eq!(qnames, vec!["gemv_w8a32", "gemv_w4a32"]);
-        for m in &qmods {
-            assert_eq!(m.magic, PRISM_SPIRV_MAGIC);
-            assert_eq!(m.version, PRISM_SPIRV_VERSION_1_3);
-            assert!(m.word_count >= 256, "quant module {} unexpectedly tiny", m.name);
-            assert_ne!(m.checksum, 0);
-        }
-
-        let gmods = validate_ggml_spirv_modules()?;
-        let gnames: Vec<&str> = gmods.iter().map(|m| m.name.as_str()).collect();
-        assert_eq!(gnames, vec!["ggml_gemv_std", "ggml_gemv_k", "ggml_gemv_iq"]);
-        for m in &gmods {
-            assert_eq!(m.magic, PRISM_SPIRV_MAGIC);
-            assert_eq!(m.version, PRISM_SPIRV_VERSION_1_3);
-            assert!(
-                m.word_count >= 1024,
-                "ggml module {} unexpectedly tiny",
-                m.name
-            );
-            assert_ne!(m.checksum, 0);
-        }
-
-        let gr_mods = validate_graph_spirv_modules()?;
-        let gr_names: Vec<&str> = gr_mods.iter().map(|m| m.name.as_str()).collect();
-        assert_eq!(
-            gr_names,
-            vec![
-                "embed_f16",
-                "rmsnorm",
-                "rope_kv8",
-                "gqa_attn_kv8",
-                "act_mul",
-                "elem_ops",
-                "argmax"
-            ]
-        );
-        for m in &gr_mods {
-            assert_eq!(m.magic, PRISM_SPIRV_MAGIC);
-            assert_eq!(m.version, PRISM_SPIRV_VERSION_1_3);
-            assert!(
-                m.word_count >= 500,
-                "graph module {} unexpectedly tiny",
-                m.name
-            );
-            assert_ne!(m.checksum, 0);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn vulkan_builtin_graph_vtable_exposes_abi210_and_all_entrypoints()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let ptr = builtin_vulkan_graph_vtable_ptr()
-            .ok_or("vulkan graph vtable pointer missing")?;
-        let abi_ptr = ptr.cast::<u32>();
-        let abi_version = unsafe { *abi_ptr };
-        assert_eq!(abi_version, crate::PRISM_HAL_ABI_VERSION);
-        Ok(())
-    }
-
-    #[test]
-    fn vulkan_builtin_vtable_exposes_abi210_and_enforces_macos_moltenvk_ban() {
-        let vt = unsafe { &*prism_hal_vulkan_vtable() };
-        assert_eq!(vt.abi_version, crate::PRISM_HAL_ABI_VERSION);
-        assert_eq!(vt.backend_kind, 5);
-        assert!(vt.probe_device.is_some());
-        assert!(vt.gemv_w8a32_resident.is_some());
-        assert!(vt.gemv_w4a32_resident.is_some());
-        assert!(vt.exec_plan_compile.is_some());
-        assert!(vt.all_reduce_sum_f32.is_some());
-
-        let missing = Path::new("/nonexistent-prism-vulkan-dir");
-        let probe = probe_vulkan_plugin_caps(&[missing]);
-        assert_eq!(probe.caps.tdr_chunk_tokens, PRISM_VULKAN_TDR_MAX_CHUNK_TOKENS);
-
-        #[cfg(target_os = "macos")]
-        {
-            assert!(VulkanCapabilityProbe::is_moltenvk_blocked_on_macos());
-            assert!(probe.caps.blocked_moltenvk_on_macos);
-            assert!(!probe.caps.driver_available);
-            assert!(!probe.is_usable());
-            assert!(matches!(
-                VulkanCapabilityProbe::probe_builtin_vtable(),
-                Err(HalError::Unavailable(_))
-            ));
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            assert!(!VulkanCapabilityProbe::is_moltenvk_blocked_on_macos());
-            assert!(!probe.caps.blocked_moltenvk_on_macos);
-            if let Ok(caps) = VulkanCapabilityProbe::probe_builtin_vtable() {
-                assert!(caps.driver_available);
-                assert_ne!(caps.device_uuid, [0; 16]);
-            }
-        }
-    }
-}
+mod tests;

@@ -37,33 +37,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: version-check-xtask
+
       - name: Validate VERSION, Cargo.toml, tag, and label
         id: meta
-        run: |
-          python3 - <<'PY'
-          import os, pathlib, re, tomllib
-
-          version = pathlib.Path("VERSION").read_text(encoding="utf-8").strip()
-          cargo_version = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-          if version != cargo_version:
-              raise SystemExit(f"VERSION ({version}) disagrees with Cargo.toml ({cargo_version})")
-
-          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
-          ref_name = os.environ.get("GITHUB_REF_NAME", "")
-          if ref_type == "tag" and ref_name != f"v{version}":
-              raise SystemExit(f"Git tag {ref_name!r} does not match VERSION v{version}")
-
-          label = os.environ.get("INPUT_LABEL", "").strip()
-          if label and not re.fullmatch(r"-[A-Za-z0-9]+", label):
-              raise SystemExit(f"Invalid prerelease label {label!r}: must start with '-' followed by ASCII alphanumeric characters")
-
-          bundle = f"prism-infer-{version}{label}"
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"version={version}\n")
-              out.write(f"label={label}\n")
-              out.write(f"bundle={bundle}\n")
-          print(f"Verified version={version} label={label!r} bundle={bundle}")
-          PY
+        run: cargo xtask verify-version
         env:
           INPUT_LABEL: ${{ github.event.inputs.label || '' }}
 
@@ -89,10 +70,6 @@ jobs:
           rustup show active-toolchain
           rustc -vV
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.11'
-
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
@@ -113,23 +90,15 @@ jobs:
         run: cargo build --locked --release -p prism-server --bin prism --features embed-web-ui
 
       - name: Verify macOS minos 13.0 guardrail (otool -l)
-        run: |
-          python3 - <<'PY'
-          import re, subprocess
-
-          txt = subprocess.check_output(["otool", "-l", "target/release/prism"], text=True)
-          minos = re.findall(r"^\s*minos\s+(\S+)", txt, re.M)
-          print("Detected Mach-O minos:", minos)
-          assert minos == ["13.0"], f"Expected minos ['13.0'], got {minos}"
-          PY
+        run: cargo xtask check-binary-abi --macos-minos target/release/prism --expected 13.0
 
       - name: Collect notices, package CLI, and smoke-test
         env:
           VERSION: ${{ needs.version-check.outputs.version }}
           LABEL: ${{ needs.version-check.outputs.label }}
         run: |
-          python3 scripts/collect_notices.py
-          python3 scripts/package_release.py macos-arm64 \
+          cargo xtask collect-notices
+          cargo xtask package-release macos-arm64 \
             --mode cli \
             --binary target/release/prism \
             --label="$LABEL"
@@ -137,30 +106,41 @@ jobs:
           ditto -x -k "target/packages/prism-infer-cli-${VERSION}${LABEL}-macos-arm64.zip" target/smoke
           UNPACKED="target/smoke/prism-infer-cli-${VERSION}${LABEL}-macos-arm64"
           "${UNPACKED}/prism" --json doctor
-          python3 scripts/verify_release.py "$UNPACKED" --allow-no-model
+          cargo xtask verify-release "$UNPACKED" --allow-no-model
 
       - name: Build macOS GUI (Tauri), verify minos 13.0, and collect .dmg
         env:
           VERSION: ${{ needs.version-check.outputs.version }}
           LABEL: ${{ needs.version-check.outputs.label }}
         run: |
+          rm -rf target/gui-stage
+          mkdir -p target/gui-stage/sidecar
+          cp target/release/prism target/gui-stage/sidecar/prism
+          chmod +x target/gui-stage/sidecar/prism
+          cargo xtask write-tauri-gui-config --sidecar "../../target/gui-stage/sidecar/prism"
           (
             cd apps/desktop
-            pnpm dlx @tauri-apps/cli@2 build --ci --features desktop-shell --bundles dmg --config '{"build":{"beforeBuildCommand":""}}'
+            pnpm dlx @tauri-apps/cli@2 build --ci --features desktop-shell --bundles dmg --config ../../target/tauri-gui-config.json
           )
-          python3 - <<'PY'
-          import re, subprocess
-
-          txt = subprocess.check_output(["otool", "-l", "target/release/prism-desktop"], text=True)
-          minos = re.findall(r"^\s*minos\s+(\S+)", txt, re.M)
-          print("Detected GUI Mach-O minos:", minos)
-          assert minos == ["13.0"], f"Expected minos ['13.0'], got {minos}"
-          PY
-          python3 scripts/package_release.py macos-arm64 \
+          test -x "target/release/bundle/macos/Prism Infer.app/Contents/Resources/sidecar/prism"
+          cargo xtask check-binary-abi --macos-minos target/release/prism-desktop --expected 13.0
+          cargo xtask check-binary-abi --macos-minos "target/release/bundle/macos/Prism Infer.app/Contents/Resources/sidecar/prism" --expected 13.0
+          cargo xtask package-release macos-arm64 \
             --mode gui \
             --bundle-dir target/release/bundle \
             --label="$LABEL"
-          test -f "target/packages/prism-infer-gui-${VERSION}${LABEL}-macos-arm64.dmg"
+          DMG_PATH="target/packages/prism-infer-gui-${VERSION}${LABEL}-macos-arm64.dmg"
+          test -f "$DMG_PATH"
+          DMG_MNT="$(mktemp -d)"
+          cleanup_dmg() {
+            hdiutil detach "$DMG_MNT" >/dev/null 2>&1 || hdiutil detach -force "$DMG_MNT" >/dev/null 2>&1 || true
+            rmdir "$DMG_MNT" >/dev/null 2>&1 || true
+          }
+          trap cleanup_dmg EXIT
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$DMG_MNT" "$DMG_PATH"
+          test -x "${DMG_MNT}/Prism Infer.app/Contents/Resources/sidecar/prism"
+          cleanup_dmg
+          trap - EXIT
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -187,10 +167,6 @@ jobs:
         run: |
           rustup show active-toolchain
           rustc -vV
-
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.11'
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -251,36 +227,38 @@ jobs:
           test -f target/hal/prism_hal_cuda13.dll
           test -f target/hal/prism_hal_cuda12.dll
           cargo build --locked --release -p prism-server --bin prism --features embed-web-ui
-          python scripts/collect_notices.py
-          python scripts/package_release.py windows-x64 \
+          cargo xtask collect-notices
+          cargo xtask package-release windows-x64 \
             --mode cli \
             --binary target/release/prism.exe \
             --label="$LABEL"
           mkdir -p target/smoke
-          python -m zipfile -e "target/packages/prism-infer-cli-${VERSION}${LABEL}-windows-x64.zip" target/smoke
+          cargo xtask extract-zip "target/packages/prism-infer-cli-${VERSION}${LABEL}-windows-x64.zip" target/smoke
           UNPACKED="target/smoke/prism-infer-cli-${VERSION}${LABEL}-windows-x64"
           "${UNPACKED}/prism.exe" --json doctor
-          python scripts/verify_release.py "$UNPACKED" --allow-no-model
+          cargo xtask verify-release "$UNPACKED" --allow-no-model
 
       - name: Build Windows GUI (Tauri) and collect installer
         env:
           VERSION: ${{ needs.version-check.outputs.version }}
           LABEL: ${{ needs.version-check.outputs.label }}
         run: |
-          python - <<'PY'
-          import json, pathlib
-
-          cfg = {
-              "build": {"beforeBuildCommand": ""},
-              "bundle": {"resources": {"../../target/hal/prism_hal_*.dll": "hal/"}},
-          }
-          pathlib.Path("target/tauri-gui-config.json").write_text(json.dumps(cfg), encoding="utf-8")
-          PY
+          rm -rf target/gui-stage
+          mkdir -p target/gui-stage/sidecar
+          cp target/release/prism.exe target/gui-stage/sidecar/prism.exe
+          cargo xtask write-tauri-gui-config \
+            --hal-glob "../../target/hal/prism_hal_*.dll" \
+            --sidecar "../../target/gui-stage/sidecar/prism.exe"
           (
             cd apps/desktop
             pnpm dlx @tauri-apps/cli@2 build --ci --features desktop-shell --bundles nsis --config ../../target/tauri-gui-config.json
           )
-          python scripts/package_release.py windows-x64 \
+          test -f target/gui-stage/sidecar/prism.exe
+          test -f target/release/sidecar/prism.exe
+          test -f target/release/hal/prism_hal_vulkan.dll
+          test -f target/release/hal/prism_hal_cuda13.dll
+          test -f target/release/hal/prism_hal_cuda12.dll
+          cargo xtask package-release windows-x64 \
             --mode gui \
             --bundle-dir target/release/bundle \
             --label="$LABEL"
@@ -311,10 +289,6 @@ jobs:
         run: |
           rustup show active-toolchain
           rustc -vV
-
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.11'
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -368,6 +342,7 @@ jobs:
                 -gencode arch=compute_90,code=sm_90 \
                 -gencode arch=compute_120,code=sm_120 \
                 -gencode arch=compute_120,code=compute_120 \
+                -gencode arch=compute_120a,code=sm_120a \
                 crates/hal/csrc/prism_hal_cuda_plugin.cu \
                 -ldl -o "target/hal/${out_name}"
             docker rmi "$image" || true
@@ -379,28 +354,11 @@ jobs:
       - name: Build prism and verify GLIBC <= 2.35 guardrail (readelf -V)
         run: |
           cargo build --locked --release -p prism-server --bin prism --features embed-web-ui
-          python3 - <<'PY'
-          import pathlib, re, subprocess
-
-          expected = [
-              pathlib.Path("target/release/prism"),
-              pathlib.Path("target/hal/libprism_hal_vulkan.so"),
-              pathlib.Path("target/hal/libprism_hal_cuda13.so"),
-              pathlib.Path("target/hal/libprism_hal_cuda12.so"),
-          ]
-          for p in expected:
-              assert p.is_file(), f"Missing built artifact: {p}"
-
-          for p in [pathlib.Path("target/release/prism"), *sorted(pathlib.Path("target/hal").glob("*.so"))]:
-              out = subprocess.check_output(["readelf", "-V", str(p)], text=True)
-              versions = [
-                  (int(major), int(minor), int(patch or 0))
-                  for major, minor, patch in re.findall(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", out)
-              ]
-              max_ver = max(versions) if versions else (0, 0, 0)
-              print(f"{p}: max GLIBC_{max_ver[0]}.{max_ver[1]}.{max_ver[2]}")
-              assert max_ver <= (2, 35, 0), f"{p} exceeds GLIBC 2.35 ceiling: {max_ver}"
-          PY
+          test -f target/release/prism
+          test -f target/hal/libprism_hal_vulkan.so
+          test -f target/hal/libprism_hal_cuda13.so
+          test -f target/hal/libprism_hal_cuda12.so
+          cargo xtask check-binary-abi --linux-glibc target/release/prism target/hal --max 2.35.0
 
       - name: Collect notices, package CLI, include source tarball, and smoke-test
         env:
@@ -408,8 +366,8 @@ jobs:
           BUNDLE: ${{ needs.version-check.outputs.bundle }}
           LABEL: ${{ needs.version-check.outputs.label }}
         run: |
-          python3 scripts/collect_notices.py
-          python3 scripts/package_release.py linux-x64 \
+          cargo xtask collect-notices
+          cargo xtask package-release linux-x64 \
             --mode cli \
             --binary target/release/prism \
             --label="$LABEL"
@@ -419,7 +377,7 @@ jobs:
           tar -xzf "target/packages/prism-infer-cli-${VERSION}${LABEL}-linux-x64.tar.gz" -C target/smoke
           UNPACKED="target/smoke/prism-infer-cli-${VERSION}${LABEL}-linux-x64"
           "${UNPACKED}/prism" --json doctor
-          python3 scripts/verify_release.py "$UNPACKED" --allow-no-model
+          cargo xtask verify-release "$UNPACKED" --allow-no-model
 
       - name: Build Linux x64 GUI (Tauri), verify GLIBC <= 2.35, and collect installers
         env:
@@ -427,39 +385,44 @@ jobs:
           LABEL: ${{ needs.version-check.outputs.label }}
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
-          python3 - <<'PY'
-          import json, pathlib
-
-          cfg = {
-              "build": {"beforeBuildCommand": ""},
-              "bundle": {"resources": {"../../target/hal/libprism_hal_*.so": "hal/"}},
-          }
-          pathlib.Path("target/tauri-gui-config.json").write_text(json.dumps(cfg), encoding="utf-8")
-          PY
+          rm -rf target/gui-stage
+          mkdir -p target/gui-stage/sidecar
+          cp target/release/prism target/gui-stage/sidecar/prism
+          chmod +x target/gui-stage/sidecar/prism
+          cargo xtask write-tauri-gui-config \
+            --hal-glob "../../target/hal/libprism_hal_*.so" \
+            --sidecar "../../target/gui-stage/sidecar/prism"
           (
             cd apps/desktop
             pnpm dlx @tauri-apps/cli@2 build --ci --features desktop-shell --bundles deb,appimage --config ../../target/tauri-gui-config.json
           )
-          python3 - <<'PY'
-          import pathlib, re, subprocess
-
-          gui_bin = pathlib.Path("target/release/prism-desktop")
-          assert gui_bin.is_file(), f"Missing built artifact: {gui_bin}"
-          out = subprocess.check_output(["readelf", "-V", str(gui_bin)], text=True)
-          versions = [
-              (int(major), int(minor), int(patch or 0))
-              for major, minor, patch in re.findall(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", out)
-          ]
-          max_ver = max(versions) if versions else (0, 0, 0)
-          print(f"{gui_bin}: max GLIBC_{max_ver[0]}.{max_ver[1]}.{max_ver[2]}")
-          assert max_ver <= (2, 35, 0), f"{gui_bin} exceeds GLIBC 2.35 ceiling: {max_ver}"
-          PY
-          python3 scripts/package_release.py linux-x64 \
+          test -x target/release/sidecar/prism
+          cargo xtask check-binary-abi --linux-glibc target/release/prism-desktop target/release/sidecar/prism --max 2.35.0
+          cargo xtask package-release linux-x64 \
             --mode gui \
             --bundle-dir target/release/bundle \
             --label="$LABEL"
-          test -f "target/packages/prism-infer-gui-${VERSION}${LABEL}-linux-x64.deb"
-          test -f "target/packages/prism-infer-gui-${VERSION}${LABEL}-linux-x64.AppImage"
+          DEB_PATH="target/packages/prism-infer-gui-${VERSION}${LABEL}-linux-x64.deb"
+          APPIMAGE_PATH="target/packages/prism-infer-gui-${VERSION}${LABEL}-linux-x64.AppImage"
+          test -f "$DEB_PATH"
+          test -f "$APPIMAGE_PATH"
+          dpkg-deb -c "$DEB_PATH" | grep -E '(^|/)sidecar/prism$'
+          dpkg-deb -c "$DEB_PATH" | grep -E '(^|/)hal/libprism_hal_vulkan\.so$'
+          APPIMAGE_CHECK_DIR="$(mktemp -d)"
+          cleanup_appimage() {
+            rm -rf "$APPIMAGE_CHECK_DIR"
+          }
+          trap cleanup_appimage EXIT
+          ABS_APPIMAGE="$(pwd)/${APPIMAGE_PATH}"
+          chmod +x "$ABS_APPIMAGE"
+          (
+            cd "$APPIMAGE_CHECK_DIR"
+            "$ABS_APPIMAGE" --appimage-extract >/dev/null
+          )
+          find "${APPIMAGE_CHECK_DIR}/squashfs-root" -path '*/sidecar/prism' -type f -executable | grep -q .
+          find "${APPIMAGE_CHECK_DIR}/squashfs-root" -path '*/hal/libprism_hal_vulkan.so' -type f | grep -q .
+          cleanup_appimage
+          trap - EXIT
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -486,10 +449,6 @@ jobs:
         run: |
           rustup show active-toolchain
           rustc -vV
-
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.11'
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -525,34 +484,17 @@ jobs:
       - name: Build prism and verify GLIBC <= 2.35 guardrail (readelf -V)
         run: |
           cargo build --locked --release -p prism-server --bin prism --features embed-web-ui
-          python3 - <<'PY'
-          import pathlib, re, subprocess
-
-          expected = [
-              pathlib.Path("target/release/prism"),
-              pathlib.Path("target/hal/libprism_hal_vulkan.so"),
-          ]
-          for p in expected:
-              assert p.is_file(), f"Missing built artifact: {p}"
-
-          for p in [pathlib.Path("target/release/prism"), *sorted(pathlib.Path("target/hal").glob("*.so"))]:
-              out = subprocess.check_output(["readelf", "-V", str(p)], text=True)
-              versions = [
-                  (int(major), int(minor), int(patch or 0))
-                  for major, minor, patch in re.findall(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", out)
-              ]
-              max_ver = max(versions) if versions else (0, 0, 0)
-              print(f"{p}: max GLIBC_{max_ver[0]}.{max_ver[1]}.{max_ver[2]}")
-              assert max_ver <= (2, 35, 0), f"{p} exceeds GLIBC 2.35 ceiling: {max_ver}"
-          PY
+          test -f target/release/prism
+          test -f target/hal/libprism_hal_vulkan.so
+          cargo xtask check-binary-abi --linux-glibc target/release/prism target/hal --max 2.35.0
 
       - name: Collect notices, package CLI, and smoke-test
         env:
           VERSION: ${{ needs.version-check.outputs.version }}
           LABEL: ${{ needs.version-check.outputs.label }}
         run: |
-          python3 scripts/collect_notices.py
-          python3 scripts/package_release.py linux-arm64 \
+          cargo xtask collect-notices
+          cargo xtask package-release linux-arm64 \
             --mode cli \
             --binary target/release/prism \
             --label="$LABEL"
@@ -560,7 +502,7 @@ jobs:
           tar -xzf "target/packages/prism-infer-cli-${VERSION}${LABEL}-linux-arm64.tar.gz" -C target/smoke
           UNPACKED="target/smoke/prism-infer-cli-${VERSION}${LABEL}-linux-arm64"
           "${UNPACKED}/prism" --json doctor
-          python3 scripts/verify_release.py "$UNPACKED" --allow-no-model
+          cargo xtask verify-release "$UNPACKED" --allow-no-model
 
       - name: Build Linux ARM64 GUI (Tauri), verify GLIBC <= 2.35, and collect installers
         env:
@@ -568,39 +510,44 @@ jobs:
           LABEL: ${{ needs.version-check.outputs.label }}
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
-          python3 - <<'PY'
-          import json, pathlib
-
-          cfg = {
-              "build": {"beforeBuildCommand": ""},
-              "bundle": {"resources": {"../../target/hal/libprism_hal_*.so": "hal/"}},
-          }
-          pathlib.Path("target/tauri-gui-config.json").write_text(json.dumps(cfg), encoding="utf-8")
-          PY
+          rm -rf target/gui-stage
+          mkdir -p target/gui-stage/sidecar
+          cp target/release/prism target/gui-stage/sidecar/prism
+          chmod +x target/gui-stage/sidecar/prism
+          cargo xtask write-tauri-gui-config \
+            --hal-glob "../../target/hal/libprism_hal_*.so" \
+            --sidecar "../../target/gui-stage/sidecar/prism"
           (
             cd apps/desktop
             pnpm dlx @tauri-apps/cli@2 build --ci --features desktop-shell --bundles deb,appimage --config ../../target/tauri-gui-config.json
           )
-          python3 - <<'PY'
-          import pathlib, re, subprocess
-
-          gui_bin = pathlib.Path("target/release/prism-desktop")
-          assert gui_bin.is_file(), f"Missing built artifact: {gui_bin}"
-          out = subprocess.check_output(["readelf", "-V", str(gui_bin)], text=True)
-          versions = [
-              (int(major), int(minor), int(patch or 0))
-              for major, minor, patch in re.findall(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", out)
-          ]
-          max_ver = max(versions) if versions else (0, 0, 0)
-          print(f"{gui_bin}: max GLIBC_{max_ver[0]}.{max_ver[1]}.{max_ver[2]}")
-          assert max_ver <= (2, 35, 0), f"{gui_bin} exceeds GLIBC 2.35 ceiling: {max_ver}"
-          PY
-          python3 scripts/package_release.py linux-arm64 \
+          test -x target/release/sidecar/prism
+          cargo xtask check-binary-abi --linux-glibc target/release/prism-desktop target/release/sidecar/prism --max 2.35.0
+          cargo xtask package-release linux-arm64 \
             --mode gui \
             --bundle-dir target/release/bundle \
             --label="$LABEL"
-          test -f "target/packages/prism-infer-gui-${VERSION}${LABEL}-linux-arm64.deb"
-          test -f "target/packages/prism-infer-gui-${VERSION}${LABEL}-linux-arm64.AppImage"
+          DEB_PATH="target/packages/prism-infer-gui-${VERSION}${LABEL}-linux-arm64.deb"
+          APPIMAGE_PATH="target/packages/prism-infer-gui-${VERSION}${LABEL}-linux-arm64.AppImage"
+          test -f "$DEB_PATH"
+          test -f "$APPIMAGE_PATH"
+          dpkg-deb -c "$DEB_PATH" | grep -E '(^|/)sidecar/prism$'
+          dpkg-deb -c "$DEB_PATH" | grep -E '(^|/)hal/libprism_hal_vulkan\.so$'
+          APPIMAGE_CHECK_DIR="$(mktemp -d)"
+          cleanup_appimage() {
+            rm -rf "$APPIMAGE_CHECK_DIR"
+          }
+          trap cleanup_appimage EXIT
+          ABS_APPIMAGE="$(pwd)/${APPIMAGE_PATH}"
+          chmod +x "$ABS_APPIMAGE"
+          (
+            cd "$APPIMAGE_CHECK_DIR"
+            "$ABS_APPIMAGE" --appimage-extract >/dev/null
+          )
+          find "${APPIMAGE_CHECK_DIR}/squashfs-root" -path '*/sidecar/prism' -type f -executable | grep -q .
+          find "${APPIMAGE_CHECK_DIR}/squashfs-root" -path '*/hal/libprism_hal_vulkan.so' -type f | grep -q .
+          cleanup_appimage
+          trap - EXIT
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

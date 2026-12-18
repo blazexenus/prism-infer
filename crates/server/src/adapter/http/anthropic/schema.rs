@@ -67,6 +67,24 @@ impl AnthropicToolChoice {
                 | Self::Object(AnthropicToolChoiceObject::None {})
         )
     }
+
+    pub(crate) const fn allow_parallel_tool_use(&self) -> bool {
+        !matches!(
+            self,
+            Self::Object(
+                AnthropicToolChoiceObject::Auto {
+                    disable_parallel_tool_use: Some(true),
+                } | AnthropicToolChoiceObject::Any {
+                    disable_parallel_tool_use: Some(true),
+                } | AnthropicToolChoiceObject::Required {
+                    disable_parallel_tool_use: Some(true),
+                } | AnthropicToolChoiceObject::Tool {
+                    disable_parallel_tool_use: Some(true),
+                    ..
+                }
+            )
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]

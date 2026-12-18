@@ -79,6 +79,7 @@ struct RadixInner {
     purge_epochs: BTreeMap<String, u64>,
     total_floats: usize,
     active_max_floats_in_ram: usize,
+    pressure_baseline_floats: Option<usize>,
     tick: u64,
 }
 
@@ -117,6 +118,7 @@ struct ByteBudgetGdnAnchorStore {
     max_bytes: usize,
     total_bytes: usize,
     total_snapshots: usize,
+    pressure_baseline_bytes: Option<usize>,
     tick: u64,
 }
 
@@ -127,13 +129,14 @@ impl ByteBudgetGdnAnchorStore {
             max_bytes,
             total_bytes: 0,
             total_snapshots: 0,
+            pressure_baseline_bytes: None,
             tick: 0,
         }
     }
 
     fn set_budget_bytes(&mut self, max_bytes: usize, device: &HalDevice) {
         self.max_bytes = max_bytes;
-        self.evict_to_budget(device);
+        self.evict_until_bytes(self.max_bytes, device);
     }
 
     fn insert_anchor(
@@ -187,7 +190,11 @@ impl ByteBudgetGdnAnchorStore {
     }
 
     fn evict_to_budget(&mut self, device: &HalDevice) {
-        while self.total_bytes > self.max_bytes {
+        self.evict_until_bytes(self.max_bytes, device);
+    }
+
+    fn evict_until_bytes(&mut self, limit_bytes: usize, device: &HalDevice) {
+        while self.total_bytes > limit_bytes {
             let victim = self
                 .buckets
                 .iter()
@@ -380,9 +387,35 @@ impl RadixPrefixCache {
         self
     }
 
+    /// Total physical host RAM bytes currently retained across L1/L2 KV snapshots
+    /// (`Vec<f32>`) and sparse GDN anchor snapshots.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        let kv_bytes = self
+            .lock_inner()
+            .total_floats
+            .saturating_mul(std::mem::size_of::<f32>());
+        kv_bytes.saturating_add(self.gdn_anchor_used_bytes())
+    }
+
+    /// Active soft RAM budget (bytes) enforced by the prefix KV tier after pressure scaling.
+    #[must_use]
+    pub fn active_ram_budget_bytes(&self) -> usize {
+        self.lock_inner()
+            .active_max_floats_in_ram
+            .saturating_mul(std::mem::size_of::<f32>())
+    }
+
+    /// Unscaled maximum RAM budget (bytes) configured at construction.
+    #[must_use]
+    pub const fn max_ram_budget_bytes(&self) -> usize {
+        self.max_floats_in_ram
+            .saturating_mul(std::mem::size_of::<f32>())
+    }
+
     /// Applies an OS memory pressure ratio (`0.0..=1.0`) to both RAM KV prefix budget and
-    /// GDN anchor budget, evicting oldest entries to L3 disk (or zeroing `no_disk_cache`)
-    /// outside the mutex lock and returning freed RAM bytes.
+    /// GDN anchor budget, evicting oldest entries to L3 disk (or dropping/zeroing `Vec<f32>`
+    /// payloads directly) outside the mutex lock and returning freed RAM bytes.
     pub fn apply_memory_pressure_ratio(&self, ratio: f64) -> usize {
         let clamped = if ratio.is_finite() {
             ratio.clamp(0.0, 1.0)
@@ -394,11 +427,27 @@ impl RadixPrefixCache {
         let l3_limit = self.l3_max_disk_bytes();
         let freed_floats = {
             let mut guard = self.lock_inner();
+            let prev_active = guard.active_max_floats_in_ram;
             guard.active_max_floats_in_ram = target_floats;
+            let shrink_limit = if clamped >= 1.0 - 1e-9 {
+                guard.pressure_baseline_floats = None;
+                target_floats
+            } else if target_floats > prev_active {
+                target_floats
+            } else {
+                let resident_now = guard.total_floats;
+                let baseline = guard
+                    .pressure_baseline_floats
+                    .unwrap_or(resident_now)
+                    .max(resident_now);
+                guard.pressure_baseline_floats = Some(baseline);
+                let resident_target = ((baseline as f64) * clamped).floor() as usize;
+                target_floats.min(resident_target)
+            };
             Self::evict_ram_over_limit(
                 &mut guard,
                 &self.device,
-                target_floats,
+                shrink_limit,
                 self.nvme_pool.is_some(),
                 l3_limit,
                 &mut pending_spills,
@@ -414,7 +463,20 @@ impl RadixPrefixCache {
         let mut freed_gdn = 0usize;
         if let Ok(mut gdn) = self.gdn_anchors.lock() {
             let before = gdn.total_bytes;
-            gdn.set_budget_bytes(target_gdn, &self.device);
+            let prev_max = gdn.max_bytes;
+            gdn.max_bytes = target_gdn;
+            let limit_gdn = if clamped >= 1.0 - 1e-9 {
+                gdn.pressure_baseline_bytes = None;
+                target_gdn
+            } else if target_gdn > prev_max {
+                target_gdn
+            } else {
+                let baseline = gdn.pressure_baseline_bytes.unwrap_or(before).max(before);
+                gdn.pressure_baseline_bytes = Some(baseline);
+                let resident_target = ((baseline as f64) * clamped).floor() as usize;
+                target_gdn.min(resident_target)
+            };
+            gdn.evict_until_bytes(limit_gdn, &self.device);
             freed_gdn = before.saturating_sub(gdn.total_bytes);
         }
         freed_floats
@@ -470,6 +532,10 @@ impl RadixPrefixCache {
             }
             if remove_bucket {
                 guard.buckets.remove(&evict_key);
+            } else if let Some(entries) = guard.buckets.get_mut(&evict_key)
+                && entries.capacity() > entries.len().saturating_mul(2).max(8)
+            {
+                entries.shrink_to_fit();
             }
         }
         freed_floats
@@ -1320,6 +1386,43 @@ mod tests {
         cache.purge_salt("tenant:a");
         cache.purge_salt("tenant:b");
         assert_eq!(cache.l3_disk_used_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn pressure_ratio_shrinks_partially_filled_large_budget_kv_and_gdn_physically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+        let cache = RadixPrefixCache::new(dev, 64, None).with_gdn_anchor_budget_bytes(8 * 1024 * 1024);
+        for idx in 0..8u32 {
+            cache.insert_prefix_versioned(
+                &format!("tenant:{idx}"), "m1", "fp:1",
+                vec![idx + 1, idx + 100], vec![1.25_f32; 131_072], false,
+            );
+            let mut layer = GdnLayerState::new(16, 4, 4, 8, 8);
+            layer.conv_state.fill(idx as f32);
+            layer.ssm_state.fill(idx as f32);
+            let snap = GdnAnchorSnapshot {
+                token_pos: 2, boundary: GdnAnchorBoundary::TurnEnd, layers: vec![layer],
+                no_disk_cache: false, last_used_seq: 0,
+            };
+            cache.insert_gdn_anchor_versioned("tenant:gdn", "m1", "fp:1", vec![idx + 1, idx + 200], snap);
+        }
+        let initial_resident = cache.resident_bytes();
+        assert!(initial_resident >= 4 * 1024 * 1024);
+        let freed_warn = cache.apply_memory_pressure_ratio(0.70);
+        let after_warn = cache.resident_bytes();
+        assert!(freed_warn > 0 && initial_resident.saturating_sub(after_warn) == freed_warn);
+        assert!(after_warn < initial_resident);
+        assert_eq!(cache.apply_memory_pressure_ratio(0.70), 0);
+        assert_eq!(cache.resident_bytes(), after_warn);
+        let freed_crit = cache.apply_memory_pressure_ratio(0.35);
+        let after_crit = cache.resident_bytes();
+        assert!(freed_crit > 0 && after_warn.saturating_sub(after_crit) == freed_crit);
+        assert!(after_crit <= initial_resident / 2);
+        assert_eq!(cache.apply_memory_pressure_ratio(1.0), 0);
+        assert_eq!(cache.active_ram_budget_bytes(), 64 * 1024 * 1024);
+        assert_eq!(cache.gdn_anchor_budget_bytes(), 8 * 1024 * 1024);
         Ok(())
     }
 }

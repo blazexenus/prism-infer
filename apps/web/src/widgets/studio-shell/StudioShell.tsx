@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import {
   Activity,
   Box,
+  Layers,
   Menu,
   Moon,
   SearchCode,
@@ -17,7 +18,7 @@ import { useStudio } from "@/shared/platform";
 import { Badge, Button } from "@/shared/ui";
 import { PrismLogo } from "./PrismLogo.tsx";
 
-export type StudioRouteId = "chat" | "models" | "telemetry" | "retrieval" | "deploy";
+export type StudioRouteId = "chat" | "models" | "batches" | "telemetry" | "retrieval" | "deploy";
 
 export interface StudioNavItem {
   readonly id: StudioRouteId;
@@ -35,13 +36,14 @@ export interface StudioShellProps {
 const ROUTE_ICONS: Record<StudioRouteId, typeof SquareTerminal> = {
   chat: SquareTerminal,
   models: Box,
+  batches: Layers,
   telemetry: Activity,
   retrieval: SearchCode,
   deploy: Settings2,
 };
 
 const APP_FALLBACK_VERSION =
-  typeof __PRISM_VERSION__ !== "undefined" ? __PRISM_VERSION__ : "0.1.0-alpha1";
+  typeof __PRISM_VERSION__ !== "undefined" ? __PRISM_VERSION__ : "0.1.0-alpha2";
 
 /** End-cloud isomorphic pure monochrome workspace shell with top probe bar, left rail, and status footer. */
 export function StudioShell({ activeRoute, onSelectRoute, navItems, children }: StudioShellProps) {

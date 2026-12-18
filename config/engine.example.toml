@@ -67,3 +67,11 @@ vegas_ttft_control = true
 # tpm_limit = 100000
 # max_concurrency = 8
 # daily_token_limit = 2000000
+
+[cache]
+# Default prefix-cache isolation salt when a request omits `x-prism-cache-salt`,
+# `prompt_cache_key`, and Anthropic `cache_control`:
+# - "loopback_shared" (default): shared local prefix cache on loopback (`loopback:shared`), auto-isolated on non-loopback without auth
+# - "api_key_scoped": shared per API key `scope` (`apikey:<scope>`) when authenticated
+# - "request_local": strict per-request isolation (never reuses cross-request Radix or ExactCache)
+default_salt_policy = "loopback_shared"

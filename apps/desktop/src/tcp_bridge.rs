@@ -1,21 +1,44 @@
+mod proxy;
+#[cfg(test)]
+mod tests;
+
 use std::future::IntoFuture;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use prism_server::adapter::http::{AppState, build_router};
+use axum::Router;
+use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::task::JoinHandle;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::DesktopError;
+use crate::config_store::ensure_rustls_provider;
+use crate::sidecar::SidecarUpstream;
+
+use self::proxy::handle_bridge_proxy;
+pub(crate) use self::proxy::{build_json_error, is_hop_by_hop_header};
 
 const GRACEFUL_STOP_TIMEOUT_SECS: u64 = 5;
+const UPSTREAM_CONNECT_TIMEOUT_SECS: u64 = 10;
+const UPSTREAM_READ_TIMEOUT_SECS: u64 = 300;
 const LOCAL_STUDIO_CORS_HOSTS: [&str; 2] = ["127.0.0.1", "localhost"];
 const LOCAL_STUDIO_CORS_PORTS: [u16; 3] = [5174, 5173, 4173];
 
-/// Returns the default local Web Studio development & preview CORS origins.
+pub(crate) const TAURI_WEBVIEW_ORIGINS: [&str; 3] = [
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+];
+
+/// Returns the default local Web Studio development & preview CORS origins in debug builds.
 #[must_use]
 pub fn default_local_studio_cors_origins() -> Vec<String> {
+    if !cfg!(debug_assertions) {
+        return Vec::new();
+    }
     let mut origins =
         Vec::with_capacity(LOCAL_STUDIO_CORS_HOSTS.len() * LOCAL_STUDIO_CORS_PORTS.len());
     for host in LOCAL_STUDIO_CORS_HOSTS {
@@ -26,7 +49,60 @@ pub fn default_local_studio_cors_origins() -> Vec<String> {
     origins
 }
 
-fn normalize_cors_origins(origins: impl IntoIterator<Item = String>) -> Vec<String> {
+/// Returns `true` when `listen` targets a non-loopback address (fail-closed on unparseable hosts).
+#[must_use]
+pub fn is_non_loopback_listen_addr(listen: &str) -> bool {
+    let trimmed = listen.trim();
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return !sock.ip().is_loopback();
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return !ip.is_loopback();
+    }
+    if let Some((host, _port)) = trimmed.rsplit_once(':') {
+        let host_clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+        if host_clean.eq_ignore_ascii_case("localhost") {
+            return false;
+        }
+        if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
+            return !ip.is_loopback();
+        }
+    }
+    true
+}
+
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub(crate) fn extract_presented_api_key(headers: &HeaderMap) -> Option<&str> {
+    if let Some(auth) = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        && let Some((scheme, token)) = auth.split_once(' ')
+        && scheme.eq_ignore_ascii_case("bearer")
+    {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub(super) fn normalize_cors_origins(origins: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut normalized = Vec::new();
     for raw in origins {
         let clean = raw.trim().trim_end_matches('/');
@@ -42,12 +118,54 @@ fn normalize_cors_origins(origins: impl IntoIterator<Item = String>) -> Vec<Stri
     normalized
 }
 
-fn default_cors_origins_for_state(app_state: &AppState) -> Vec<String> {
-    normalize_cors_origins(
-        default_local_studio_cors_origins()
-            .into_iter()
-            .chain(app_state.cors_allowed_origins.iter().cloned()),
-    )
+pub(super) fn is_tauri_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    TAURI_WEBVIEW_ORIGINS
+        .iter()
+        .any(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+}
+
+pub(super) fn is_explicit_origin_allowed(origin: &str, allowed_origins: &[String]) -> bool {
+    let trimmed = origin.trim();
+    allowed_origins
+        .iter()
+        .any(|entry| entry != "*" && trimmed.eq_ignore_ascii_case(entry))
+}
+
+pub(crate) fn build_bridge_cors_layer(cors_allowed_origins: &[String]) -> CorsLayer {
+    let normalized = normalize_cors_origins(cors_allowed_origins.iter().cloned());
+    let allow_any = normalized.iter().any(|o| o == "*");
+    let allow_origin = if allow_any {
+        AllowOrigin::any()
+    } else {
+        AllowOrigin::predicate(move |origin: &HeaderValue, _parts| {
+            let Ok(origin_str) = origin.to_str() else {
+                return false;
+            };
+            let clean = origin_str.trim().trim_end_matches('/');
+            is_tauri_origin(clean) || is_explicit_origin_allowed(clean, &normalized)
+        })
+    };
+    CorsLayer::new()
+        .allow_origin(allow_origin)
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers([
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            ACCEPT,
+            HeaderName::from_static("x-api-key"),
+            HeaderName::from_static("anthropic-version"),
+            HeaderName::from_static("x-prism-cache-salt"),
+            HeaderName::from_static("x-prism-no-disk-cache"),
+            HeaderName::from_static("x-prism-lane"),
+            HeaderName::from_static("x-prism-priority"),
+        ])
+        .expose_headers([
+            HeaderName::from_static("x-prism-zeroized"),
+            HeaderName::from_static("x-prism-disk-write-bytes"),
+            HeaderName::from_static("x-prism-cache-status"),
+            HeaderName::from_static("x-prism-spillover"),
+        ])
 }
 
 /// Live runtime status of the optional local OpenAI-compatible TCP HTTP bridge.
@@ -64,39 +182,106 @@ struct RunningBridge {
     task: JoinHandle<()>,
 }
 
-/// Optional local TCP HTTP listener sharing the exact same in-process [`AppState`] (zero duplicate model loads).
+#[derive(Clone)]
+pub(super) struct BridgeProxyState {
+    pub(super) upstream: Arc<RwLock<Option<SidecarUpstream>>>,
+    pub(super) http_client: reqwest::Client,
+    pub(super) cors_allowed_origins: Vec<String>,
+    pub(super) is_non_loopback: bool,
+    pub(super) force_non_loopback: bool,
+}
+
+/// Optional TCP HTTP bridge forwarding external OpenAI/Anthropic/Studio clients to the
+/// managed `prism serve` sidecar with fail-closed non-loopback Bearer authentication.
 pub struct LocalHttpBridge {
-    app_state: AppState,
+    upstream: Arc<RwLock<Option<SidecarUpstream>>>,
+    http_client: reqwest::Client,
     cors_allowed_origins: Arc<Mutex<Vec<String>>>,
     running: AsyncMutex<Option<RunningBridge>>,
     status: Arc<Mutex<LocalHttpBridgeStatus>>,
+    force_non_loopback: bool,
+    upstream_watch_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for LocalHttpBridge {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.upstream_watch_task.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+    }
 }
 
 impl LocalHttpBridge {
     /// Creates a [`LocalHttpBridge`] preconfigured with local Studio development CORS origins.
-    #[must_use]
-    pub fn new(app_state: AppState) -> Self {
-        let origins = default_cors_origins_for_state(&app_state);
-        Self {
-            app_state,
-            cors_allowed_origins: Arc::new(Mutex::new(origins)),
-            running: AsyncMutex::new(None),
-            status: Arc::new(Mutex::new(LocalHttpBridgeStatus::default())),
-        }
+    pub fn new() -> Result<Self, DesktopError> {
+        Self::with_cors_allowed_origins(default_local_studio_cors_origins())
     }
 
     /// Creates a [`LocalHttpBridge`] with an explicit CORS origin allowlist.
-    #[must_use]
     pub fn with_cors_allowed_origins(
-        app_state: AppState,
         cors_allowed_origins: Vec<String>,
-    ) -> Self {
+    ) -> Result<Self, DesktopError> {
+        ensure_rustls_provider();
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(UPSTREAM_CONNECT_TIMEOUT_SECS))
+            .read_timeout(Duration::from_secs(UPSTREAM_READ_TIMEOUT_SECS))
+            .build()
+            .map_err(|err| {
+                DesktopError::TcpBridge(format!("failed to initialize bridge HTTP client: {err}"))
+            })?;
         let normalized = normalize_cors_origins(cors_allowed_origins);
-        Self {
-            app_state,
+        Ok(Self {
+            upstream: Arc::new(RwLock::new(None)),
+            http_client,
             cors_allowed_origins: Arc::new(Mutex::new(normalized)),
             running: AsyncMutex::new(None),
             status: Arc::new(Mutex::new(LocalHttpBridgeStatus::default())),
+            force_non_loopback: false,
+            upstream_watch_task: Mutex::new(None),
+        })
+    }
+
+    /// Creates a [`LocalHttpBridge`] that enforces non-loopback security rules even when bound to
+    /// `127.0.0.1:0` in tests.
+    pub fn with_forced_non_loopback_security(
+        cors_allowed_origins: Vec<String>,
+    ) -> Result<Self, DesktopError> {
+        let mut bridge = Self::with_cors_allowed_origins(cors_allowed_origins)?;
+        bridge.force_non_loopback = true;
+        Ok(bridge)
+    }
+
+    /// Attaches a watch receiver from `SidecarSupervisor` so upstream URL/tokens stay synchronized.
+    pub fn attach_upstream_watch(&self, mut rx: watch::Receiver<Option<SidecarUpstream>>) {
+        self.set_upstream(rx.borrow().clone());
+        let upstream_ref = Arc::clone(&self.upstream);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let task = handle.spawn(async move {
+                while rx.changed().await.is_ok() {
+                    let next = rx.borrow().clone();
+                    match upstream_ref.write() {
+                        Ok(mut guard) => *guard = next,
+                        Err(poisoned) => *poisoned.into_inner() = next,
+                    }
+                }
+            });
+            let prev = match self.upstream_watch_task.lock() {
+                Ok(mut guard) => guard.replace(task),
+                Err(poisoned) => poisoned.into_inner().replace(task),
+            };
+            if let Some(old) = prev {
+                old.abort();
+            }
+        }
+    }
+
+    /// Updates the upstream sidecar routing info directly.
+    pub fn set_upstream(&self, next: Option<SidecarUpstream>) {
+        match self.upstream.write() {
+            Ok(mut guard) => *guard = next,
+            Err(poisoned) => *poisoned.into_inner() = next,
         }
     }
 
@@ -133,7 +318,7 @@ impl LocalHttpBridge {
         }
     }
 
-    /// Starts the local OpenAI-compatible HTTP bridge on `listen_addr` (e.g. `127.0.0.1:18100` or `127.0.0.1:0`).
+    /// Starts the local OpenAI-compatible HTTP bridge on `listen_addr` (e.g. `127.0.0.1:18100` or `0.0.0.0:18100`).
     pub async fn start(&self, listen_addr: &str) -> Result<LocalHttpBridgeStatus, DesktopError> {
         let trimmed = listen_addr.trim();
         if trimmed.is_empty() {
@@ -164,20 +349,27 @@ impl LocalHttpBridge {
             }
         };
         let listener_non_loopback = listener.local_addr().map_or_else(
-            |_| prism_server::adapter::http::security::is_non_loopback_listen_addr(trimmed),
+            |_| is_non_loopback_listen_addr(trimmed),
             |addr| !addr.ip().is_loopback(),
         );
-        let is_non_loopback = self.app_state.is_non_loopback_listener || listener_non_loopback;
+        let is_non_loopback = self.force_non_loopback || listener_non_loopback;
         let bound_addr = listener
             .local_addr()
             .map_or_else(|_| trimmed.to_owned(), |addr| addr.to_string());
 
         let cors_origins = self.cors_allowed_origins();
-        let router = build_router(
-            self.app_state
-                .clone()
-                .with_server_security(cors_origins, is_non_loopback),
-        );
+        let state = BridgeProxyState {
+            upstream: Arc::clone(&self.upstream),
+            http_client: self.http_client.clone(),
+            cors_allowed_origins: cors_origins.clone(),
+            is_non_loopback,
+            force_non_loopback: self.force_non_loopback,
+        };
+        let router = Router::new()
+            .fallback(handle_bridge_proxy)
+            .layer(build_bridge_cors_layer(&cors_origins))
+            .with_state(state);
+
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let status_ref = Arc::clone(&self.status);
         let bound_for_task = bound_addr.clone();
@@ -252,104 +444,5 @@ impl LocalHttpBridge {
                 let _ = task.await;
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use prism_engine::facade::InProcessEngine;
-    use prism_engine::loader::pull::ensure_rustls_provider;
-    use prism_protocol::{AccelBackend, HardwareConfig};
-    use prism_server::adapter::http::AppState;
-    use prism_server::infra::enterprise::EnterpriseRuntime;
-    use reqwest::header::{ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN};
-
-    use super::{LocalHttpBridge, default_local_studio_cors_origins};
-
-    fn build_test_app_state() -> Result<AppState, Box<dyn std::error::Error>> {
-        ensure_rustls_provider();
-        let engine = InProcessEngine::initialize(HardwareConfig {
-            accel_backend: AccelBackend::Cpu,
-            ..HardwareConfig::default()
-        })?;
-        let enterprise = EnterpriseRuntime::disabled_or_default(4);
-        Ok(AppState::with_enterprise(
-            engine.pool(),
-            4,
-            16,
-            5_000,
-            enterprise,
-        ))
-    }
-
-    #[tokio::test]
-    async fn local_http_bridge_allows_default_studio_dev_origins_and_custom_origins()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let state = build_test_app_state()?;
-        let bridge = LocalHttpBridge::new(state.clone());
-        let status = bridge.start("127.0.0.1:0").await?;
-        let addr = status
-            .listen_addr
-            .ok_or("expected listen_addr on running bridge")?;
-        let client = reqwest::Client::new();
-
-        let default_origins = default_local_studio_cors_origins();
-        let dev_origin = default_origins
-            .first()
-            .map(String::as_str)
-            .ok_or("expected default local Studio CORS origin")?;
-        let allowed_resp = client
-            .get(format!("http://{addr}/healthz"))
-            .header(ORIGIN, dev_origin)
-            .send()
-            .await?;
-        assert_eq!(allowed_resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(
-            allowed_resp
-                .headers()
-                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
-                .and_then(|v| v.to_str().ok()),
-            Some(dev_origin)
-        );
-
-        let blocked_resp = client
-            .get(format!("http://{addr}/healthz"))
-            .header(ORIGIN, "https://untrusted.example")
-            .send()
-            .await?;
-        assert!(
-            blocked_resp
-                .headers()
-                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
-                .is_none()
-        );
-        let _ = bridge.stop().await;
-
-        let custom_bridge = LocalHttpBridge::with_cors_allowed_origins(
-            state,
-            vec!["https://studio.local:8443/".to_owned()],
-        );
-        assert_eq!(
-            custom_bridge.cors_allowed_origins(),
-            vec!["https://studio.local:8443"]
-        );
-        let custom_status = custom_bridge.start("127.0.0.1:0").await?;
-        let custom_addr = custom_status
-            .listen_addr
-            .ok_or("expected listen_addr on custom bridge")?;
-        let custom_resp = client
-            .get(format!("http://{custom_addr}/healthz"))
-            .header(ORIGIN, "https://studio.local:8443")
-            .send()
-            .await?;
-        assert_eq!(
-            custom_resp
-                .headers()
-                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
-                .and_then(|v| v.to_str().ok()),
-            Some("https://studio.local:8443")
-        );
-        let _ = custom_bridge.stop().await;
-        Ok(())
     }
 }

@@ -6,13 +6,52 @@ use base64::Engine as _;
 use prism_protocol::EngineSubmitEnvelope;
 use sha2::{Digest, Sha256};
 
-pub use wav::decode_audio_wav_pcm16k;
+pub use wav::{decode_audio_pcm16k, decode_audio_wav_pcm16k};
 
 use crate::error::InferError;
 
 pub(super) const MEDIA_FRAME_DOMAIN: &[u8] = b"prism.vision.media_frame.v1\0";
 const ENCODED_MEDIA_DOMAIN: &[u8] = b"prism.vision.encoded_media.v1\0";
 pub const MAX_IMAGES_PER_REQUEST_DEFAULT: usize = 8;
+
+const SUPPORTED_AUDIO_MIME_TYPES: &[&str] = &[
+    "audio/wav",
+    "audio/x-wav",
+    "audio/wave",
+    "audio/vnd.wave",
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/x-mp3",
+    "audio/x-mpeg",
+    "audio/mpeg3",
+    "audio/flac",
+    "audio/x-flac",
+    "audio/ogg",
+    "audio/x-ogg",
+    "audio/vorbis",
+    "application/ogg",
+    "audio/mp4",
+    "audio/m4a",
+    "audio/x-m4a",
+    "audio/aac",
+    "audio/aacp",
+    "audio/x-aac",
+];
+
+/// Returns `true` when `mime` is in the supported inline audio MIME allowlist.
+///
+/// Empty MIME strings and `application/octet-stream` are allowed so extensionless
+/// base64 payloads can be auto-probed by container magic bytes.
+#[must_use]
+pub fn is_supported_audio_mime(mime: &str) -> bool {
+    let base = mime.split(';').next().map(str::trim).unwrap_or("");
+    if base.is_empty() || base.eq_ignore_ascii_case("application/octet-stream") {
+        return true;
+    }
+    SUPPORTED_AUDIO_MIME_TYPES
+        .iter()
+        .any(|allowed| base.eq_ignore_ascii_case(allowed))
+}
 
 /// Multimodal input modality (`Audio` reserved for upcoming audio encoders).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -135,7 +174,7 @@ impl MediaAttachment {
                 self.kind.as_str()
             )));
         }
-        decode_audio_wav_pcm16k(&self.source)
+        wav::decode_audio_pcm16k_with_hint(&self.source, Some(&self.mime_type))
     }
 }
 
@@ -153,11 +192,10 @@ fn is_http_or_https_url(s: &str) -> bool {
     starts_with_ignore_ascii_case(s, "http://") || starts_with_ignore_ascii_case(s, "https://")
 }
 
-pub(super) fn decode_inline_base64_bytes(
+fn decode_inline_base64_with_mime(
     raw: &str,
     media_label: &str,
-    expected_mime_prefix: Option<&str>,
-) -> Result<Vec<u8>, InferError> {
+) -> Result<(Option<String>, Vec<u8>), InferError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(InferError::InvalidRequest(format!(
@@ -177,33 +215,26 @@ pub(super) fn decode_inline_base64_bytes(
         )));
     }
 
-    let b64_payload = if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "data:") {
-        let (meta, payload) = rest.split_once(',').ok_or_else(|| {
-            InferError::InvalidRequest(format!(
-                "malformed {media_label} data URI: missing comma separator"
-            ))
-        })?;
-        let mut parts = meta.split(';');
-        let mime = parts.next().map(str::trim).unwrap_or("");
-        if let Some(prefix) = expected_mime_prefix
-            && !mime.is_empty()
-            && !starts_with_ignore_ascii_case(mime, prefix)
-            && !mime.eq_ignore_ascii_case("application/octet-stream")
-        {
-            return Err(InferError::InvalidRequest(format!(
-                "unsupported {media_label} data URI MIME type '{mime}'"
-            )));
-        }
-        let is_base64 = parts.any(|param| param.trim().eq_ignore_ascii_case("base64"));
-        if !is_base64 {
-            return Err(InferError::InvalidRequest(format!(
-                "{media_label} data URI must specify base64 encoding"
-            )));
-        }
-        payload
-    } else {
-        trimmed
-    };
+    let (parsed_mime, b64_payload) =
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "data:") {
+            let (meta, payload) = rest.split_once(',').ok_or_else(|| {
+                InferError::InvalidRequest(format!(
+                    "malformed {media_label} data URI: missing comma separator"
+                ))
+            })?;
+            let mut parts = meta.split(';');
+            let mime = parts.next().map(str::trim).unwrap_or("");
+            let is_base64 = parts.any(|param| param.trim().eq_ignore_ascii_case("base64"));
+            if !is_base64 {
+                return Err(InferError::InvalidRequest(format!(
+                    "{media_label} data URI must specify base64 encoding"
+                )));
+            }
+            let opt_mime = (!mime.is_empty()).then(|| mime.to_owned());
+            (opt_mime, payload)
+        } else {
+            (None, trimmed)
+        };
 
     let decoded = if b64_payload.bytes().any(|b| b.is_ascii_whitespace()) {
         let compact: String = b64_payload
@@ -223,7 +254,54 @@ pub(super) fn decode_inline_base64_bytes(
             "decoded {media_label} payload is empty"
         )));
     }
+    Ok((parsed_mime, decoded))
+}
+
+pub(super) fn decode_inline_base64_bytes(
+    raw: &str,
+    media_label: &str,
+    expected_mime_prefix: Option<&str>,
+) -> Result<Vec<u8>, InferError> {
+    let (parsed_mime, decoded) = decode_inline_base64_with_mime(raw, media_label)?;
+    if let (Some(prefix), Some(mime)) = (expected_mime_prefix, parsed_mime.as_deref())
+        && !starts_with_ignore_ascii_case(mime, prefix)
+        && !mime.eq_ignore_ascii_case("application/octet-stream")
+    {
+        return Err(InferError::InvalidRequest(format!(
+            "unsupported {media_label} data URI MIME type '{mime}'"
+        )));
+    }
     Ok(decoded)
+}
+
+pub(super) fn decode_inline_audio_bytes(
+    raw: &str,
+    explicit_mime: Option<&str>,
+) -> Result<(Option<String>, Vec<u8>), InferError> {
+    let (uri_mime, decoded) = decode_inline_base64_with_mime(raw, "audio")?;
+    if let Some(mime) = uri_mime.as_deref()
+        && !is_supported_audio_mime(mime)
+    {
+        return Err(InferError::InvalidRequest(format!(
+            "unsupported audio data URI MIME type '{mime}'"
+        )));
+    }
+    if let Some(mime) = explicit_mime
+        && !is_supported_audio_mime(mime)
+    {
+        return Err(InferError::InvalidRequest(format!(
+            "unsupported audio MIME type '{mime}'"
+        )));
+    }
+    let effective_mime = uri_mime
+        .filter(|m| !m.eq_ignore_ascii_case("application/octet-stream"))
+        .or_else(|| {
+            explicit_mime
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("application/octet-stream"))
+                .map(str::to_owned)
+        });
+    Ok((effective_mime, decoded))
 }
 
 /// Decodes a `data:<mime>;base64,<payload>` URI or raw base64 PNG/JPEG/WebP image into `(width, height, rgb8)`.
@@ -492,6 +570,54 @@ mod tests {
         assert_eq!(env_a.cache_salt, "tenant:1");
         mix_media_attachments_salt(&mut env_b, &ok_batch);
         assert_ne!(env_b.cache_salt, "tenant:1");
+
+        // Audio MIME allowlist & remote URL guardrail checks
+        for allowed in [
+            "audio/wav",
+            "audio/x-wav",
+            "audio/mpeg",
+            "audio/mp3",
+            "audio/flac",
+            "audio/ogg",
+            "application/ogg",
+            "audio/mp4",
+            "audio/m4a",
+            "audio/aac",
+            "AUDIO/FLAC; codecs=flac",
+            "application/octet-stream",
+            "",
+        ] {
+            assert!(
+                super::is_supported_audio_mime(allowed),
+                "expected allowed audio MIME: {allowed}"
+            );
+        }
+        for rejected in [
+            "image/png",
+            "text/plain",
+            "video/mp4",
+            "audio/x-unknown-codec",
+            "audio/pcm",
+            "audio/l16",
+        ] {
+            assert!(
+                !super::is_supported_audio_mime(rejected),
+                "expected rejected audio MIME: {rejected}"
+            );
+            let bad_att = MediaAttachment::from_base64(MediaKind::Audio, rejected, "AAAA");
+            assert!(matches!(
+                bad_att.decode_audio_pcm16k(),
+                Err(InferError::InvalidRequest(_))
+            ));
+        }
+        for remote in ["http://example.com/a.mp3", "https://cdn.example.com/b.flac"] {
+            let att = MediaAttachment::from_audio_uri(remote);
+            assert!(att.is_remote_url());
+            assert!(matches!(
+                att.decode_audio_pcm16k(),
+                Err(InferError::InvalidRequest(_))
+            ));
+        }
         Ok(())
     }
 }

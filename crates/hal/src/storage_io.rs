@@ -10,13 +10,13 @@
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{CString, c_void};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -24,16 +24,34 @@ use thiserror::Error;
 use crate::HalError;
 use crate::ffi::decode_c_str;
 
+#[cfg(test)]
+mod cancel_tests;
+mod completion_hub;
+
+use completion_hub::{
+    CompletionHub, InflightOwnershipGuard, PrismDirectReadReqRaw, PrismStorageProbeInfoRaw,
+    StorageBackendHandle, SubmitBatchReadFn,
+};
+
 /// ABI version shared with `csrc/prism_async_storage.h`.
 pub const PRISM_STORAGE_ABI_VERSION: u32 = 210;
 
 /// Required alignment (bytes) for Direct-IO offsets, read lengths, and host buffers (16 KiB).
 pub const PRISM_STORAGE_ALIGN_BYTES: usize = 16_384;
 
+/// C-ABI negative status code emitted when an in-flight Direct-IO read is cancelled (`-ECANCELED`).
+pub const PRISM_STORAGE_ERR_CANCELLED: i32 = -125;
+
+/// Cooperative atomic cancellation flag passed into cancellable Direct-IO calls.
+pub type IoCancelToken = Arc<AtomicBool>;
+
 const STORAGE_OK: i32 = 0;
 const STORAGE_ERR_UNALIGNED: i32 = -2;
 const STORAGE_ERR_NOT_FOUND: i32 = -6;
+const CANCELLED_ERR_MSG: &str = "direct-IO operation cancelled";
 const DEFAULT_POLL_TIMEOUT_MS: u32 = 30_000;
+const CANCEL_POLL_STEP_MS: u32 = 5;
+const CANCEL_REAP_BUDGET_MS: u64 = 50;
 const DEFAULT_MAX_IN_FLIGHT_PER_VOLUME: usize = 32;
 const MIN_BANDWIDTH_FLOOR_BYTES: usize = 64 * 1024 * 1024;
 const BANDWIDTH_PROBE_CHUNKS: usize = 8;
@@ -385,11 +403,37 @@ pub struct PrioritizedDirectReadItem<'a> {
     pub priority: IoPriority,
 }
 
-/// Error returned by non-blocking prioritized dispatch when the Hard Parked Gate blocks `ReadAhead`.
+/// Owned 16 KiB-aligned target buffer item for cancellable Direct-IO with orphan-safe handoff.
+pub struct OwnedDirectReadItem {
+    pub file: Arc<DirectIoFile>,
+    pub file_offset: u64,
+    pub buffer: AlignedIoBuffer,
+    pub user_tag: u64,
+    pub priority: IoPriority,
+}
+
+/// Completion result returning ownership of [`AlignedIoBuffer`] after Direct-IO completes.
+#[derive(Debug)]
+pub struct OwnedDirectReadOutcome {
+    pub user_tag: u64,
+    pub bytes_read: usize,
+    pub buffer: AlignedIoBuffer,
+}
+
+/// Returns `true` when `err` represents a cancelled Direct-IO operation.
+#[must_use]
+pub fn is_cancelled_hal_error(err: &HalError) -> bool {
+    matches!(err, HalError::KernelFailed(msg) if msg.contains(CANCELLED_ERR_MSG))
+}
+
+/// Error returned by non-blocking prioritized dispatch when the Hard Parked Gate blocks `ReadAhead`,
+/// or when cooperative cancellation aborts a Direct-IO operation.
 #[derive(Debug, Error)]
 pub enum PrioritizedReadError {
     #[error("read-ahead dispatch blocked on volume because a DueParked request is active or queued")]
     ReadAheadBlockedByParked,
+    #[error("direct-IO operation cancelled")]
+    Cancelled,
     #[error(transparent)]
     Hal(#[from] HalError),
 }
@@ -543,6 +587,7 @@ struct VolumeQueueInner {
     streamed: VecDeque<QueuedIoEntry>,
     read_ahead: VecDeque<QueuedIoEntry>,
     in_flight: HashSet<u64>,
+    in_flight_meta: HashMap<u64, (IoPriority, u64)>,
     ra_window_start: Option<Instant>,
     cumulative_ra_active_ns: u64,
     due_window_start: Option<Instant>,
@@ -612,6 +657,8 @@ impl VolumeQueueInner {
 struct VolumeQueue {
     volume_key: VolumeKey,
     max_in_flight: usize,
+    read_ahead_paused: Arc<AtomicBool>,
+    read_ahead_cancel_gen: Arc<AtomicU64>,
     in_flight_due_parked: AtomicU64,
     in_flight_streamed: AtomicU64,
     in_flight_read_ahead: AtomicU64,
@@ -629,10 +676,14 @@ impl VolumeQueue {
         volume_key: VolumeKey,
         max_in_flight: usize,
         global_stats: Arc<StorageStatsInner>,
+        read_ahead_paused: Arc<AtomicBool>,
+        read_ahead_cancel_gen: Arc<AtomicU64>,
     ) -> Self {
         Self {
             volume_key,
             max_in_flight: max_in_flight.max(1),
+            read_ahead_paused,
+            read_ahead_cancel_gen,
             in_flight_due_parked: AtomicU64::new(0),
             in_flight_streamed: AtomicU64::new(0),
             in_flight_read_ahead: AtomicU64::new(0),
@@ -644,6 +695,14 @@ impl VolumeQueue {
             inner: Mutex::new(VolumeQueueInner::default()),
             cv: Condvar::new(),
         }
+    }
+
+    fn is_read_ahead_paused(&self) -> bool {
+        self.read_ahead_paused.load(Ordering::Acquire)
+    }
+
+    fn current_ra_gen(&self) -> u64 {
+        self.read_ahead_cancel_gen.load(Ordering::Acquire)
     }
 
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, VolumeQueueInner> {
@@ -780,6 +839,9 @@ impl VolumeQueue {
         self.record_wait_segments(behind_ra, behind_due);
 
         inner.in_flight.insert(entry.ticket_id);
+        inner
+            .in_flight_meta
+            .insert(entry.ticket_id, (entry.priority, entry.user_tag));
         self.increment_in_flight(entry.priority);
         inner.on_enter_in_flight(entry.priority, now);
 
@@ -801,12 +863,13 @@ impl VolumeQueue {
     ) -> VolumeDispatchOutcome {
         let mut inner = self.lock_inner();
         let now = Instant::now();
+        let paused_ra = priority == IoPriority::ReadAhead && self.is_read_ahead_paused();
         let blocked_by_due =
             priority == IoPriority::ReadAhead && self.has_active_or_queued_due_locked(&inner);
 
-        if blocked_by_due {
+        if paused_ra || blocked_by_due {
             self.record_read_ahead_blocked();
-            if !allow_defer_read_ahead {
+            if paused_ra || !allow_defer_read_ahead {
                 return VolumeDispatchOutcome::ReadAheadBlockedByParked;
             }
         }
@@ -826,6 +889,9 @@ impl VolumeQueue {
 
         if can_dispatch_now {
             inner.in_flight.insert(ticket_id);
+            inner
+                .in_flight_meta
+                .insert(ticket_id, (priority, user_tag));
             self.increment_in_flight(priority);
             inner.on_enter_in_flight(priority, now);
             return VolumeDispatchOutcome::Dispatched(IoLease {
@@ -874,7 +940,7 @@ impl VolumeQueue {
             return Ok(Some(self.promote_entry_locked(&mut inner, entry, now)));
         }
         if !inner.read_ahead.is_empty() {
-            if self.has_active_or_queued_due_locked(&inner) {
+            if self.is_read_ahead_paused() || self.has_active_or_queued_due_locked(&inner) {
                 self.record_read_ahead_blocked();
                 return Err(PrioritizedReadError::ReadAheadBlockedByParked);
             }
@@ -885,15 +951,38 @@ impl VolumeQueue {
         Ok(None)
     }
 
+    fn remove_queued_ticket_locked(
+        &self,
+        inner: &mut VolumeQueueInner,
+        priority: IoPriority,
+        ticket_id: u64,
+    ) -> bool {
+        let queue = match priority {
+            IoPriority::DueParked => &mut inner.due_parked,
+            IoPriority::Streamed => &mut inner.streamed,
+            IoPriority::ReadAhead => &mut inner.read_ahead,
+        };
+        if let Some(pos) = queue.iter().position(|item| item.ticket_id == ticket_id) {
+            let _ = queue.remove(pos);
+            self.decrement_queued(priority);
+            true
+        } else {
+            false
+        }
+    }
+
     fn acquire_lease_blocking(self: &Arc<Self>, priority: IoPriority, user_tag: u64) -> IoLease {
-        match self.acquire_lease_with_gate(priority, user_tag, false) {
+        match self.acquire_lease_with_gate(priority, user_tag, false, None) {
             Ok(lease) => lease,
             Err(_) => {
-                // Only `ReadAhead` with `fail_fast_read_ahead == true` can return `Err`; retry once without gate abort.
+                // Only `ReadAhead` with `fail_fast_read_ahead == true` or paused can return `Err`; retry once without gate abort.
                 let mut inner = self.lock_inner();
                 let now = Instant::now();
                 let ticket_id = NEXT_SCHEDULE_TICKET.fetch_add(1, Ordering::Relaxed);
                 inner.in_flight.insert(ticket_id);
+                inner
+                    .in_flight_meta
+                    .insert(ticket_id, (priority, user_tag));
                 self.increment_in_flight(priority);
                 inner.on_enter_in_flight(priority, now);
                 IoLease {
@@ -913,13 +1002,28 @@ impl VolumeQueue {
         priority: IoPriority,
         user_tag: u64,
         fail_fast_read_ahead: bool,
+        cancel: Option<&AtomicBool>,
     ) -> Result<IoLease, PrioritizedReadError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(PrioritizedReadError::Cancelled);
+        }
+        let ra_gen_at_entry = self.current_ra_gen();
         let mut inner = self.lock_inner();
         let now = Instant::now();
-        if priority == IoPriority::ReadAhead && self.has_active_or_queued_due_locked(&inner) {
-            self.record_read_ahead_blocked();
-            if fail_fast_read_ahead {
-                return Err(PrioritizedReadError::ReadAheadBlockedByParked);
+        if priority == IoPriority::ReadAhead {
+            if self.is_read_ahead_paused() {
+                self.record_read_ahead_blocked();
+                return Err(if fail_fast_read_ahead {
+                    PrioritizedReadError::ReadAheadBlockedByParked
+                } else {
+                    PrioritizedReadError::Cancelled
+                });
+            }
+            if self.has_active_or_queued_due_locked(&inner) {
+                self.record_read_ahead_blocked();
+                if fail_fast_read_ahead {
+                    return Err(PrioritizedReadError::ReadAheadBlockedByParked);
+                }
             }
         }
 
@@ -940,20 +1044,29 @@ impl VolumeQueue {
         self.increment_queued(priority);
 
         loop {
-            if fail_fast_read_ahead
-                && priority == IoPriority::ReadAhead
-                && self.has_active_or_queued_due_locked(&inner)
-            {
-                if let Some(pos) = inner
-                    .read_ahead
-                    .iter()
-                    .position(|item| item.ticket_id == ticket_id)
-                {
-                    let _ = inner.read_ahead.remove(pos);
-                    self.decrement_queued(IoPriority::ReadAhead);
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                let _ = self.remove_queued_ticket_locked(&mut inner, priority, ticket_id);
+                return Err(PrioritizedReadError::Cancelled);
+            }
+            if priority == IoPriority::ReadAhead {
+                let ra_cancelled = self.current_ra_gen() != ra_gen_at_entry;
+                let ra_paused = self.is_read_ahead_paused();
+                if ra_cancelled || ra_paused {
+                    let _ = self.remove_queued_ticket_locked(&mut inner, priority, ticket_id);
+                    if ra_paused {
+                        self.record_read_ahead_blocked();
+                    }
+                    return Err(if ra_paused && fail_fast_read_ahead {
+                        PrioritizedReadError::ReadAheadBlockedByParked
+                    } else {
+                        PrioritizedReadError::Cancelled
+                    });
                 }
-                self.record_read_ahead_blocked();
-                return Err(PrioritizedReadError::ReadAheadBlockedByParked);
+                if fail_fast_read_ahead && self.has_active_or_queued_due_locked(&inner) {
+                    let _ = self.remove_queued_ticket_locked(&mut inner, priority, ticket_id);
+                    self.record_read_ahead_blocked();
+                    return Err(PrioritizedReadError::ReadAheadBlockedByParked);
+                }
             }
 
             let is_runnable_head = inner.in_flight.len() < self.max_in_flight
@@ -970,7 +1083,8 @@ impl VolumeQueue {
                                 .is_some_and(|head| head.ticket_id == ticket_id)
                     }
                     IoPriority::ReadAhead => {
-                        !self.has_active_or_queued_due_locked(&inner)
+                        !self.is_read_ahead_paused()
+                            && !self.has_active_or_queued_due_locked(&inner)
                             && inner.streamed.is_empty()
                             && inner
                                 .read_ahead
@@ -990,10 +1104,16 @@ impl VolumeQueue {
                 }
             }
 
-            inner = self
-                .cv
-                .wait(inner)
-                .unwrap_or_else(PoisonError::into_inner);
+            inner = if cancel.is_some() || priority == IoPriority::ReadAhead {
+                self.cv
+                    .wait_timeout(inner, Duration::from_millis(1))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            } else {
+                self.cv
+                    .wait(inner)
+                    .unwrap_or_else(PoisonError::into_inner)
+            };
         }
     }
 
@@ -1001,6 +1121,7 @@ impl VolumeQueue {
         let mut inner = self.lock_inner();
         let now = Instant::now();
         if inner.in_flight.remove(&ticket_id) {
+            let _ = inner.in_flight_meta.remove(&ticket_id);
             let remaining = self.decrement_in_flight(priority);
             inner.on_exit_in_flight(priority, remaining, now);
             self.cv.notify_all();
@@ -1014,12 +1135,15 @@ pub struct VolumeIoScheduler {
     max_in_flight_per_volume: usize,
     volumes: RwLock<HashMap<VolumeKey, Arc<VolumeQueue>>>,
     global_stats: Arc<StorageStatsInner>,
+    read_ahead_paused: Arc<AtomicBool>,
+    read_ahead_cancel_gen: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for VolumeIoScheduler {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VolumeIoScheduler")
             .field("max_in_flight_per_volume", &self.max_in_flight_per_volume)
+            .field("read_ahead_paused", &self.is_read_ahead_paused())
             .field("stats", &self.stats())
             .finish()
     }
@@ -1043,6 +1167,8 @@ impl VolumeIoScheduler {
             max_in_flight_per_volume: max_in_flight_per_volume.max(1),
             volumes: RwLock::new(HashMap::new()),
             global_stats,
+            read_ahead_paused: Arc::new(AtomicBool::new(false)),
+            read_ahead_cancel_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1065,9 +1191,65 @@ impl VolumeIoScheduler {
                         volume_key.clone(),
                         self.max_in_flight_per_volume,
                         Arc::clone(&self.global_stats),
+                        Arc::clone(&self.read_ahead_paused),
+                        Arc::clone(&self.read_ahead_cancel_gen),
                     ))
                 }),
         )
+    }
+
+    /// Pauses or resumes `IoPriority::ReadAhead` dispatches across all volumes.
+    ///
+    /// When `paused == true`, immediately cancels and drains all queued `ReadAhead` entries.
+    pub fn pause_read_ahead(&self, paused: bool) {
+        self.read_ahead_paused.store(paused, Ordering::Release);
+        if paused {
+            let _ = self.cancel_all_read_ahead();
+        } else {
+            self.wake_all();
+        }
+    }
+
+    /// Returns `true` when `ReadAhead` prefetches are currently paused (e.g. during memory yield).
+    #[must_use]
+    pub fn is_read_ahead_paused(&self) -> bool {
+        self.read_ahead_paused.load(Ordering::Acquire)
+    }
+
+    /// Drains all queued `IoPriority::ReadAhead` requests across all volumes and returns the
+    /// `user_tag`s of both drained and currently in-flight `ReadAhead` requests for HAL cancellation.
+    pub fn cancel_all_read_ahead(&self) -> Vec<u64> {
+        self.read_ahead_cancel_gen.fetch_add(1, Ordering::Release);
+        let vols: Vec<Arc<VolumeQueue>> = {
+            let guard = self.volumes.read().unwrap_or_else(PoisonError::into_inner);
+            guard.values().cloned().collect()
+        };
+        let mut cancelled_tags = Vec::new();
+        for vol in vols {
+            let mut inner = vol.lock_inner();
+            for entry in inner.read_ahead.drain(..) {
+                vol.decrement_queued(IoPriority::ReadAhead);
+                cancelled_tags.push(entry.user_tag);
+            }
+            for &(prio, tag) in inner.in_flight_meta.values() {
+                if prio == IoPriority::ReadAhead {
+                    cancelled_tags.push(tag);
+                }
+            }
+            vol.cv.notify_all();
+        }
+        cancelled_tags
+    }
+
+    /// Wakes all threads currently waiting in per-volume lease queues (e.g. after setting a cancel flag).
+    pub fn wake_all(&self) {
+        let vols: Vec<Arc<VolumeQueue>> = {
+            let guard = self.volumes.read().unwrap_or_else(PoisonError::into_inner);
+            guard.values().cloned().collect()
+        };
+        for vol in vols {
+            vol.cv.notify_all();
+        }
     }
 
     /// Submits a request to `volume_key`.
@@ -1154,256 +1336,7 @@ impl VolumeIoScheduler {
     }
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct PrismStorageProbeInfoRaw {
-    abi_version: u32,
-    tier_kind: u32,
-    sector_size_bytes: u32,
-    supports_direct_io: u32,
-    supports_direct_storage: u32,
-    is_rotational: u32,
-    is_network_mount: u32,
-    reserved: u32,
-    est_seq_read_mbps: f64,
-    fs_type: [c_char; 32],
-}
-
-impl Default for PrismStorageProbeInfoRaw {
-    fn default() -> Self {
-        Self {
-            abi_version: 0,
-            tier_kind: StorageTierKind::Unknown.as_raw(),
-            sector_size_bytes: 4096,
-            supports_direct_io: 0,
-            supports_direct_storage: 0,
-            is_rotational: 0,
-            is_network_mount: 0,
-            reserved: 0,
-            est_seq_read_mbps: 0.0,
-            fs_type: [0; 32],
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct PrismDirectReadReqRaw {
-    file_handle: u64,
-    file_offset: u64,
-    dst_ptr: *mut c_void,
-    byte_len: u64,
-    user_tag: u64,
-    priority: u32,
-    reserved: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-struct PrismDirectReadCompletionRaw {
-    user_tag: u64,
-    bytes_read: u64,
-    status: i32,
-    reserved: u32,
-}
-
-type OpenDirectFn = unsafe extern "C" fn(*const c_char, *mut u64) -> c_int;
-type RegisterArenaFn = unsafe extern "C" fn(*mut c_void, usize, *mut u64) -> c_int;
-type SubmitBatchReadFn = unsafe extern "C" fn(*const PrismDirectReadReqRaw, u32) -> c_int;
-type PollCompletionsFn =
-    unsafe extern "C" fn(*mut PrismDirectReadCompletionRaw, u32, u32, u32, *mut u32) -> c_int;
-type CloseDirectFn = unsafe extern "C" fn(u64) -> c_int;
-type ProbeStorageTierFn = unsafe extern "C" fn(*const c_char, *mut PrismStorageProbeInfoRaw) -> c_int;
-
-#[repr(C)]
-struct PrismAsyncStorageVTableRaw {
-    abi_version: u32,
-    reserved: u32,
-    open_direct: Option<OpenDirectFn>,
-    register_pinned_arena: Option<RegisterArenaFn>,
-    submit_batch_read: Option<SubmitBatchReadFn>,
-    poll_completions: Option<PollCompletionsFn>,
-    close_direct: Option<CloseDirectFn>,
-    probe_storage_tier: Option<ProbeStorageTierFn>,
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-unsafe extern "C" {
-    fn prism_hal_async_storage_vtable() -> *const PrismAsyncStorageVTableRaw;
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-unsafe fn prism_hal_async_storage_vtable() -> *const PrismAsyncStorageVTableRaw {
-    std::ptr::null()
-}
-
-struct StorageBackendHandle {
-    vtable: *const PrismAsyncStorageVTableRaw,
-}
-
-// SAFETY: `vtable` points to the static immutable `PrismAsyncStorageVTable` returned by
-// `prism_hal_async_storage_vtable()`, and all OS backend functions are thread-safe.
-unsafe impl Send for StorageBackendHandle {}
-unsafe impl Sync for StorageBackendHandle {}
-
-impl StorageBackendHandle {
-    fn get_native() -> Result<Arc<Self>, HalError> {
-        let ptr = unsafe { prism_hal_async_storage_vtable() };
-        let vt = unsafe { ptr.as_ref() }.ok_or_else(|| {
-            HalError::Unavailable("PrismAsyncStorage backend unavailable on this OS".to_owned())
-        })?;
-        if vt.abi_version != PRISM_STORAGE_ABI_VERSION {
-            return Err(HalError::Unavailable(format!(
-                "PrismAsyncStorage ABI mismatch: expected {PRISM_STORAGE_ABI_VERSION}, got {}",
-                vt.abi_version
-            )));
-        }
-        if vt.open_direct.is_none()
-            || vt.register_pinned_arena.is_none()
-            || vt.submit_batch_read.is_none()
-            || vt.poll_completions.is_none()
-            || vt.close_direct.is_none()
-            || vt.probe_storage_tier.is_none()
-        {
-            return Err(HalError::Unavailable(
-                "PrismAsyncStorage vtable missing required function slot".to_owned(),
-            ));
-        }
-        Ok(Arc::new(Self { vtable: ptr }))
-    }
-
-    fn vt(&self) -> Result<&PrismAsyncStorageVTableRaw, HalError> {
-        unsafe { self.vtable.as_ref() }.ok_or_else(|| {
-            HalError::Unavailable("PrismAsyncStorage vtable pointer is null".to_owned())
-        })
-    }
-
-    fn close_file(&self, handle: u64) {
-        if handle == 0 {
-            return;
-        }
-        if let Ok(vt) = self.vt()
-            && let Some(close_fn) = vt.close_direct
-        {
-            let _ = unsafe { close_fn(handle) };
-        }
-    }
-
-    fn unregister_arena(&self, mut handle: u64) {
-        if handle == 0 {
-            return;
-        }
-        if let Ok(vt) = self.vt()
-            && let Some(reg_fn) = vt.register_pinned_arena
-        {
-            let _ = unsafe { reg_fn(std::ptr::null_mut(), 0, &raw mut handle) };
-        }
-    }
-}
-
-#[derive(Default)]
-struct CompletionHubState {
-    completed: HashMap<u64, PrismDirectReadCompletionRaw>,
-    polling: bool,
-}
-
-struct CompletionHub {
-    state: Mutex<CompletionHubState>,
-    cv: Condvar,
-}
-
-impl CompletionHub {
-    fn global() -> &'static Self {
-        static HUB: OnceLock<CompletionHub> = OnceLock::new();
-        HUB.get_or_init(|| Self {
-            state: Mutex::new(CompletionHubState::default()),
-            cv: Condvar::new(),
-        })
-    }
-
-    fn await_tags(
-        &self,
-        backend: &StorageBackendHandle,
-        tags: &[u64],
-        timeout_ms: u32,
-    ) -> Result<Vec<PrismDirectReadCompletionRaw>, HalError> {
-        let poll_fn = backend.vt()?.poll_completions.ok_or_else(|| {
-            HalError::Unavailable("PrismAsyncStorage poll_completions missing".to_owned())
-        })?;
-        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
-        let mut scratch = [PrismDirectReadCompletionRaw::default(); 64];
-
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| HalError::KernelFailed("storage completion lock poisoned".to_owned()))?;
-
-        loop {
-            if tags.iter().all(|t| guard.completed.contains_key(t)) {
-                let mut out = Vec::with_capacity(tags.len());
-                for t in tags {
-                    if let Some(c) = guard.completed.remove(t) {
-                        out.push(c);
-                    }
-                }
-                return Ok(out);
-            }
-
-            let now = Instant::now();
-            if now >= deadline {
-                for t in tags {
-                    let _ = guard.completed.remove(t);
-                }
-                return Err(HalError::KernelFailed(
-                    "async direct-IO poll timed out awaiting completions".to_owned(),
-                ));
-            }
-
-            if guard.polling {
-                let remain = deadline.saturating_duration_since(now);
-                let wait_step = remain.min(Duration::from_millis(50));
-                let (next_guard, _) = self.cv.wait_timeout(guard, wait_step).map_err(|_| {
-                    HalError::KernelFailed("storage completion condvar poisoned".to_owned())
-                })?;
-                guard = next_guard;
-                continue;
-            }
-
-            guard.polling = true;
-            drop(guard);
-
-            let mut count: u32 = 0;
-            let rc = unsafe {
-                poll_fn(
-                    scratch.as_mut_ptr(),
-                    scratch.len() as u32,
-                    1,
-                    50,
-                    &raw mut count,
-                )
-            };
-
-            guard = self.state.lock().map_err(|_| {
-                HalError::KernelFailed("storage completion lock poisoned".to_owned())
-            })?;
-            guard.polling = false;
-
-            if rc != STORAGE_OK {
-                for t in tags {
-                    let _ = guard.completed.remove(t);
-                }
-                self.cv.notify_all();
-                return Err(map_storage_err("poll_completions", rc));
-            }
-
-            let valid = (count as usize).min(scratch.len());
-            for item in &scratch[..valid] {
-                guard.completed.insert(item.user_tag, *item);
-            }
-            self.cv.notify_all();
-        }
-    }
-}
+// FFI structs, backend handle, and completion hub live in `completion_hub.rs`.
 
 /// 16 KiB-aligned host staging buffer for zero-copy / unbuffered Direct-IO reads.
 pub struct AlignedIoBuffer {
@@ -1577,6 +1510,63 @@ impl fmt::Debug for DirectIoFile {
     }
 }
 
+struct OwnedRequestGuard {
+    _file: Arc<DirectIoFile>,
+    buffer: AlignedIoBuffer,
+}
+
+enum BatchTarget<'a> {
+    Borrowed {
+        file: &'a DirectIoFile,
+        dst: &'a mut [u8],
+    },
+    Owned {
+        file: Option<Arc<DirectIoFile>>,
+        buffer: Option<AlignedIoBuffer>,
+    },
+}
+
+impl BatchTarget<'_> {
+    fn file_ref(&self) -> Option<&DirectIoFile> {
+        match self {
+            Self::Borrowed { file, .. } => Some(file),
+            Self::Owned { file, .. } => file.as_deref(),
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed { dst, .. } => dst,
+            Self::Owned {
+                buffer: Some(buf), ..
+            } => buf.as_slice(),
+            Self::Owned { buffer: None, .. } => &[],
+        }
+    }
+}
+
+struct IndexedBatchItem<'a> {
+    orig_idx: usize,
+    file_offset: u64,
+    target: BatchTarget<'a>,
+    user_tag: u64,
+    priority: IoPriority,
+}
+
+struct BatchOutputSlot {
+    outcome: DirectReadOutcome,
+    buffer: Option<AlignedIoBuffer>,
+}
+
+#[derive(Default)]
+struct TierBatchState {
+    reqs: Vec<PrismDirectReadReqRaw>,
+    tags: Vec<u64>,
+    caller_meta: Vec<(usize, u64, VolumeKey)>,
+    leases: Vec<IoLease>,
+    owned_guards: Option<HashMap<u64, InflightOwnershipGuard>>,
+}
+
 /// Thread-safe asynchronous Direct-IO storage engine (`ABI 200`).
 #[derive(Clone)]
 pub struct AsyncStorageEngine {
@@ -1710,11 +1700,47 @@ impl AsyncStorageEngine {
         Ok(arena_handle)
     }
 
+    /// Pauses or resumes `IoPriority::ReadAhead` across the per-volume scheduler and
+    /// cancels any queued or in-flight `ReadAhead` reads when `paused == true`.
+    pub fn pause_read_ahead(&self, paused: bool) {
+        self.scheduler.read_ahead_paused.store(paused, Ordering::Release);
+        if paused {
+            let _ = self.cancel_all_read_ahead();
+        } else {
+            self.scheduler.wake_all();
+        }
+    }
+
+    /// Cancels all queued and in-flight `IoPriority::ReadAhead` requests across volumes and HAL.
+    pub fn cancel_all_read_ahead(&self) -> usize {
+        let tags = self.scheduler.cancel_all_read_ahead();
+        let count = tags.len();
+        let _ = self.backend.cancel_batch(&tags);
+        CompletionHub::global().notify_all();
+        count
+    }
+
+    /// Cancels a batch of raw `user_tag`s at the OS async Direct-IO HAL boundary.
+    pub fn cancel_tags(&self, user_tags: &[u64]) -> Result<(), HalError> {
+        self.backend.cancel_batch(user_tags)?;
+        CompletionHub::global().notify_all();
+        Ok(())
+    }
+
     /// Executes an asynchronous batch of 16 KiB-aligned Direct-IO reads at `IoPriority::DueParked`
     /// and returns outcomes in matching order while updating [`StorageIoStats`].
     pub fn read_batch_direct(
         &self,
         items: &mut [DirectReadBatchItem<'_>],
+    ) -> Result<Vec<DirectReadOutcome>, HalError> {
+        self.read_batch_direct_cancellable(items, None)
+    }
+
+    /// Cancellable variant of [`Self::read_batch_direct`].
+    pub fn read_batch_direct_cancellable(
+        &self,
+        items: &mut [DirectReadBatchItem<'_>],
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<DirectReadOutcome>, HalError> {
         if items.is_empty() {
             return Ok(Vec::new());
@@ -1724,7 +1750,7 @@ impl AsyncStorageEngine {
             let dst_len = item.dst.len();
             let dst_ptr = item.dst.as_mut_ptr();
             // SAFETY: Each entry borrows a disjoint mutable slice from `items` for the scope of
-            // `read_batch_direct_prioritized`, before returning and dropping `prioritized`.
+            // `read_batch_direct_prioritized_cancellable`, before returning and dropping `prioritized`.
             let dst_reborrow = unsafe { std::slice::from_raw_parts_mut(dst_ptr, dst_len) };
             prioritized.push(PrioritizedDirectReadItem {
                 file: item.file,
@@ -1734,7 +1760,7 @@ impl AsyncStorageEngine {
                 priority: IoPriority::DueParked,
             });
         }
-        self.read_batch_direct_prioritized(&mut prioritized)
+        self.read_batch_direct_prioritized_cancellable(&mut prioritized, cancel)
     }
 
     /// Executes a mixed-priority batch strictly ordered by `DueParked > Streamed > ReadAhead`,
@@ -1743,13 +1769,17 @@ impl AsyncStorageEngine {
         &self,
         items: &mut [PrioritizedDirectReadItem<'_>],
     ) -> Result<Vec<DirectReadOutcome>, HalError> {
-        self.execute_prioritized_batch(items, false)
-            .map_err(|err| match err {
-                PrioritizedReadError::Hal(e) => e,
-                PrioritizedReadError::ReadAheadBlockedByParked => {
-                    HalError::KernelFailed("unexpected ReadAhead block in deferring mode".to_owned())
-                }
-            })
+        self.read_batch_direct_prioritized_cancellable(items, None)
+    }
+
+    /// Cancellable variant of [`Self::read_batch_direct_prioritized`].
+    pub fn read_batch_direct_prioritized_cancellable(
+        &self,
+        items: &mut [PrioritizedDirectReadItem<'_>],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<DirectReadOutcome>, HalError> {
+        self.execute_prioritized_batch(items, false, cancel)
+            .map_err(map_prioritized_err_to_hal)
     }
 
     /// Non-blocking prioritized batch submission that immediately fails with
@@ -1759,36 +1789,156 @@ impl AsyncStorageEngine {
         &self,
         items: &mut [PrioritizedDirectReadItem<'_>],
     ) -> Result<Vec<DirectReadOutcome>, PrioritizedReadError> {
-        self.execute_prioritized_batch(items, true)
+        self.try_read_batch_direct_prioritized_cancellable(items, None)
+    }
+
+    /// Cancellable variant of [`Self::try_read_batch_direct_prioritized`].
+    pub fn try_read_batch_direct_prioritized_cancellable(
+        &self,
+        items: &mut [PrioritizedDirectReadItem<'_>],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<DirectReadOutcome>, PrioritizedReadError> {
+        self.execute_prioritized_batch(items, true, cancel)
+    }
+
+    /// Owned-buffer cancellable prioritized read batch (`DueParked > Streamed > ReadAhead`).
+    ///
+    /// On early cancel or timeout, uncompleted destination buffers and volume leases are handed
+    /// off to [`CompletionHub`] so they are only dropped after the OS completes or aborts I/O.
+    pub fn read_batch_direct_owned_cancellable(
+        &self,
+        items: Vec<OwnedDirectReadItem>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<OwnedDirectReadOutcome>, HalError> {
+        self.execute_owned_batch(items, false, cancel)
+            .map_err(map_prioritized_err_to_hal)
+    }
+
+    /// Non-blocking owned-buffer cancellable prioritized read batch.
+    pub fn try_read_batch_direct_owned_cancellable(
+        &self,
+        items: Vec<OwnedDirectReadItem>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<OwnedDirectReadOutcome>, PrioritizedReadError> {
+        self.execute_owned_batch(items, true, cancel)
     }
 
     fn execute_prioritized_batch(
         &self,
         items: &mut [PrioritizedDirectReadItem<'_>],
         fail_fast_on_parked_gate: bool,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<DirectReadOutcome>, PrioritizedReadError> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
+        let mut indexed: Vec<IndexedBatchItem<'_>> = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter_mut().enumerate() {
+            let dst_len = item.dst.len();
+            let dst_ptr = item.dst.as_mut_ptr();
+            // SAFETY: Disjoint mutable slices from `items`, consumed within this function scope.
+            let dst_reborrow = unsafe { std::slice::from_raw_parts_mut(dst_ptr, dst_len) };
+            indexed.push(IndexedBatchItem {
+                orig_idx: idx,
+                file_offset: item.file_offset,
+                target: BatchTarget::Borrowed {
+                    file: item.file,
+                    dst: dst_reborrow,
+                },
+                user_tag: item.user_tag,
+                priority: item.priority,
+            });
+        }
+        let slots = self.execute_indexed_batch(&mut indexed, false, fail_fast_on_parked_gate, cancel)?;
+        Ok(slots.into_iter().map(|s| s.outcome).collect())
+    }
 
-        for item in items.iter() {
-            if !Arc::ptr_eq(&item.file.backend, &self.backend) {
+    fn execute_owned_batch(
+        &self,
+        items: Vec<OwnedDirectReadItem>,
+        fail_fast_on_parked_gate: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<OwnedDirectReadOutcome>, PrioritizedReadError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut indexed: Vec<IndexedBatchItem<'_>> = items
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| IndexedBatchItem {
+                orig_idx: idx,
+                file_offset: item.file_offset,
+                target: BatchTarget::Owned {
+                    file: Some(item.file),
+                    buffer: Some(item.buffer),
+                },
+                user_tag: item.user_tag,
+                priority: item.priority,
+            })
+            .collect();
+        let slots = self.execute_indexed_batch(&mut indexed, true, fail_fast_on_parked_gate, cancel)?;
+        let mut out = Vec::with_capacity(slots.len());
+        for slot in slots {
+            let buffer = slot.buffer.ok_or_else(|| {
+                PrioritizedReadError::Hal(HalError::KernelFailed(
+                    "missing owned Direct-IO buffer after completion".to_owned(),
+                ))
+            })?;
+            out.push(OwnedDirectReadOutcome {
+                user_tag: slot.outcome.user_tag,
+                bytes_read: slot.outcome.bytes_read,
+                buffer,
+            });
+        }
+        Ok(out)
+    }
+
+    fn execute_indexed_batch(
+        &self,
+        indexed: &mut [IndexedBatchItem<'_>],
+        is_owned: bool,
+        fail_fast_on_parked_gate: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<BatchOutputSlot>, PrioritizedReadError> {
+        if indexed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(PrioritizedReadError::Cancelled);
+        }
+
+        for item in indexed.iter() {
+            let file = item.target.file_ref().ok_or_else(|| {
+                PrioritizedReadError::Hal(HalError::InvalidArgument(
+                    "DirectIoFile missing in batch item".to_owned(),
+                ))
+            })?;
+            if !Arc::ptr_eq(&file.backend, &self.backend) {
                 return Err(PrioritizedReadError::Hal(HalError::InvalidArgument(
                     "DirectIoFile belongs to a different AsyncStorageEngine".to_owned(),
                 )));
             }
-            validate_aligned_read(item.file_offset, item.dst)?;
+            validate_aligned_read(item.file_offset, item.target.as_slice())?;
         }
 
         if fail_fast_on_parked_gate {
-            for item in items.iter() {
+            for item in indexed.iter() {
                 if item.priority == IoPriority::ReadAhead {
-                    let vol_key = item.file.volume_key();
-                    let batch_has_due = items.iter().any(|other| {
+                    let Some(file) = item.target.file_ref() else {
+                        continue;
+                    };
+                    let vol_key = file.volume_key();
+                    let batch_has_due = indexed.iter().any(|other| {
                         other.priority == IoPriority::DueParked
-                            && other.file.volume_key() == vol_key
+                            && other
+                                .target
+                                .file_ref()
+                                .is_some_and(|f| f.volume_key() == vol_key)
                     });
-                    if batch_has_due || self.scheduler.is_read_ahead_blocked(vol_key) {
+                    if self.scheduler.is_read_ahead_paused()
+                        || batch_has_due
+                        || self.scheduler.is_read_ahead_blocked(vol_key)
+                    {
                         self.scheduler
                             .get_or_create_volume(vol_key)
                             .record_read_ahead_blocked();
@@ -1798,25 +1948,7 @@ impl AsyncStorageEngine {
             }
         }
 
-        let mut indexed: Vec<(usize, PrioritizedDirectReadItem<'_>)> = Vec::with_capacity(items.len());
-        for (idx, item) in items.iter_mut().enumerate() {
-            let dst_len = item.dst.len();
-            let dst_ptr = item.dst.as_mut_ptr();
-            // SAFETY: Disjoint mutable slices from `items`, consumed within this function scope.
-            let dst_reborrow = unsafe { std::slice::from_raw_parts_mut(dst_ptr, dst_len) };
-            indexed.push((
-                idx,
-                PrioritizedDirectReadItem {
-                    file: item.file,
-                    file_offset: item.file_offset,
-                    dst: dst_reborrow,
-                    user_tag: item.user_tag,
-                    priority: item.priority,
-                },
-            ));
-        }
-
-        let mut outcomes: Vec<Option<DirectReadOutcome>> = vec![None; indexed.len()];
+        let mut outcomes: Vec<Option<BatchOutputSlot>> = (0..indexed.len()).map(|_| None).collect();
         let submit_fn = self
             .backend
             .vt()?
@@ -1831,59 +1963,116 @@ impl AsyncStorageEngine {
             IoPriority::Streamed,
             IoPriority::ReadAhead,
         ] {
-            let mut tier_reqs = Vec::new();
-            let mut tier_tags = Vec::new();
-            let mut tier_caller_meta = Vec::new();
-            let mut tier_leases = Vec::new();
+            let ra_gen_at_tier = self.scheduler.read_ahead_cancel_gen.load(Ordering::Acquire);
+            let mut batch_state = TierBatchState {
+                owned_guards: is_owned.then(HashMap::new),
+                ..TierBatchState::default()
+            };
             let mut held_per_vol: HashMap<VolumeKey, usize> = HashMap::new();
 
-            for (orig_idx, item) in indexed.iter_mut() {
+            for item in indexed.iter_mut() {
                 if item.priority != tier {
                     continue;
                 }
-                let vol_key = item.file.volume_key();
-                if held_per_vol.get(vol_key).copied().unwrap_or(0) >= max_per_vol {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(PrioritizedReadError::Cancelled);
+                }
+                let vol_key = item
+                    .target
+                    .file_ref()
+                    .ok_or_else(|| {
+                        PrioritizedReadError::Hal(HalError::InvalidArgument(
+                            "DirectIoFile missing in batch item".to_owned(),
+                        ))
+                    })?
+                    .volume_key()
+                    .clone();
+                if held_per_vol.get(&vol_key).copied().unwrap_or(0) >= max_per_vol {
                     self.flush_scheduled_tier_batch(
                         submit_fn,
-                        &mut tier_reqs,
-                        &mut tier_tags,
-                        &mut tier_caller_meta,
-                        &mut tier_leases,
+                        tier,
+                        ra_gen_at_tier,
+                        cancel,
+                        &mut batch_state,
                         &mut outcomes,
                     )?;
                     held_per_vol.clear();
                 }
 
                 let internal_tag = NEXT_IO_TAG.fetch_add(1, Ordering::Relaxed);
-                let vol_queue = self.scheduler.get_or_create_volume(vol_key);
+                let vol_queue = self.scheduler.get_or_create_volume(&vol_key);
                 let lease = vol_queue.acquire_lease_with_gate(
                     tier,
                     internal_tag,
                     fail_fast_on_parked_gate,
+                    cancel,
                 )?;
 
                 *held_per_vol.entry(vol_key.clone()).or_insert(0) += 1;
-                tier_reqs.push(PrismDirectReadReqRaw {
-                    file_handle: item.file.file_handle,
+                let (file_handle, dst_ptr, byte_len) = match &mut item.target {
+                    BatchTarget::Borrowed { file, dst } => (
+                        file.file_handle,
+                        dst.as_mut_ptr().cast::<c_void>(),
+                        dst.len() as u64,
+                    ),
+                    BatchTarget::Owned { file, buffer } => {
+                        let f_ref = file.as_ref().ok_or_else(|| {
+                            PrioritizedReadError::Hal(HalError::InvalidArgument(
+                                "owned DirectIoFile missing".to_owned(),
+                            ))
+                        })?;
+                        let b_mut = buffer.as_mut().ok_or_else(|| {
+                            PrioritizedReadError::Hal(HalError::InvalidArgument(
+                                "owned AlignedIoBuffer missing".to_owned(),
+                            ))
+                        })?;
+                        (
+                            f_ref.file_handle,
+                            b_mut.as_mut_slice().as_mut_ptr().cast::<c_void>(),
+                            b_mut.len() as u64,
+                        )
+                    }
+                };
+                batch_state.reqs.push(PrismDirectReadReqRaw {
+                    file_handle,
                     file_offset: item.file_offset,
-                    dst_ptr: item.dst.as_mut_ptr().cast::<c_void>(),
-                    byte_len: item.dst.len() as u64,
+                    dst_ptr,
+                    byte_len,
                     user_tag: internal_tag,
                     priority: tier.as_raw(),
                     reserved: 0,
                 });
-                tier_tags.push(internal_tag);
-                tier_caller_meta.push((*orig_idx, item.user_tag, vol_key.clone()));
-                tier_leases.push(lease);
+                batch_state.tags.push(internal_tag);
+                batch_state
+                    .caller_meta
+                    .push((item.orig_idx, item.user_tag, vol_key));
+                if let Some(guards) = batch_state.owned_guards.as_mut() {
+                    if let BatchTarget::Owned { file, buffer } = &mut item.target
+                        && let (Some(f), Some(b)) = (file.take(), buffer.take())
+                    {
+                        guards.insert(
+                            internal_tag,
+                            InflightOwnershipGuard {
+                                buffer_guard: Box::new(OwnedRequestGuard {
+                                    _file: f,
+                                    buffer: b,
+                                }),
+                                lease: Some(lease),
+                            },
+                        );
+                    }
+                } else {
+                    batch_state.leases.push(lease);
+                }
             }
 
-            if !tier_reqs.is_empty() {
+            if !batch_state.reqs.is_empty() {
                 self.flush_scheduled_tier_batch(
                     submit_fn,
-                    &mut tier_reqs,
-                    &mut tier_tags,
-                    &mut tier_caller_meta,
-                    &mut tier_leases,
+                    tier,
+                    ra_gen_at_tier,
+                    cancel,
+                    &mut batch_state,
                     &mut outcomes,
                 )?;
             }
@@ -1904,22 +2093,25 @@ impl AsyncStorageEngine {
     fn flush_scheduled_tier_batch(
         &self,
         submit_fn: SubmitBatchReadFn,
-        tier_reqs: &mut Vec<PrismDirectReadReqRaw>,
-        tier_tags: &mut Vec<u64>,
-        tier_caller_meta: &mut Vec<(usize, u64, VolumeKey)>,
-        tier_leases: &mut Vec<IoLease>,
-        outcomes: &mut [Option<DirectReadOutcome>],
+        tier: IoPriority,
+        ra_gen_at_tier: u64,
+        cancel: Option<&AtomicBool>,
+        batch: &mut TierBatchState,
+        outcomes: &mut [Option<BatchOutputSlot>],
     ) -> Result<(), PrioritizedReadError> {
-        if tier_reqs.is_empty() {
+        if batch.reqs.is_empty() {
             return Ok(());
         }
-        let req_count = u32::try_from(tier_reqs.len()).map_err(|_| {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(PrioritizedReadError::Cancelled);
+        }
+        let req_count = u32::try_from(batch.reqs.len()).map_err(|_| {
             PrioritizedReadError::Hal(HalError::InvalidArgument(
                 "read_batch_direct batch exceeds u32::MAX".to_owned(),
             ))
         })?;
         let batch_started = Instant::now();
-        let rc = unsafe { submit_fn(tier_reqs.as_ptr(), req_count) };
+        let rc = unsafe { submit_fn(batch.reqs.as_ptr(), req_count) };
         if rc != STORAGE_OK {
             return Err(PrioritizedReadError::Hal(map_storage_err(
                 "submit_batch_read",
@@ -1927,18 +2119,51 @@ impl AsyncStorageEngine {
             )));
         }
 
-        let completions = CompletionHub::global().await_tags(
+        let ra_guard = (tier == IoPriority::ReadAhead).then_some((
+            &*self.scheduler.read_ahead_cancel_gen,
+            ra_gen_at_tier,
+            &*self.scheduler.read_ahead_paused,
+        ));
+        let completions = CompletionHub::global().await_tags_cancellable(
             &self.backend,
-            tier_tags,
+            &batch.tags,
             DEFAULT_POLL_TIMEOUT_MS,
+            cancel,
+            ra_guard,
+            batch.owned_guards.as_mut(),
         )?;
         let batch_elapsed_ns = batch_started.elapsed().as_nanos().max(1) as u64;
 
-        for ((comp, (orig_idx, caller_tag, vol_key)), lease) in completions
+        let mut borrowed_leases = batch.leases.drain(..);
+        for (idx, (comp, (orig_idx, caller_tag, vol_key))) in completions
             .into_iter()
-            .zip(tier_caller_meta.drain(..))
-            .zip(tier_leases.drain(..))
+            .zip(batch.caller_meta.drain(..))
+            .enumerate()
         {
+            let internal_tag = batch.tags[idx];
+            let (lease, recovered_buf) = if let Some(guards) = batch.owned_guards.as_mut() {
+                let mut g = guards.remove(&internal_tag).ok_or_else(|| {
+                    PrioritizedReadError::Hal(HalError::KernelFailed(
+                        "missing owned guard for completed tag".to_owned(),
+                    ))
+                })?;
+                let l = g.lease.take();
+                let owned_req = g
+                    .buffer_guard
+                    .downcast::<OwnedRequestGuard>()
+                    .map_err(|_| {
+                        PrioritizedReadError::Hal(HalError::KernelFailed(
+                            "unexpected owned guard type".to_owned(),
+                        ))
+                    })?;
+                (l, Some(owned_req.buffer))
+            } else {
+                (borrowed_leases.next(), None)
+            };
+
+            if comp.status == PRISM_STORAGE_ERR_CANCELLED {
+                return Err(PrioritizedReadError::Cancelled);
+            }
             if comp.status != STORAGE_OK {
                 return Err(PrioritizedReadError::Hal(map_storage_err(
                     "read_batch_direct_completion",
@@ -1961,19 +2186,28 @@ impl AsyncStorageEngine {
                 .physical_bytes_read
                 .fetch_add(comp.bytes_read, Ordering::Relaxed);
             self.stats.read_ops.fetch_add(1, Ordering::Relaxed);
-            lease.finish_with_device_time_only();
+            if let Some(l) = lease {
+                l.finish_with_device_time_only();
+            }
 
-            outcomes[orig_idx] = Some(DirectReadOutcome {
-                user_tag: caller_tag,
-                bytes_read: bytes_usize,
+            outcomes[orig_idx] = Some(BatchOutputSlot {
+                outcome: DirectReadOutcome {
+                    user_tag: caller_tag,
+                    bytes_read: bytes_usize,
+                },
+                buffer: recovered_buf,
             });
         }
+        drop(borrowed_leases);
 
         self.stats
             .total_read_ns
             .fetch_add(batch_elapsed_ns, Ordering::Relaxed);
-        tier_reqs.clear();
-        tier_tags.clear();
+        batch.reqs.clear();
+        batch.tags.clear();
+        if let Some(guards) = batch.owned_guards.as_mut() {
+            guards.clear();
+        }
         Ok(())
     }
 
@@ -2140,8 +2374,21 @@ fn path_to_cstring(path: &Path) -> Result<CString, HalError> {
     })
 }
 
+fn map_prioritized_err_to_hal(err: PrioritizedReadError) -> HalError {
+    match err {
+        PrioritizedReadError::Hal(e) => e,
+        PrioritizedReadError::Cancelled => HalError::KernelFailed(CANCELLED_ERR_MSG.to_owned()),
+        PrioritizedReadError::ReadAheadBlockedByParked => {
+            HalError::KernelFailed("unexpected ReadAhead block in deferring mode".to_owned())
+        }
+    }
+}
+
 fn map_storage_err(op: &'static str, code: i32) -> HalError {
     match code {
+        PRISM_STORAGE_ERR_CANCELLED => {
+            HalError::KernelFailed(format!("{CANCELLED_ERR_MSG} ({op})"))
+        }
         STORAGE_ERR_UNALIGNED => HalError::InvalidArgument(format!(
             "{op} failed: unaligned offset/length/buffer (requires {PRISM_STORAGE_ALIGN_BYTES}B alignment)"
         )),

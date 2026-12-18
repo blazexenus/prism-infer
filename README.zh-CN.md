@@ -4,7 +4,7 @@
 
 用 Rust 写的本地大模型推理引擎和桌面客户端。单个二进制（`prism`）、单个配置文件（`engine.toml`），不依赖数据库或外部中间件。
 
-当前版本为 **`0.1.0-alpha1`**（预发布版）。既可以在终端直接跑模型，也可以启动 OpenAI / Anthropic 兼容的 HTTP 服务，还带了一套轻量控制台（可内嵌在 `/dashboard`，也提供原生桌面端安装包）。
+当前版本为 **`0.1.0-alpha2`**（预发布版）。既可以在终端直接跑模型，也可以启动 OpenAI / Anthropic 兼容的 HTTP 服务，还带了一套轻量控制台（可内嵌在 `/dashboard`，也提供原生桌面端安装包）。
 
 ## 下载与运行
 
@@ -36,11 +36,11 @@
 
 ## 硬件支持
 
-| 后端 | 状态（`0.1.0-alpha1`） | 说明 |
+| 后端 | 状态（`0.1.0-alpha2`） | 说明 |
 | :--- | :--- | :--- |
-| **Apple Silicon (Metal)** | 已支持 | 随主程序内建。支持 Metal 4 并在 M1–M4 上自动回退 Metal 3；覆盖 GGUF、Safetensors、FP8/NVFP4、MoE、GDN 与 Gemma 4。 |
-| **NVIDIA CUDA** | 已支持 | 动态插件（`cuda13` 对应 R580+ / CUDA 13+，`cuda12` 对应 CUDA 12.x，另保留旧版兜底），启动时按宿主驱动自动选择。覆盖 `sm_75` 到 `sm_120`，宿主机无需安装 CUDA Toolkit。 |
-| **Vulkan** | 实验性 | 动态插件，无需 Vulkan SDK。目前只支持稠密全注意力模型，MoE / GDN / PLE 会回退到 CPU。 |
+| **Apple Silicon (Metal)** | 已支持 | 随主程序内建。支持 Metal 4 并在 M1–M4 上自动回退 Metal 3；覆盖 GGUF、Safetensors、FP8/NVFP4、MoE（最高 1024E）、GDN、Gemma 4 与 Qwen4 完整 GPU（HC/GDN/PLE/QSA + 批量 Prefill）。 |
+| **NVIDIA CUDA** | 已支持 | 动态插件（`cuda13` 对应 R580+ / CUDA 13+，`cuda12` 对应 CUDA 12.x，另保留旧版兜底），启动时按宿主驱动自动选择。覆盖 `sm_75` 到 `sm_120a`，含 Qwen4 QSA/批量 Prefill 与 >256E MoE，宿主机无需安装 CUDA Toolkit。 |
+| **Vulkan** | 实用化裁剪版 | 动态插件，无需 Vulkan SDK。支持模型级细粒度锁、可选 FP16/INT8 KV Cache 与带注意力偏置的稠密模型；MoE / GDN / PLE / QSA 回退至 CPU。 |
 | **CPU** | 已支持 | 随主程序内建，运行时按本机指令集自动分派（`AVX-512 VNNI`、`AVX2`、`ARM64 NEON`）。 |
 | **ROCm / Ascend / NPU** | 规划中 | 配置项已预留，暂未提供运行时插件。 |
 | **多卡 / `B > 1` GPU 连续批处理** | 规划中 | 当前版本支持单卡 + RAM/NVMe 分级卸载，以及单序列活跃解码加多槽位 KV 前缀切换。 |

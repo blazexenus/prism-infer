@@ -117,8 +117,12 @@ fn continuous_batch_planner_mixed_prefill_decode_and_swap_preemption_roundtrip()
     if auto_dev.backend() == AccelBackend::Metal {
         let m_model = load_model_for_test(&auto_dev, tmp.path(), "cb-metal", QuantizationMode::W8HadamardAuto, 128)?;
         if let Some(g) = m_model.metal_graph() {
-            assert_eq!(m_model.max_in_flight_requests(), 1);
             assert_eq!(m_model.effective_batch_slots(), g.kv_slot_count() as usize);
+            assert_eq!(
+                m_model.max_in_flight_requests(),
+                m_model.effective_batch_slots()
+            );
+            assert!(m_model.max_in_flight_requests() >= 1);
             let _m_planner = m_model.continuous_batch_planner()?;
         }
     }

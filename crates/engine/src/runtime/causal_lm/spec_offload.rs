@@ -3440,7 +3440,7 @@ pub fn verify_row_level_batch_invariance(
         for m in 1..=max_m {
             if graph.supports_verify_tokens()
                 && model.gemma4_ple.is_none()
-                && model.qwen4.is_none()
+                && model.qwen4.as_ref().is_none_or(|q| q.ple_layers.is_empty())
             {
                 graph.reset_kv(false);
                 if !prefix_tokens.is_empty() {
@@ -3455,36 +3455,38 @@ pub fn verify_row_level_batch_invariance(
                 rows_checked += m;
             }
 
-            graph.reset_kv(false);
-            if !prefix_tokens.is_empty() {
-                for (pos, &tok) in prefix_tokens.iter().enumerate() {
-                    let _ = graph.forward_token(tok, pos, None)?;
+            if model.qwen4.as_ref().is_none_or(|q| q.ple_layers.is_empty()) {
+                graph.reset_kv(false);
+                if !prefix_tokens.is_empty() {
+                    for (pos, &tok) in prefix_tokens.iter().enumerate() {
+                        let _ = graph.forward_token(tok, pos, None)?;
+                    }
                 }
-            }
-            let batch_arg = graph.prefill_tokens(
-                &candidate_tokens[..m],
-                prefix_len,
-                Some(&mut batch_last_logits),
-            )?;
-            let diff = max_abs_diff(&batch_last_logits, &seq_logits[m - 1]);
-            if batch_arg != seq_argmaxes[m - 1] {
-                all_argmax_match = false;
-            }
-            if m < 8 || diff <= tolerance {
-                per_m_max_abs_diff.push(diff);
-                if diff > overall_max_abs_diff {
-                    overall_max_abs_diff = diff;
+                let batch_arg = graph.prefill_tokens(
+                    &candidate_tokens[..m],
+                    prefix_len,
+                    Some(&mut batch_last_logits),
+                )?;
+                let diff = max_abs_diff(&batch_last_logits, &seq_logits[m - 1]);
+                if batch_arg != seq_argmaxes[m - 1] {
+                    all_argmax_match = false;
                 }
-                rows_checked += 1;
-            } else {
-                metal_prefill_sgmm_m8_diff = Some(diff);
-                let fp16_limit = tolerance.max(5e-3);
-                if diff > fp16_limit {
-                    return Err(InferError::InvalidArtifact(format!(
-                        "Metal prefill M=8 sgmm exceeded FP16 tolerance: diff={diff:.6} (limit={fp16_limit:.6})"
-                    )));
+                if m < 8 || diff <= tolerance {
+                    per_m_max_abs_diff.push(diff);
+                    if diff > overall_max_abs_diff {
+                        overall_max_abs_diff = diff;
+                    }
+                    rows_checked += 1;
+                } else {
+                    metal_prefill_sgmm_m8_diff = Some(diff);
+                    let fp16_limit = tolerance.max(5e-3);
+                    if diff > fp16_limit {
+                        return Err(InferError::InvalidArtifact(format!(
+                            "Metal prefill M=8 sgmm exceeded FP16 tolerance: diff={diff:.6} (limit={fp16_limit:.6})"
+                        )));
+                    }
+                    rows_checked += 1;
                 }
-                rows_checked += 1;
             }
         }
 

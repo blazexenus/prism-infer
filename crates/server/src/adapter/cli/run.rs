@@ -1,27 +1,41 @@
 //! `prism run` single-shot inference command and shared turn execution helpers.
 
-use std::io::{IsTerminal, Read, Write};
+
+#[path = "run_http.rs"]
+mod run_http;
+#[path = "run_media.rs"]
+mod run_media;
+#[cfg(test)]
+#[path = "run_tests.rs"]
+mod tests;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use clap::Args;
 use prism_engine::facade::InProcessEngine;
-use prism_engine::runtime::causal_lm::SamplingParams;
-use prism_engine::runtime::tokenizer::ChatMessageInput;
-use prism_protocol::{EngineSubmitEnvelope, ModelTaskKind};
+use prism_engine::frontend::{ResponseFormatDto, StructuredGrammarPlan};
+use prism_engine::runtime::vision::MediaAttachment;
+use prism_engine::policy::normalize_submit_envelope;
+use prism_engine::runtime::causal_lm::{GenerateChatRequest, SamplingParams};
+use prism_engine::runtime::tokenizer::{ChatMessageInput, StructuredChatMessage};
+use prism_protocol::{EngineSubmitEnvelope, KvCacheDtype, ModelTaskKind};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::app::config::{parse_backend, parse_quantization};
+use crate::domain::ResponseFormatSchemaDto;
 
-use super::client::PrismHttpClient;
 use super::client_dto::{
-    ChatClientRequest, ClientChatMessage, ClientEnvelopeHeaders, ClientStreamOptions,
-    StreamChatSummary, StreamDelta,
+    ClientEnvelopeHeaders, RichClientChatMessage,
 };
 use super::format::{MonoStyle, print_json};
-use super::{ChatParamsArgs, CliContext, CliError, CliExitCode, ResolvedTarget};
+use super::{ChatParamsArgs, CliContext, CliError, ResolvedTarget};
+use self::run_http::resolve_run_prompt;
+pub(super) use self::run_http::run_http_turn;
+use self::run_media::{build_user_message, load_media_attachments, parse_json_schema_arg};
 
 const DEFAULT_MAX_TOKENS: usize = 512;
 
@@ -29,8 +43,11 @@ const DEFAULT_MAX_TOKENS: usize = 512;
 pub struct RunArgs {
     /// Model ID on daemon or local `.gguf` / `.prism` / Safetensors path.
     pub target: String,
-    /// Prompt text (if omitted, reads from piped stdin).
+    /// Prompt text (if omitted, reads from `--prompt-file` or piped stdin).
     pub prompt: Vec<String>,
+    /// Read prompt text from a UTF-8 file instead of positional arguments.
+    #[arg(long = "prompt-file", value_name = "PATH", conflicts_with = "prompt")]
+    pub prompt_file: Option<PathBuf>,
     #[command(flatten)]
     pub chat: ChatParamsArgs,
 }
@@ -59,6 +76,12 @@ struct RunJsonOutput {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct ParsedResponseFormat {
+    pub engine: ResponseFormatDto,
+    pub http: ResponseFormatSchemaDto,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct MutableParams {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
@@ -70,11 +93,13 @@ pub(super) struct MutableParams {
     pub enable_thinking: Option<bool>,
     pub cache_salt: Option<String>,
     pub no_disk_cache: bool,
+    pub response_format: Option<ParsedResponseFormat>,
 }
 
 impl MutableParams {
-    pub(super) fn from_args(args: &ChatParamsArgs) -> Self {
-        Self {
+    pub(super) fn from_args(args: &ChatParamsArgs) -> Result<Self, CliError> {
+        let response_format = parse_json_schema_arg(args.json_schema.as_deref())?;
+        Ok(Self {
             temperature: args.temperature,
             top_p: args.top_p,
             top_k: args.top_k,
@@ -85,7 +110,8 @@ impl MutableParams {
             enable_thinking: args.enable_thinking(),
             cache_salt: args.cache_salt.clone(),
             no_disk_cache: args.no_disk_cache,
-        }
+            response_format,
+        })
     }
 
     fn to_sampling_params(&self) -> SamplingParams {
@@ -137,6 +163,7 @@ impl MutableParams {
 pub(super) enum TurnOutcome {
     Completed {
         content: String,
+        reasoning_content: Option<String>,
         prompt_tokens: usize,
         completion_tokens: usize,
         ttft_ms: Option<f64>,
@@ -147,36 +174,60 @@ pub(super) enum TurnOutcome {
     },
 }
 
+#[derive(Debug)]
+enum InProcDelta {
+    Reasoning(String),
+    Content(String),
+}
+
 pub async fn execute_run(ctx: &CliContext, args: RunArgs) -> Result<(), CliError> {
-    let prompt = resolve_run_prompt(&args.prompt)?;
-    let params = MutableParams::from_args(&args.chat);
+    let prompt = resolve_run_prompt(&args.prompt, args.prompt_file.as_deref())?;
+    let params = MutableParams::from_args(&args.chat)?;
+    let loaded_media = load_media_attachments(&args.chat.images, &args.chat.audio)?;
     let mut messages = Vec::new();
-    if let Some(sys) = args.chat.system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        messages.push(ClientChatMessage {
-            role: "system".to_owned(),
-            content: sys.to_owned(),
-        });
+    if let Some(sys) = args
+        .chat
+        .system
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        messages.push(RichClientChatMessage::text("system", sys));
     }
-    messages.push(ClientChatMessage {
-        role: "user".to_owned(),
-        content: prompt,
-    });
+    messages.push(build_user_message(prompt, &loaded_media));
 
     let style = ctx.style();
     let stream = !ctx.json && !args.chat.no_stream;
+    let task_kind = if loaded_media.is_empty() {
+        ModelTaskKind::Chat
+    } else {
+        ModelTaskKind::ChatMultimodal
+    };
+    let raw_media: Vec<MediaAttachment> = loaded_media.into_iter().map(|m| m.attachment).collect();
+
     match ctx.resolve_target(&args.target) {
         ResolvedTarget::InProcess(local) => {
             let backend = parse_backend(&args.chat.backend)?;
             let quant = parse_quantization(&args.chat.quantization)?;
-            let (engine, model_id) = ctx.init_in_process(
+            let kv_dtype = KvCacheDtype::from(args.chat.kv_cache_dtype);
+            let (engine, model_id) = ctx.init_in_process_with_kv_dtype(
                 &local,
                 backend,
-                ModelTaskKind::Chat,
+                task_kind,
                 quant,
+                kv_dtype,
                 args.chat.max_model_len,
             )?;
-            let outcome =
-                run_in_process_turn(&engine, &model_id, &messages, &params, stream, style).await?;
+            let outcome = run_in_process_turn_with_media(
+                &engine,
+                &model_id,
+                &messages,
+                &raw_media,
+                &params,
+                stream,
+                style,
+            )
+            .await?;
             finish_single_run(ctx, style, &model_id, "in_process", stream, outcome)
         }
         ResolvedTarget::Http { model_id, .. } => {
@@ -203,6 +254,7 @@ fn finish_single_run(
         }
         TurnOutcome::Completed {
             content,
+            reasoning_content,
             prompt_tokens,
             completion_tokens,
             elapsed_ms,
@@ -218,7 +270,7 @@ fn finish_single_run(
                     model: model_id.to_owned(),
                     route,
                     content,
-                    reasoning_content: None,
+                    reasoning_content,
                     finish_reason: "stop".to_owned(),
                     prompt_tokens,
                     completion_tokens,
@@ -227,8 +279,20 @@ fn finish_single_run(
                     tokens_per_sec: tok_s,
                 })?;
             } else {
-                if !streamed && !content.is_empty() {
-                    println!("{content}");
+                if !streamed {
+                    if let Some(ref reasoning) = reasoning_content
+                        && !reasoning.is_empty()
+                    {
+                        println!(
+                            "{}\n{}\n{}",
+                            style.dim("<think>"),
+                            style.dim(reasoning),
+                            style.dim("</think>")
+                        );
+                    }
+                    if !content.is_empty() {
+                        println!("{content}");
+                    }
                 }
                 if ctx.use_ansi && elapsed_ms > 0.0 {
                     let tok_s = (completion_tokens as f64) / (elapsed_ms / 1000.0);
@@ -246,50 +310,139 @@ fn finish_single_run(
 pub(super) async fn run_in_process_turn(
     engine: &InProcessEngine,
     model_id: &str,
-    messages: &[ClientChatMessage],
+    messages: &[RichClientChatMessage],
     params: &MutableParams,
     stream: bool,
-    _style: MonoStyle,
+    style: MonoStyle,
+) -> Result<TurnOutcome, CliError> {
+    run_in_process_turn_with_media(engine, model_id, messages, &[], params, stream, style).await
+}
+
+pub(super) async fn run_in_process_turn_with_media(
+    engine: &InProcessEngine,
+    model_id: &str,
+    messages: &[RichClientChatMessage],
+    media: &[MediaAttachment],
+    params: &MutableParams,
+    stream: bool,
+    style: MonoStyle,
 ) -> Result<TurnOutcome, CliError> {
     let eng = engine.clone();
     let mid = model_id.to_owned();
-    let msgs: Vec<ChatMessageInput> = messages
+    let structured_msgs: Vec<StructuredChatMessage> = messages
+        .iter()
+        .map(|m| StructuredChatMessage {
+            role: m.role.clone(),
+            content: m.text_for_in_process(),
+            name: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            tool_calls: None,
+        })
+        .collect();
+    let legacy_msgs: Vec<ChatMessageInput> = structured_msgs
         .iter()
         .map(|m| ChatMessageInput {
             role: m.role.clone(),
             content: m.content.clone(),
         })
         .collect();
+    let media_vec = media.to_vec();
     let sampling = params.to_sampling_params();
-    let envelope = params.to_envelope();
+    let envelope = normalize_submit_envelope(params.to_envelope());
+    let response_format = params
+        .response_format
+        .as_ref()
+        .map(|rf| rf.engine.clone());
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<InProcDelta>();
 
     let started = Instant::now();
     let mut handle = tokio::task::spawn_blocking(move || {
-        eng.chat(&mid, &msgs, &sampling, &envelope, &worker_cancel, |piece| {
-            let _ = tx.send(piece.to_owned());
-        })
+        let model = eng.pool().get_causal(&mid)?;
+        let grammar_plan = StructuredGrammarPlan::from_request(
+            response_format.as_ref(),
+            envelope.enable_thinking,
+        )?;
+        let prepared = model.prepare_chat_structured(
+            &structured_msgs,
+            !media_vec.is_empty(),
+            grammar_plan.as_ref(),
+            None,
+            envelope.enable_thinking,
+        )?;
+        let mut parser = prepared.parser(Vec::new());
+        let gen_req = GenerateChatRequest {
+            messages: &legacy_msgs,
+            media: &media_vec,
+            params: &sampling,
+            envelope: &envelope,
+            cancel: &worker_cancel,
+        };
+        let out = model.generate_prepared_chat(
+            &gen_req,
+            grammar_plan.as_ref(),
+            prepared,
+            None,
+            eng.pool().radix(),
+            |piece| {
+                let delta = parser.push(piece);
+                if !delta.reasoning_content.is_empty() {
+                    let _ = tx.send(InProcDelta::Reasoning(delta.reasoning_content));
+                }
+                if !delta.content.is_empty() {
+                    let _ = tx.send(InProcDelta::Content(delta.content));
+                }
+            },
+        )?;
+        let tail = parser.finish();
+        if !tail.reasoning_content.is_empty() {
+            let _ = tx.send(InProcDelta::Reasoning(tail.reasoning_content));
+        }
+        if !tail.content.is_empty() {
+            let _ = tx.send(InProcDelta::Content(tail.content));
+        }
+        Ok::<_, prism_engine::error::InferError>(out)
     });
 
     let mut ttft_ms: Option<f64> = None;
-    let mut partial = String::new();
+    let mut content_acc = String::new();
+    let mut reasoning_acc = String::new();
+    let mut in_thinking = false;
     let mut interrupted = false;
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
     loop {
         tokio::select! {
-            maybe_piece = rx.recv() => {
-                match maybe_piece {
-                    Some(piece) => {
+            maybe_delta = rx.recv() => {
+                match maybe_delta {
+                    Some(InProcDelta::Reasoning(r)) => {
                         if ttft_ms.is_none() {
                             ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
                         }
-                        partial.push_str(&piece);
+                        reasoning_acc.push_str(&r);
                         if stream {
-                            print!("{piece}");
+                            if !in_thinking {
+                                in_thinking = true;
+                                print!("{}", style.dim("<think>\n"));
+                            }
+                            print!("{}", style.dim(&r));
+                            let _ = std::io::stdout().flush();
+                        }
+                    }
+                    Some(InProcDelta::Content(c)) => {
+                        if ttft_ms.is_none() {
+                            ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        content_acc.push_str(&c);
+                        if stream {
+                            if in_thinking {
+                                in_thinking = false;
+                                print!("{}", style.dim("\n</think>\n"));
+                            }
+                            print!("{c}");
                             let _ = std::io::stdout().flush();
                         }
                     }
@@ -306,20 +459,24 @@ pub(super) async fn run_in_process_turn(
     let out = (&mut handle)
         .await
         .map_err(|e| CliError::runtime(format!("inference worker failed: {e}")))?;
-    if stream && !partial.is_empty() && !interrupted {
+    if stream && (!content_acc.is_empty() || in_thinking) && !interrupted {
         println!();
     }
     if interrupted {
         return Ok(TurnOutcome::Interrupted {
-            partial_content: partial,
+            partial_content: content_acc,
         });
     }
     let done = out?;
-    if stream && partial.is_empty() && !done.text.is_empty() {
-        println!("{}", done.text);
-    }
+    let final_content = if content_acc.is_empty() && reasoning_acc.is_empty() {
+        done.text
+    } else {
+        content_acc
+    };
+    let final_reasoning = (!reasoning_acc.is_empty()).then_some(reasoning_acc);
     Ok(TurnOutcome::Completed {
-        content: done.text,
+        content: final_content,
+        reasoning_content: final_reasoning,
         prompt_tokens: done.prompt_tokens,
         completion_tokens: done.completion_tokens,
         ttft_ms,
@@ -327,131 +484,3 @@ pub(super) async fn run_in_process_turn(
     })
 }
 
-pub(super) async fn run_http_turn(
-    client: &PrismHttpClient,
-    model_id: &str,
-    messages: &[ClientChatMessage],
-    params: &MutableParams,
-    stream: bool,
-    style: MonoStyle,
-) -> Result<TurnOutcome, CliError> {
-    let envelope = params.to_client_envelope();
-    if !stream {
-        let req = build_http_request(model_id, messages, params, false);
-        let started = Instant::now();
-        let resp = client.chat_completion(&req, &envelope).await?;
-        let content = resp
-            .choices
-            .first()
-            .map(|c| c.message.content.clone())
-            .unwrap_or_default();
-        return Ok(TurnOutcome::Completed {
-            content,
-            prompt_tokens: resp.usage.prompt_tokens,
-            completion_tokens: resp.usage.completion_tokens,
-            ttft_ms: None,
-            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-        });
-    }
-
-    let req = build_http_request(model_id, messages, params, true);
-    let cancel = Arc::new(AtomicBool::new(false));
-    let sig_cancel = Arc::clone(&cancel);
-    let sig_task = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            sig_cancel.store(true, Ordering::Release);
-        }
-    });
-
-    let mut in_thinking = false;
-    let stream_res = client
-        .chat_completion_stream(&req, &envelope, &cancel, |delta| match delta {
-            StreamDelta::Reasoning(r) => {
-                if !in_thinking {
-                    in_thinking = true;
-                    print!("{}", style.dim("<think>\n"));
-                }
-                print!("{}", style.dim(r));
-                let _ = std::io::stdout().flush();
-            }
-            StreamDelta::Content(c) => {
-                if in_thinking {
-                    in_thinking = false;
-                    print!("{}", style.dim("\n</think>\n"));
-                }
-                print!("{c}");
-                let _ = std::io::stdout().flush();
-            }
-        })
-        .await;
-    sig_task.abort();
-
-    match stream_res {
-        Ok(StreamChatSummary {
-            content,
-            prompt_tokens,
-            completion_tokens,
-            ttft_ms,
-            elapsed_ms,
-            ..
-        }) => {
-            if !content.is_empty() || in_thinking {
-                println!();
-            }
-            Ok(TurnOutcome::Completed {
-                content,
-                prompt_tokens,
-                completion_tokens,
-                ttft_ms,
-                elapsed_ms,
-            })
-        }
-        Err(err) if err.code == CliExitCode::Interrupted => Ok(TurnOutcome::Interrupted {
-            partial_content: String::new(),
-        }),
-        Err(err) => Err(err),
-    }
-}
-
-fn build_http_request(
-    model_id: &str,
-    messages: &[ClientChatMessage],
-    params: &MutableParams,
-    stream: bool,
-) -> ChatClientRequest {
-    ChatClientRequest {
-        model: model_id.to_owned(),
-        messages: messages.to_vec(),
-        stream,
-        max_tokens: params.max_tokens,
-        temperature: params.temperature,
-        top_p: params.top_p,
-        top_k: params.top_k,
-        min_p: params.min_p,
-        repetition_penalty: params.repeat_penalty,
-        seed: params.seed,
-        enable_thinking: params.enable_thinking,
-        stream_options: stream.then_some(ClientStreamOptions {
-            include_usage: true,
-        }),
-    }
-}
-
-fn resolve_run_prompt(positional: &[String]) -> Result<String, CliError> {
-    if !positional.is_empty() {
-        let joined = positional.join(" ");
-        if !joined.trim().is_empty() {
-            return Ok(joined);
-        }
-    }
-    if !std::io::stdin().is_terminal() {
-        let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf)?;
-        if !buf.trim().is_empty() {
-            return Ok(buf);
-        }
-    }
-    Err(CliError::usage(
-        "prompt is required (pass prompt text, pipe via stdin, or use `prism chat`)",
-    ))
-}

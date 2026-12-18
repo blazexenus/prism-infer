@@ -2,149 +2,46 @@
 //! `prism` standalone heterogeneous inference CLI & HTTP daemon binary.
 //!
 //! Supports direct local model execution (`prism run ./model.gguf`), interactive REPL
-//! (`prism chat`), HTTP daemon control (`status`/`ps`/`load`/`unload`/`info`/`bench`/`embed`/`rerank`),
+//! (`prism chat`), HTTP daemon control (`status`/`ps`/`ls --local`/`rm`/`load`/`unload`/`info`/`bench`/`embed`/`rerank`),
 //! and declarative `engine.toml` serving (`serve`/`check-config`).
 
 #[path = "main/listener.rs"]
 mod listener;
+mod cli_args;
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{Args, Parser, Subcommand};
+use clap::Parser;
 use prism_engine::runtime::pool::ModelPool;
 use prism_hal::HalDevice;
-use prism_protocol::{PRISM_ENGINE_VERSION, PRISM_FORMAT_VERSION, WorkerIsolation};
-use prism_server::adapter::cli::bench::{BenchArgs, execute_bench};
-use prism_server::adapter::cli::doctor::{DoctorArgs, execute_doctor};
+use prism_protocol::{ApiKeyRole, PRISM_ENGINE_VERSION, PRISM_FORMAT_VERSION, WorkerIsolation};
+use prism_server::adapter::cli::bench::execute_bench;
+use prism_server::adapter::cli::doctor::execute_doctor_with_default;
+use prism_server::adapter::cli::local_models::{execute_ps_or_ls_with_default, execute_rm_with_default};
 use prism_server::adapter::cli::manage::{
-    CheckConfigArgs, DumpOpenapiArgs, InfoArgs, LoadArgs, OptimizeLayoutArgs, PackArgs, PullArgs,
-    UnloadArgs, execute_check_config, execute_dump_openapi, execute_info, execute_load,
-    execute_optimize_layout, execute_pack, execute_ps, execute_pull, execute_status,
-    execute_unload,
+    execute_check_config, execute_dump_openapi, execute_info, execute_load,
+    execute_optimize_layout, execute_pack, execute_status, execute_unload,
 };
+use prism_server::adapter::cli::pull_cli::execute_pull_with_env;
 use prism_server::adapter::cli::repl::execute_chat;
-use prism_server::adapter::cli::retrieval::{EmbedArgs, RerankArgs, execute_embed, execute_rerank};
-use prism_server::adapter::cli::run::{ChatArgs, RunArgs, execute_run};
-use prism_server::adapter::cli::{CliContext, CliError, DEFAULT_HTTP_TIMEOUT_SECS};
+use prism_server::adapter::cli::retrieval::{execute_embed, execute_rerank};
+use prism_server::adapter::cli::run::execute_run;
+use prism_server::adapter::cli::{CliContext, CliError};
 use prism_server::adapter::http::security::is_non_loopback_listen_addr;
 use prism_server::adapter::http::{AppState, build_router};
-use prism_server::app::config::resolve_serve_plan;
+use prism_server::app::config::{resolve_auto_config_path, resolve_serve_plan};
 use prism_server::domain::ServeCliArgs;
 use prism_server::infra::config::{
-    SUBPROCESS_SHM_ADVISORY, inject_env_admin_api_keys, load_engine_toml_file,
+    SUBPROCESS_SHM_ADVISORY, inject_cli_api_keys, inject_env_admin_api_keys,
+    inject_env_inference_api_key, load_engine_toml_file,
 };
 use prism_server::infra::enterprise::EnterpriseRuntime;
 use serde::Serialize;
 
-#[derive(Debug, Parser)]
-#[command(name = "prism", version = env!("CARGO_PKG_VERSION"))]
-struct Cli {
-    /// Target daemon base URL (overrides `PRISM_HOST`; default `http://127.0.0.1:18100`).
-    #[arg(long, global = true, alias = "remote", value_name = "URL")]
-    host: Option<String>,
-    /// Bearer API key for HTTP requests (overrides `PRISM_API_KEY`).
-    #[arg(long, global = true, value_name = "KEY")]
-    api_key: Option<String>,
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true, default_value_t = false)]
-    json: bool,
-    /// Disable monochrome ANSI escape styling (also honors `NO_COLOR`).
-    #[arg(long, global = true, default_value_t = false)]
-    no_color: bool,
-    /// HTTP idle read timeout in seconds.
-    #[arg(long, global = true, value_name = "SECS", default_value_t = DEFAULT_HTTP_TIMEOUT_SECS)]
-    timeout: u64,
-    /// Override HAL plugin directory (overrides `PRISM_HAL_DIR`).
-    #[arg(long, global = true, value_name = "DIR")]
-    hal_plugin_dir: Option<PathBuf>,
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Debug, Clone, Args)]
-struct ServeArgs {
-    /// Path to declarative `engine.toml` configuration file.
-    #[arg(long)]
-    config: Option<PathBuf>,
-    /// TCP listen address (overrides `[server].listen`; default `127.0.0.1:18100`).
-    #[arg(long)]
-    tcp: Option<String>,
-    #[arg(long)]
-    served_model_name: Option<String>,
-    /// Hardware acceleration backend (`auto|metal|cuda|rocm|cann|vulkan|cpu`).
-    #[arg(long)]
-    backend: Option<String>,
-    /// Maximum context length (0 = auto-fit up to native max_position_embeddings based on device memory).
-    #[arg(long)]
-    max_model_len: Option<u32>,
-    /// Maximum concurrent in-flight requests (default `8`).
-    #[arg(long)]
-    max_concurrency: Option<usize>,
-    #[arg(long)]
-    model_dir: Option<PathBuf>,
-    #[arg(long)]
-    prism: Option<PathBuf>,
-    /// Model task kind (`chat|chat_multimodal|embedding|rerank`; default `chat`).
-    #[arg(long)]
-    task: Option<String>,
-    /// Quantization mode (`auto|float|w8a16|w8_hadamard_auto|fp8_native|w4_hadamard|nvfp4_native|gguf_native`).
-    #[arg(long)]
-    quantization: Option<String>,
-    #[arg(long)]
-    hal_plugin_dir: Option<PathBuf>,
-    #[arg(long)]
-    prism_cache_dir: Option<PathBuf>,
-    #[arg(long)]
-    prism_max_disk_gb: Option<u64>,
-    /// Execution mode (`online` | `offline-batch`; default `online`).
-    #[arg(long)]
-    mode: Option<String>,
-}
-
-#[derive(Debug, Subcommand)]
-enum Commands {
-    /// Run a single-shot prompt against a local artifact or running `prism` daemon.
-    Run(RunArgs),
-    /// Start an interactive zero-disk-history chat REPL (`"""` multiline, `/help`).
-    Chat(ChatArgs),
-    /// Inspect health, device topology, and concurrency status of a running `prism` daemon.
-    Status,
-    /// List loaded models on a running `prism` daemon.
-    #[command(visible_alias = "models", visible_alias = "ls")]
-    Ps,
-    /// Load or upsert a model onto a running `prism` daemon.
-    Load(LoadArgs),
-    /// Unload a model from a running `prism` daemon.
-    Unload(UnloadArgs),
-    /// Inspect model architecture, quantization, or compiled execution plan.
-    Info(InfoArgs),
-    /// Probe local hardware backends, driver/plugin availability, and CPU SIMD ISA.
-    Doctor(DoctorArgs),
-    /// Benchmark TTFT, TPOT, and decode throughput against a local artifact or daemon.
-    Bench(BenchArgs),
-    /// Generate dense embeddings via a local artifact or running `prism` daemon.
-    Embed(EmbedArgs),
-    /// Score and rank documents against a query via a local artifact or running `prism` daemon.
-    Rerank(RerankArgs),
-    /// Start the `prism` HTTP serving daemon (standalone `engine.toml` or CLI flags).
-    Serve(ServeArgs),
-    /// Stream-pack a HuggingFace / Safetensors checkpoint directory into a 16KB-aligned `.prism` container.
-    Pack(PackArgs),
-    /// Reorder `.prism v3` MoE expert blobs by `expert_heat.bin` for sequential NVMe prefetching.
-    #[command(name = "optimize-layout")]
-    OptimizeLayout(OptimizeLayoutArgs),
-    /// Pull and SHA-256 verify model artifacts from ModelScope, HF-Mirror, HuggingFace, or offline bundle.
-    Pull(PullArgs),
-    /// Strictly validate `engine.toml` and emit a secret-free diagnostic report or JSON Schema.
-    #[command(name = "check-config")]
-    CheckConfig(CheckConfigArgs),
-    /// Export OpenAPI 3.1 JSON specification for SDK generation.
-    #[command(name = "dump-openapi")]
-    DumpOpenapi(DumpOpenapiArgs),
-}
+use self::cli_args::{Cli, Commands, ServeArgs};
 
 #[derive(Serialize)]
 struct CliErrorJson<'a> {
@@ -171,6 +68,23 @@ fn current_exe_dir() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
+fn resolve_default_local_models_dir() -> Option<PathBuf> {
+    if let Some(dir) = read_non_empty_env("PRISM_MODELS_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(cache) = read_non_empty_env("PRISM_CACHE_DIR") {
+        return Some(PathBuf::from(cache).join("models"));
+    }
+    read_non_empty_env("HOME")
+        .or_else(|| read_non_empty_env("USERPROFILE"))
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".cache")
+                .join("prism-infer")
+                .join("models")
+        })
+}
+
 fn build_cli_context(cli: &Cli) -> CliContext {
     let env_host = read_non_empty_env("PRISM_HOST");
     let explicit_host = cli.host.is_some() || env_host.is_some();
@@ -182,7 +96,10 @@ fn build_cli_context(cli: &Cli) -> CliContext {
     let host = CliContext::normalize_host(&raw_host);
     let api_key = cli
         .api_key
-        .clone()
+        .last()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
         .or_else(|| read_non_empty_env("PRISM_API_KEY"));
     let no_color_env = read_non_empty_env("NO_COLOR").is_some();
     let use_ansi = !cli.no_color && !no_color_env && std::io::stdout().is_terminal();
@@ -231,7 +148,7 @@ async fn main() -> ExitCode {
         .init();
 
     let ctx = build_cli_context(&cli);
-    let outcome = dispatch(cli.command, &ctx).await;
+    let outcome = dispatch(cli.command, &ctx, cli.api_key).await;
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -252,30 +169,67 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn dispatch(command: Commands, ctx: &CliContext) -> Result<(), CliError> {
+async fn dispatch(
+    command: Commands,
+    ctx: &CliContext,
+    cli_api_keys: Vec<String>,
+) -> Result<(), CliError> {
     match command {
         Commands::Run(args) => execute_run(ctx, args).await,
         Commands::Chat(args) => execute_chat(ctx, args).await,
         Commands::Status => execute_status(ctx).await,
-        Commands::Ps => execute_ps(ctx).await,
+        Commands::Ps(args) => {
+            let local_dir = resolve_default_local_models_dir();
+            execute_ps_or_ls_with_default(ctx, args, local_dir.as_deref()).await
+        }
+        Commands::Rm(args) => {
+            let local_dir = resolve_default_local_models_dir();
+            execute_rm_with_default(ctx, args, local_dir.as_deref())
+        }
         Commands::Load(args) => execute_load(ctx, args).await,
         Commands::Unload(args) => execute_unload(ctx, args).await,
         Commands::Info(args) => execute_info(ctx, args).await,
-        Commands::Doctor(args) => execute_doctor(ctx, args),
+        Commands::Doctor(args) => {
+            let local_dir = resolve_default_local_models_dir();
+            execute_doctor_with_default(ctx, args, local_dir.as_deref())
+        }
         Commands::Bench(args) => execute_bench(ctx, args).await,
         Commands::Embed(args) => execute_embed(ctx, args).await,
         Commands::Rerank(args) => execute_rerank(ctx, args).await,
-        Commands::Serve(args) => execute_serve(ctx, args).await,
+        Commands::Serve(args) => execute_serve(ctx, args, cli_api_keys).await,
         Commands::Pack(args) => execute_pack(ctx, args),
         Commands::OptimizeLayout(args) => execute_optimize_layout(args),
-        Commands::Pull(args) => execute_pull(ctx, args).await,
+        Commands::Pull(args) => {
+            let hf_endpoint = read_non_empty_env("HF_ENDPOINT");
+            let local_dir = resolve_default_local_models_dir();
+            execute_pull_with_env(ctx, args, hf_endpoint.as_deref(), local_dir.as_deref()).await
+        }
         Commands::CheckConfig(args) => execute_check_config(args),
         Commands::DumpOpenapi(args) => execute_dump_openapi(args),
     }
 }
 
-async fn execute_serve(ctx: &CliContext, args: ServeArgs) -> Result<(), CliError> {
-    let parsed_cfg = args.config.as_deref().map(load_engine_toml_file).transpose()?;
+async fn execute_serve(
+    ctx: &CliContext,
+    args: ServeArgs,
+    cli_api_keys: Vec<String>,
+) -> Result<(), CliError> {
+    let cwd = std::env::current_dir()?;
+    let resolved_cfg =
+        resolve_auto_config_path(args.config.as_deref(), args.no_auto_config, &cwd);
+    let parsed_cfg = match resolved_cfg {
+        Some((ref path, auto_detected)) => {
+            if auto_detected {
+                tracing::info!(
+                    config = %path.display(),
+                    "auto-detected ./engine.toml in current directory (pass --no-auto-config to disable)"
+                );
+            }
+            Some(load_engine_toml_file(path)?)
+        }
+        None => None,
+    };
+
     let plan = resolve_serve_plan(
         ServeCliArgs {
             tcp: args.tcp,
@@ -291,6 +245,7 @@ async fn execute_serve(ctx: &CliContext, args: ServeArgs) -> Result<(), CliError
             prism_cache_dir: args.prism_cache_dir,
             prism_max_disk_gb: args.prism_max_disk_gb,
             mode: args.mode,
+            cors_origins: args.cors_origins,
         },
         parsed_cfg,
         ctx.exe_dir.as_deref(),
@@ -350,6 +305,16 @@ async fn execute_serve(ctx: &CliContext, args: ServeArgs) -> Result<(), CliError
     }
 
     let mut enterprise_cfg = plan.enterprise;
+    let cli_role = ApiKeyRole::from(args.api_key_role);
+    let cli_key_prefixes = inject_cli_api_keys(&mut enterprise_cfg, &cli_api_keys, cli_role);
+    for prefix in &cli_key_prefixes {
+        tracing::info!(
+            role = cli_role.as_str(),
+            scope = "cli-arg",
+            key_sha256_prefix = %prefix,
+            "injected static API key from CLI flag"
+        );
+    }
     let env_admin_key = read_non_empty_env("PRISM_ADMIN_API_KEY");
     let env_admin_key_sha256 = read_non_empty_env("PRISM_ADMIN_API_KEY_SHA256");
     let injected_prefixes = inject_env_admin_api_keys(
@@ -365,6 +330,18 @@ async fn execute_serve(ctx: &CliContext, args: ServeArgs) -> Result<(), CliError
             scope = "env-admin",
             key_sha256_prefix = %prefix,
             "injected admin API key from environment"
+        );
+    }
+    let env_inference_key = read_non_empty_env("PRISM_INFERENCE_API_KEY");
+    let injected_inference_prefix =
+        inject_env_inference_api_key(&mut enterprise_cfg, env_inference_key.as_deref());
+    drop(env_inference_key);
+    if let Some(ref prefix) = injected_inference_prefix {
+        tracing::info!(
+            role = "inference",
+            scope = "env-inference",
+            key_sha256_prefix = %prefix,
+            "injected inference API key from environment"
         );
     }
     let spillover_api_key = read_non_empty_env(&enterprise_cfg.spillover.api_key_env);
@@ -405,6 +382,7 @@ async fn execute_serve(ctx: &CliContext, args: ServeArgs) -> Result<(), CliError
         plan.server.max_body_bytes,
         plan.server.max_file_upload_bytes,
     )
+    .with_default_salt_policy(plan.cache.default_salt_policy)
     .with_local_hardware_probe(Arc::clone(&local_probe));
 
     let drain_timeout_secs = plan.server.drain_timeout_secs;
@@ -481,8 +459,11 @@ async fn execute_serve(ctx: &CliContext, args: ServeArgs) -> Result<(), CliError
 #[cfg(test)]
 mod tests {
     use prism_protocol::{QuantizationMode, RunMode};
+    use prism_server::adapter::cli::bench::{BenchOutputFormat, BenchTask};
+    use prism_server::adapter::cli::KvCacheDtypeArg;
     use prism_server::app::config::{parse_quantization, parse_run_mode};
 
+    use super::cli_args::CliApiKeyRole;
     use super::*;
 
     #[test]
@@ -495,8 +476,27 @@ mod tests {
             "offline-batch",
             "--backend",
             "cpu",
+            "--no-auto-config",
+            "--api-key",
+            "sk-one",
+            "--api-key",
+            "sk-two",
+            "--api-key-role",
+            "inference",
+            "--cors-origin",
+            "http://localhost:5173",
+            "--cors-origin",
+            "https://studio.local",
         ])?;
-        assert!(matches!(serve.command, Commands::Serve(ref s) if s.mode.as_deref() == Some("offline-batch")));
+        assert_eq!(serve.api_key, vec!["sk-one", "sk-two"]);
+        assert!(matches!(
+            serve.command,
+            Commands::Serve(ref s)
+                if s.mode.as_deref() == Some("offline-batch")
+                    && s.no_auto_config
+                    && s.api_key_role == CliApiKeyRole::Inference
+                    && s.cors_origins == vec!["http://localhost:5173", "https://studio.local"]
+        ));
         assert_eq!(parse_run_mode("online")?, RunMode::OnlineServe);
         assert_eq!(parse_run_mode("offline-batch")?, RunMode::OfflineBatch);
         assert_eq!(parse_quantization("gguf_native")?, QuantizationMode::GgufNative);
@@ -517,26 +517,59 @@ mod tests {
 
         let run = Cli::try_parse_from([
             "prism", "--host", "http://127.0.0.1:18100", "--json", "--no-color", "--timeout", "45",
-            "run", "qwen3-8b", "hello", "world", "--think",
+            "run", "qwen3-8b", "--prompt-file", "p.txt", "--image", "a.png", "--audio", "b.wav",
+            "--json-schema", "s.json", "--kv-cache-dtype", "fp8", "--think",
         ])?;
         assert!(run.json && run.no_color && run.timeout == 45);
-        assert!(matches!(run.command, Commands::Run(_)));
+        assert!(matches!(
+            run.command,
+            Commands::Run(ref r)
+                if r.prompt_file.as_deref() == Some(Path::new("p.txt"))
+                    && r.chat.images.len() == 1
+                    && r.chat.audio.len() == 1
+                    && r.chat.json_schema.as_deref() == Some("s.json")
+                    && r.chat.kv_cache_dtype == KvCacheDtypeArg::Fp8
+        ));
 
         let chat = Cli::try_parse_from(["prism", "--remote", "10.0.0.2:18100", "chat", "qwen3"])?;
         assert_eq!(chat.host.as_deref(), Some("10.0.0.2:18100"));
         assert!(matches!(chat.command, Commands::Chat(_)));
 
-        for sub in [["prism", "status"], ["prism", "ps"], ["prism", "models"], ["prism", "ls"]] {
+        for sub in [
+            vec!["prism", "status"],
+            vec!["prism", "ps"],
+            vec!["prism", "models"],
+            vec!["prism", "ls"],
+            vec!["prism", "ls", "--local", "--dir", "/tmp/models"],
+            vec!["prism", "rm", "qwen3-8b", "--dir", "/tmp/models", "--yes"],
+        ] {
             assert!(Cli::try_parse_from(sub).is_ok());
         }
         assert!(Cli::try_parse_from(["prism", "load", "m1", "--path", "/tmp/m"]).is_ok());
         assert!(Cli::try_parse_from(["prism", "unload", "m1"]).is_ok());
         assert!(Cli::try_parse_from(["prism", "info", "m1"]).is_ok());
-        assert!(Cli::try_parse_from(["prism", "bench", "m1", "--runs", "2"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "prism", "doctor", "--config", "engine.toml", "--models-dir", "/tmp", "--listen", "127.0.0.1:18100"
+            ])
+            .is_ok()
+        );
+        let bench = Cli::try_parse_from([
+            "prism", "bench", "m1", "--runs", "2", "--task", "embedding", "--format", "csv",
+            "--mix-cancel-rate", "0.25",
+        ])?;
+        assert!(matches!(
+            bench.command,
+            Commands::Bench(ref b)
+                if b.task == BenchTask::Embedding
+                    && b.format == BenchOutputFormat::Csv
+                    && (b.mix_cancel_rate - 0.25).abs() < 1e-6
+        ));
         assert!(Cli::try_parse_from(["prism", "embed", "m1", "hi"]).is_ok());
         assert!(Cli::try_parse_from(["prism", "rerank", "m1", "--query", "q", "d1"]).is_ok());
         assert!(Cli::try_parse_from(["prism", "optimize-layout", "--prism", "a", "--heat", "b", "--output", "c"]).is_ok());
         assert!(Cli::try_parse_from(["prism", "pull", "--source", "modelscope", "--repo", "Qwen/Qwen3-8B", "--file", "m.prism", "--out", "/tmp/m"]).is_ok());
+        assert!(Cli::try_parse_from(["prism", "pull", "--repo", "Qwen/Qwen3-8B", "--mirror", "https://mirror.example"]).is_ok());
         assert!(Cli::try_parse_from(["prism", "check-config", "--config", "config/engine.example.toml"]).is_ok());
         assert!(Cli::try_parse_from(["prism", "dump-openapi", "--out", "target/openapi.json"]).is_ok());
         Ok(())

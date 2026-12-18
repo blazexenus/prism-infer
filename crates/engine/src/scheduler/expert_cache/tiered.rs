@@ -4,9 +4,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+mod prefetcher;
+#[cfg(test)]
+mod yield_tests;
+
+pub use prefetcher::TieredPressureShrinkOutcome;
+use prefetcher::AsyncGgufPrefetcher;
+#[cfg(test)]
+use prefetcher::PrefetchBatchDone;
 
 use prism_hal::{
     AlignedIoBuffer, AsyncStorageEngine, DirectIoFile, GgmlQuantKind, IoPriority,
@@ -365,6 +373,7 @@ struct LoadedNvmeExpert {
 
 enum ReadMissesError {
     ReadAheadBlockedByParked,
+    Cancelled,
     Infer(InferError),
 }
 
@@ -632,9 +641,13 @@ impl NvmeExpertBacking {
         priority: IoPriority,
         fail_fast_on_parked_gate: bool,
         tag_base: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<LoadedNvmeExpert>, ReadMissesError> {
         if keys.is_empty() {
             return Ok(Vec::new());
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(ReadMissesError::Cancelled);
         }
         match &self.kind {
             NvmeBackingKind::PrismV3 { file } => {
@@ -670,16 +683,24 @@ impl NvmeExpertBacking {
                     })
                     .collect();
                 let outcomes = if fail_fast_on_parked_gate {
-                    self.engine.try_read_batch_direct_prioritized(&mut batch)
+                    self.engine
+                        .try_read_batch_direct_prioritized_cancellable(&mut batch, cancel)
                 } else {
                     self.engine
-                        .read_batch_direct_prioritized(&mut batch)
-                        .map_err(PrioritizedReadError::Hal)
+                        .read_batch_direct_prioritized_cancellable(&mut batch, cancel)
+                        .map_err(|err| {
+                            if prism_hal::storage_io::is_cancelled_hal_error(&err) {
+                                PrioritizedReadError::Cancelled
+                            } else {
+                                PrioritizedReadError::Hal(err)
+                            }
+                        })
                 }
                 .map_err(|e| match e {
                     PrioritizedReadError::ReadAheadBlockedByParked => {
                         ReadMissesError::ReadAheadBlockedByParked
                     }
+                    PrioritizedReadError::Cancelled => ReadMissesError::Cancelled,
                     PrioritizedReadError::Hal(err) => ReadMissesError::Infer(InferError::Hal(err)),
                 })?;
                 drop(batch);
@@ -777,16 +798,24 @@ impl NvmeExpertBacking {
                     .collect();
 
                 let outcomes = if fail_fast_on_parked_gate {
-                    self.engine.try_read_batch_direct_prioritized(&mut batch)
+                    self.engine
+                        .try_read_batch_direct_prioritized_cancellable(&mut batch, cancel)
                 } else {
                     self.engine
-                        .read_batch_direct_prioritized(&mut batch)
-                        .map_err(PrioritizedReadError::Hal)
+                        .read_batch_direct_prioritized_cancellable(&mut batch, cancel)
+                        .map_err(|err| {
+                            if prism_hal::storage_io::is_cancelled_hal_error(&err) {
+                                PrioritizedReadError::Cancelled
+                            } else {
+                                PrioritizedReadError::Hal(err)
+                            }
+                        })
                 }
                 .map_err(|e| match e {
                     PrioritizedReadError::ReadAheadBlockedByParked => {
                         ReadMissesError::ReadAheadBlockedByParked
                     }
+                    PrioritizedReadError::Cancelled => ReadMissesError::Cancelled,
                     PrioritizedReadError::Hal(err) => ReadMissesError::Infer(InferError::Hal(err)),
                 })?;
                 drop(batch);
@@ -932,142 +961,7 @@ pub struct TieredPoolStats {
     pub storage_stats: Option<StorageIoStats>,
 }
 
-struct PrefetchBatchReq {
-    backing: Arc<NvmeExpertBacking>,
-    keys: Vec<ExpertKey>,
-    expected_bytes: usize,
-}
-
-struct PrefetchBatchDone {
-    keys: Vec<ExpertKey>,
-    result: Result<Vec<LoadedNvmeExpert>, ReadMissesError>,
-}
-
-#[derive(Default)]
-struct PrefetchQueueState {
-    in_flight_batches: usize,
-    in_flight_bytes: usize,
-    completed: Vec<PrefetchBatchDone>,
-    completed_bytes: usize,
-}
-
-struct AsyncGgufPrefetcher {
-    req_tx: Option<SyncSender<PrefetchBatchReq>>,
-    state: Arc<Mutex<PrefetchQueueState>>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl AsyncGgufPrefetcher {
-    fn spawn() -> Option<Self> {
-        let (req_tx, req_rx) = mpsc::sync_channel::<PrefetchBatchReq>(PREFETCH_QUEUE_CAPACITY);
-        let state = Arc::new(Mutex::new(PrefetchQueueState::default()));
-        let state_worker = Arc::clone(&state);
-        let handle = std::thread::Builder::new()
-            .name("prism-nvme-prefetch".to_owned())
-            .spawn(move || {
-                while let Ok(req) = req_rx.recv() {
-                    let result = req.backing.read_misses_direct(
-                        &req.keys,
-                        IoPriority::ReadAhead,
-                        true,
-                        10_000,
-                    );
-                    let actual_bytes = match &result {
-                        Ok(items) => items.iter().map(|i| i.payload.buffer.as_slice().len()).sum(),
-                        Err(_) => 0,
-                    };
-                    if let Ok(mut guard) = state_worker.lock() {
-                        guard.in_flight_batches = guard.in_flight_batches.saturating_sub(1);
-                        guard.in_flight_bytes =
-                            guard.in_flight_bytes.saturating_sub(req.expected_bytes);
-                        if guard.completed.len() < PREFETCH_COMPLETED_CAPACITY {
-                            guard.completed_bytes =
-                                guard.completed_bytes.saturating_add(actual_bytes);
-                            guard.completed.push(PrefetchBatchDone {
-                                keys: req.keys,
-                                result,
-                            });
-                        } else {
-                            tracing::warn!(
-                                capacity = PREFETCH_COMPLETED_CAPACITY,
-                                dropped_bytes = actual_bytes,
-                                "dropping completed GGUF prefetch batch because completed queue reached capacity"
-                            );
-                        }
-                    }
-                }
-            })
-            .ok()?;
-        Some(Self {
-            req_tx: Some(req_tx),
-            state,
-            worker: Some(handle),
-        })
-    }
-
-    fn try_submit(
-        &self,
-        backing: Arc<NvmeExpertBacking>,
-        keys: Vec<ExpertKey>,
-        expected_bytes: usize,
-    ) -> bool {
-        let Some(tx) = &self.req_tx else {
-            return false;
-        };
-        let Ok(mut guard) = self.state.lock() else {
-            return false;
-        };
-        if guard.completed.len() >= PREFETCH_COMPLETED_CAPACITY
-            || guard
-                .completed
-                .len()
-                .saturating_add(guard.in_flight_batches)
-                >= PREFETCH_COMPLETED_CAPACITY
-        {
-            return false;
-        }
-        match tx.try_send(PrefetchBatchReq {
-            backing,
-            keys,
-            expected_bytes,
-        }) {
-            Ok(()) => {
-                guard.in_flight_batches = guard.in_flight_batches.saturating_add(1);
-                guard.in_flight_bytes = guard.in_flight_bytes.saturating_add(expected_bytes);
-                true
-            }
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
-        }
-    }
-
-    fn drain_completed(&self) -> Vec<PrefetchBatchDone> {
-        let Ok(mut guard) = self.state.lock() else {
-            return Vec::new();
-        };
-        guard.completed_bytes = 0;
-        std::mem::take(&mut guard.completed)
-    }
-
-    fn pending_bytes(&self) -> (usize, usize) {
-        let Ok(guard) = self.state.lock() else {
-            return (0, 0);
-        };
-        (guard.in_flight_bytes, guard.completed_bytes)
-    }
-
-    fn completed_len(&self) -> usize {
-        self.state.lock().map_or(0, |guard| guard.completed.len())
-    }
-}
-
-impl Drop for AsyncGgufPrefetcher {
-    fn drop(&mut self) {
-        self.req_tx.take();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-    }
-}
+// `TieredPressureShrinkOutcome` and `AsyncGgufPrefetcher` live in `prefetcher.rs`.
 
 /// Unified 3-Tier Expert Pool:
 /// Tier-1 VRAM W-TinyLFU (`ExpertCachePool`) -> Tier-2 RAM -> Tier-3 NVMe `AsyncStorageEngine`.
@@ -1092,12 +986,15 @@ pub struct TieredExpertPool {
     unused_prefetches: HashSet<ExpertKey>,
     heat_counts: HashMap<ExpertKey, u64>,
     layer_recent_experts: HashMap<u16, Vec<u16>>,
-    in_flight_prefetch_keys: HashSet<ExpertKey>,
+    in_flight_prefetch_keys: HashMap<ExpertKey, u64>,
+    next_prefetch_epoch: u64,
     superseded_in_flight_prefetches: HashSet<ExpertKey>,
     async_prefetcher: Option<AsyncGgufPrefetcher>,
     prefetch_io_errors: u64,
     consecutive_prefetch_io_errors: u32,
     prefetch_blocked_skips: u64,
+    read_ahead_paused: bool,
+    pressure_baseline_resident_bytes: Option<usize>,
     tier1_hits: u64,
     tier2_hits: u64,
     tier3_nvme_reads: u64,
@@ -1134,12 +1031,15 @@ impl TieredExpertPool {
             unused_prefetches: HashSet::new(),
             heat_counts: HashMap::new(),
             layer_recent_experts: HashMap::new(),
-            in_flight_prefetch_keys: HashSet::new(),
+            in_flight_prefetch_keys: HashMap::new(),
+            next_prefetch_epoch: 1,
             superseded_in_flight_prefetches: HashSet::new(),
             async_prefetcher: None,
             prefetch_io_errors: 0,
             consecutive_prefetch_io_errors: 0,
             prefetch_blocked_skips: 0,
+            read_ahead_paused: false,
+            pressure_baseline_resident_bytes: None,
             tier1_hits: 0,
             tier2_hits: 0,
             tier3_nvme_reads: 0,
@@ -1258,6 +1158,67 @@ impl TieredExpertPool {
             .sum()
     }
 
+    /// Physical host RAM bytes held in Tier-2 RAM expert slots (`AlignedIoBuffer` backing).
+    #[must_use]
+    pub fn ram_resident_bytes(&self) -> usize {
+        self.ram_used_bytes()
+    }
+
+    #[must_use]
+    pub const fn is_read_ahead_paused(&self) -> bool {
+        self.read_ahead_paused
+    }
+
+    /// Pauses Tier-3 -> Tier-2 lookahead prefetching, cancels any queued/in-flight
+    /// `AsyncGgufPrefetcher` and volume `ReadAhead` I/O, and drops unconsumed buffers.
+    pub fn pause_and_cancel_read_ahead(&mut self) -> usize {
+        self.read_ahead_paused = true;
+        let dropped_bytes = self
+            .async_prefetcher
+            .as_ref()
+            .map_or(0, AsyncGgufPrefetcher::cancel_and_purge);
+        self.in_flight_prefetch_keys.clear();
+        self.superseded_in_flight_prefetches.clear();
+        self.next_prefetch_epoch = self.next_prefetch_epoch.wrapping_add(1).max(1);
+        if let Some(nvme) = &self.nvme {
+            nvme.engine().pause_read_ahead(true);
+        }
+        dropped_bytes
+    }
+
+    /// Resumes Tier-3 -> Tier-2 lookahead prefetching after memory pressure stabilizes.
+    pub fn resume_read_ahead(&mut self) {
+        self.read_ahead_paused = false;
+        if let Some(prefetcher) = &mut self.async_prefetcher {
+            prefetcher.resume();
+        }
+        if let Some(nvme) = &self.nvme {
+            nvme.engine().pause_read_ahead(false);
+        }
+    }
+
+    #[must_use]
+    fn current_budget_bytes(&self) -> usize {
+        if let Some(ram_budget) = self.ram_byte_budget {
+            let unit = usize::try_from(self.bytes_per_expert).unwrap_or(usize::MAX);
+            let vram_budget = if self.bytes_per_expert > 0 {
+                self.vram.capacity().saturating_mul(unit)
+            } else {
+                self.vram_used_bytes()
+            };
+            return vram_budget.saturating_add(ram_budget);
+        }
+        if self.bytes_per_expert > 0 {
+            let unit = usize::try_from(self.bytes_per_expert).unwrap_or(usize::MAX);
+            self.vram
+                .capacity()
+                .saturating_add(self.ram_capacity)
+                .saturating_mul(unit)
+        } else {
+            self.total_used_bytes()
+        }
+    }
+
     #[must_use]
     pub fn vram_used_bytes(&self) -> usize {
         usize::try_from(self.vram.resident_bytes()).unwrap_or(usize::MAX)
@@ -1291,65 +1252,122 @@ impl TieredExpertPool {
     /// Shrinks Tier-2 RAM and Tier-1 VRAM expert caches to fit `target_bytes` at a safe
     /// step boundary, evicting coldest unpinned experts first and returning real freed bytes.
     pub fn shrink_to_budget_bytes(&mut self, target_bytes: usize) -> usize {
-        let before_total = self.total_used_bytes();
+        let outcome = self.shrink_to_budget_bytes_detailed(target_bytes, target_bytes);
+        outcome
+            .physical_ram_freed_bytes
+            .saturating_add(outcome.logical_vram_evicted_bytes)
+    }
 
-        while self.total_used_bytes() > target_bytes {
-            if !self.evict_coldest_unpinned_ram_entry() {
-                break;
+    fn shrink_to_budget_bytes_detailed(
+        &mut self,
+        ceiling_bytes: usize,
+        resident_target_bytes: usize,
+    ) -> TieredPressureShrinkOutcome {
+        let mut outcome = TieredPressureShrinkOutcome::default();
+
+        while self.total_used_bytes() > resident_target_bytes {
+            match self.evict_coldest_unpinned_ram_entry_reclaimed() {
+                Some(reclaimed) => {
+                    outcome.physical_ram_freed_bytes =
+                        outcome.physical_ram_freed_bytes.saturating_add(reclaimed);
+                }
+                None => break,
             }
         }
 
-        let vram_target = target_bytes.saturating_sub(self.ram_used_bytes());
-        let _ = self.vram.shrink_to_budget_bytes(vram_target);
+        let vram_target = ceiling_bytes
+            .min(resident_target_bytes)
+            .saturating_sub(self.ram_used_bytes());
+        let vram_evicted = self.vram.shrink_to_budget_bytes(vram_target);
+        outcome.logical_vram_evicted_bytes =
+            outcome.logical_vram_evicted_bytes.saturating_add(vram_evicted);
 
         if self.ram_byte_budget.is_some() {
-            let ram_target = target_bytes.saturating_sub(self.vram_used_bytes());
+            let ram_target = ceiling_bytes.saturating_sub(self.vram_used_bytes());
             self.ram_byte_budget = Some(ram_target);
         }
 
         if self.bytes_per_expert > 0 {
             let unit = usize::try_from(self.bytes_per_expert).unwrap_or(usize::MAX);
-            let total_slot_budget = target_bytes / unit;
+            let total_slot_budget = ceiling_bytes / unit;
             let ram_budget = total_slot_budget
                 .saturating_sub(self.vram.capacity())
                 .min(self.max_ram_capacity);
             self.ram_capacity = ram_budget;
             while self.ram_slots.len() > self.ram_capacity {
-                if !self.evict_coldest_unpinned_ram_entry() {
-                    break;
+                match self.evict_coldest_unpinned_ram_entry_reclaimed() {
+                    Some(reclaimed) => {
+                        outcome.physical_ram_freed_bytes =
+                            outcome.physical_ram_freed_bytes.saturating_add(reclaimed);
+                    }
+                    None => break,
                 }
             }
-        } else if target_bytes == 0 {
+        } else if ceiling_bytes == 0 {
             self.ram_capacity = 0;
         }
 
-        before_total.saturating_sub(self.total_used_bytes())
+        if self.ram_slots.capacity() > self.ram_slots.len().saturating_mul(2).max(16) {
+            self.ram_slots.shrink_to_fit();
+        }
+        outcome
     }
 
-    /// Applies an OS memory pressure ratio in `[0.0, 1.0]` relative to `full_budget_bytes`.
-    pub fn apply_memory_pressure_ratio(&mut self, ratio: f64) -> usize {
+    /// Applies an OS memory pressure ratio in `[0.0, 1.0]` relative to `full_budget_bytes`,
+    /// returning a breakdown distinguishing physically freed Tier-2 RAM buffers from
+    /// metadata-only Tier-1 VRAM slot evictions.
+    pub fn apply_memory_pressure_ratio_detailed(
+        &mut self,
+        ratio: f64,
+    ) -> TieredPressureShrinkOutcome {
         let clamped = if ratio.is_finite() {
             ratio.clamp(0.0, 1.0)
         } else {
             1.0
         };
         let full_bytes = self.full_budget_bytes().max(self.total_used_bytes());
-        let target_bytes = ((full_bytes as f64) * clamped).floor() as usize;
-        let current_budget = if self.bytes_per_expert > 0 {
-            let unit = usize::try_from(self.bytes_per_expert).unwrap_or(usize::MAX);
-            self.vram
-                .capacity()
-                .saturating_add(self.ram_capacity)
-                .saturating_mul(unit)
-        } else {
-            self.total_used_bytes()
-        };
+        let ceiling_target = ((full_bytes as f64) * clamped).floor() as usize;
+        let current_budget = self.current_budget_bytes();
 
-        if target_bytes > current_budget {
-            let _ = self.restore_budget_bytes(target_bytes);
-            return 0;
+        if clamped >= 1.0 - 1e-9 {
+            self.pressure_baseline_resident_bytes = None;
+            let _ = self.restore_budget_bytes(full_bytes);
+            self.resume_read_ahead();
+            return TieredPressureShrinkOutcome::default();
         }
-        self.shrink_to_budget_bytes(target_bytes)
+
+        if ceiling_target > current_budget {
+            let _ = self.restore_budget_bytes(ceiling_target);
+            if clamped >= 0.70 {
+                self.resume_read_ahead();
+            }
+            return TieredPressureShrinkOutcome::default();
+        }
+
+        let prefetch_dropped = self.pause_and_cancel_read_ahead();
+        let resident_now = self.total_used_bytes();
+        let baseline = self
+            .pressure_baseline_resident_bytes
+            .unwrap_or(resident_now)
+            .max(resident_now);
+        self.pressure_baseline_resident_bytes = Some(baseline);
+        let resident_target = ((baseline as f64) * clamped).floor() as usize;
+        let shrink_target = ceiling_target.min(resident_target);
+
+        let mut outcome = self.shrink_to_budget_bytes_detailed(ceiling_target, shrink_target);
+        outcome.prefetch_buffers_dropped_bytes = prefetch_dropped;
+        outcome.physical_ram_freed_bytes = outcome
+            .physical_ram_freed_bytes
+            .saturating_add(prefetch_dropped);
+        outcome
+    }
+
+    /// Applies an OS memory pressure ratio in `[0.0, 1.0]` relative to `full_budget_bytes`.
+    pub fn apply_memory_pressure_ratio(&mut self, ratio: f64) -> usize {
+        let outcome = self.apply_memory_pressure_ratio_detailed(ratio);
+        outcome
+            .physical_ram_freed_bytes
+            .saturating_add(outcome.logical_vram_evicted_bytes)
     }
 
     /// Restores Tier-1 VRAM and Tier-2 RAM expert capacity up to `full_budget_bytes`
@@ -1414,23 +1432,26 @@ impl TieredExpertPool {
         true
     }
 
-    fn evict_coldest_unpinned_ram_entry(&mut self) -> bool {
+    fn evict_coldest_unpinned_ram_entry_reclaimed(&mut self) -> Option<usize> {
         let victim = self
             .ram_slots
             .iter()
             .filter(|(key, _)| !self.vram.is_key_pinned(**key))
             .min_by_key(|(key, entry)| {
+                let shared_elsewhere = u8::from(Arc::strong_count(&entry.buffer) > 1);
                 let heat = self.heat_counts.get(key).copied().unwrap_or(0);
                 let freq = self.vram.frequency_estimate(**key);
-                (heat, freq, entry.last_used_tick)
+                (shared_elsewhere, heat, freq, entry.last_used_tick)
             })
-            .map(|(&k, _)| k);
-        let Some(victim_key) = victim else {
-            return false;
-        };
-        self.ram_slots.remove(&victim_key);
-        self.unused_prefetches.remove(&victim_key);
-        true
+            .map(|(&k, _)| k)?;
+        self.unused_prefetches.remove(&victim);
+        let removed = self.ram_slots.remove(&victim)?;
+        let len = removed.buffer.as_slice().len();
+        if Arc::try_unwrap(removed.buffer).is_ok() {
+            Some(len)
+        } else {
+            Some(0)
+        }
     }
 
     #[must_use]
@@ -1704,18 +1725,19 @@ impl TieredExpertPool {
             && let Some(nvme) = &self.nvme
         {
             let loaded = nvme
-                .read_misses_direct(&unique_miss_keys, IoPriority::DueParked, false, 0)
+                .read_misses_direct(&unique_miss_keys, IoPriority::DueParked, false, 0, None)
                 .map_err(|e| match e {
                     ReadMissesError::Infer(err) => err,
                     ReadMissesError::ReadAheadBlockedByParked => {
                         InferError::InvalidRequest("unexpected ReadAhead block on DueParked".to_owned())
                     }
+                    ReadMissesError::Cancelled => InferError::Cancelled,
                 })?;
 
             let mut loaded_map: HashMap<ExpertKey, CachedGgufExpert> =
                 HashMap::with_capacity(loaded.len());
             for item in loaded {
-                if self.in_flight_prefetch_keys.contains(&item.key) {
+                if self.in_flight_prefetch_keys.contains_key(&item.key) {
                     self.superseded_in_flight_prefetches.insert(item.key);
                 }
                 self.nvme_bytes_read = self.nvme_bytes_read.saturating_add(item.nvme_bytes_read);
@@ -1818,16 +1840,17 @@ impl TieredExpertPool {
             && let Some(nvme) = &self.nvme
         {
             let loaded = nvme
-                .read_misses_direct(&unique_miss_keys, IoPriority::DueParked, false, 0)
+                .read_misses_direct(&unique_miss_keys, IoPriority::DueParked, false, 0, None)
                 .map_err(|e| match e {
                     ReadMissesError::Infer(err) => err,
                     ReadMissesError::ReadAheadBlockedByParked => InferError::InvalidRequest(
                         "unexpected ReadAhead block on DueParked".to_owned(),
                     ),
+                    ReadMissesError::Cancelled => InferError::Cancelled,
                 })?;
             let mut key_bytes: HashMap<ExpertKey, u64> = HashMap::with_capacity(loaded.len());
             for item in loaded {
-                if self.in_flight_prefetch_keys.contains(&item.key) {
+                if self.in_flight_prefetch_keys.contains_key(&item.key) {
                     self.superseded_in_flight_prefetches.insert(item.key);
                 }
                 self.nvme_bytes_read = self.nvme_bytes_read.saturating_add(item.nvme_bytes_read);
@@ -1920,6 +1943,9 @@ impl TieredExpertPool {
         target_layer_idx: u16,
         predicted_expert_ids: &[u16],
     ) -> Result<usize, InferError> {
+        if self.read_ahead_paused {
+            return Ok(0);
+        }
         let depth = self.evaluate_lookahead_guardrail() as usize;
         if depth == 0 || predicted_expert_ids.is_empty() {
             return Ok(0);
@@ -1951,7 +1977,7 @@ impl TieredExpertPool {
         let Some(nvme) = &self.nvme else {
             return Ok(0);
         };
-        match nvme.read_misses_direct(&candidates, IoPriority::ReadAhead, true, 10_000) {
+        match nvme.read_misses_direct(&candidates, IoPriority::ReadAhead, true, 10_000, None) {
             Ok(items) => {
                 let mut loaded = 0usize;
                 for item in items {
@@ -1964,7 +1990,7 @@ impl TieredExpertPool {
                 let _ = self.evaluate_lookahead_guardrail();
                 Ok(loaded)
             }
-            Err(ReadMissesError::ReadAheadBlockedByParked) => {
+            Err(ReadMissesError::ReadAheadBlockedByParked | ReadMissesError::Cancelled) => {
                 let _ = self.evaluate_lookahead_guardrail();
                 Ok(0)
             }
@@ -2110,13 +2136,30 @@ impl TieredExpertPool {
         let mut inserted = 0usize;
         for batch in completed {
             let batch_layer = batch.keys.first().map(|k| k.layer_idx);
+            let mut active_keys: HashSet<ExpertKey> = HashSet::with_capacity(batch.keys.len());
             for key in &batch.keys {
-                self.in_flight_prefetch_keys.remove(key);
+                if self.in_flight_prefetch_keys.get(key).copied() == Some(batch.epoch) {
+                    self.in_flight_prefetch_keys.remove(key);
+                    active_keys.insert(*key);
+                }
+            }
+            if active_keys.is_empty() {
+                continue;
             }
             match batch.result {
                 Ok(items) => {
                     self.consecutive_prefetch_io_errors = 0;
+                    if self.read_ahead_paused {
+                        drop(items);
+                        for key in &active_keys {
+                            self.superseded_in_flight_prefetches.remove(key);
+                        }
+                        continue;
+                    }
                     for item in items {
+                        if !active_keys.contains(&item.key) {
+                            continue;
+                        }
                         self.nvme_bytes_read =
                             self.nvme_bytes_read.saturating_add(item.nvme_bytes_read);
                         let superseded = self.superseded_in_flight_prefetches.remove(&item.key);
@@ -2132,18 +2175,23 @@ impl TieredExpertPool {
                             inserted += 1;
                         }
                     }
-                    for key in &batch.keys {
+                    for key in &active_keys {
                         self.superseded_in_flight_prefetches.remove(key);
                     }
                 }
                 Err(ReadMissesError::ReadAheadBlockedByParked) => {
-                    for key in &batch.keys {
+                    for key in &active_keys {
                         self.superseded_in_flight_prefetches.remove(key);
                     }
                     self.prefetch_blocked_skips = self.prefetch_blocked_skips.saturating_add(1);
                 }
+                Err(ReadMissesError::Cancelled) => {
+                    for key in &active_keys {
+                        self.superseded_in_flight_prefetches.remove(key);
+                    }
+                }
                 Err(ReadMissesError::Infer(err)) => {
-                    for key in &batch.keys {
+                    for key in &active_keys {
                         self.superseded_in_flight_prefetches.remove(key);
                     }
                     self.prefetch_io_errors = self.prefetch_io_errors.saturating_add(1);
@@ -2178,8 +2226,12 @@ impl TieredExpertPool {
     /// tracks remaining RAM budget after resident + in-flight + completed bytes, and strictly
     /// yields to `IoPriority::DueParked` traffic without thrashing recently-hit or hot slots.
     pub fn prefetch_gguf_layer_hot_experts(&mut self, next_layer_idx: usize) -> usize {
+        if self.read_ahead_paused {
+            return 0;
+        }
         let _ = self.drain_completed_gguf_prefetches();
-        if self.lookahead_degraded
+        if self.read_ahead_paused
+            || self.lookahead_degraded
             || self.prefetch_depth == 0
             || self.ram_capacity == 0
             || self.ram_byte_budget == Some(0)
@@ -2238,7 +2290,7 @@ impl TieredExpertPool {
             };
             if self.vram.contains(key)
                 || self.ram_slots.contains_key(&key)
-                || self.in_flight_prefetch_keys.contains(&key)
+                || self.in_flight_prefetch_keys.contains_key(&key)
                 || candidates.contains(&key)
                 || !nvme.contains_key(key)
             {
@@ -2299,8 +2351,12 @@ impl TieredExpertPool {
             return 0;
         };
         let count = candidates.len();
-        if prefetcher.try_submit(nvme, candidates.clone(), total_candidate_bytes) {
-            self.in_flight_prefetch_keys.extend(candidates);
+        let epoch = self.next_prefetch_epoch;
+        if prefetcher.try_submit_with_epoch(nvme, candidates.clone(), total_candidate_bytes, epoch) {
+            self.next_prefetch_epoch = self.next_prefetch_epoch.wrapping_add(1).max(1);
+            for key in candidates {
+                self.in_flight_prefetch_keys.insert(key, epoch);
+            }
             count
         } else {
             0
@@ -3370,7 +3426,7 @@ mod tests {
         let mut pool = TieredExpertPool::with_nvme_byte_budget(0, 4096, 0, backing);
 
         // Simulate key currently in-flight while DueParked demand read resolves it synchronously.
-        pool.in_flight_prefetch_keys.insert(key);
+        pool.in_flight_prefetch_keys.insert(key, 1);
         let res = pool.resolve_gguf_experts_step(1, &[0])?;
         assert!(res[0].is_some());
         assert!(pool.ram_contains(key));
@@ -3380,6 +3436,7 @@ mod tests {
         let buf = AlignedIoBuffer::new(384)?;
         if let Ok(mut guard) = prefetcher.state.lock() {
             guard.completed.push(PrefetchBatchDone {
+                epoch: 1,
                 keys: vec![key],
                 result: Ok(vec![LoadedNvmeExpert {
                     key,
@@ -3403,6 +3460,91 @@ mod tests {
         assert_eq!(pool.prefetched_count(), 0);
         assert!(pool.unused_prefetches.is_empty());
         assert!(!pool.is_lookahead_degraded());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_cancelled_prefetch_completion_does_not_remove_newer_epoch_in_flight_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut pool = TieredExpertPool::new_with_ram_byte_budget(0, 4096, 0);
+        let key = ExpertKey {
+            layer_idx: 1,
+            expert_id: 0,
+        };
+        let old_epoch = pool.next_prefetch_epoch;
+        pool.in_flight_prefetch_keys.insert(key, old_epoch);
+        let _ = pool.pause_and_cancel_read_ahead();
+        pool.resume_read_ahead();
+        let new_epoch = pool.next_prefetch_epoch;
+        assert_ne!(old_epoch, new_epoch);
+        pool.in_flight_prefetch_keys.insert(key, new_epoch);
+
+        let prefetcher = AsyncGgufPrefetcher::spawn().ok_or("spawn prefetcher failed")?;
+        let stale_buf = AlignedIoBuffer::new(384)?;
+        if let Ok(mut guard) = prefetcher.state.lock() {
+            // Stale cancelled batch + stale error + stale Ok from `old_epoch` must all be ignored.
+            guard.completed.push(PrefetchBatchDone {
+                epoch: old_epoch,
+                keys: vec![key],
+                result: Err(ReadMissesError::Cancelled),
+            });
+            guard.completed.push(PrefetchBatchDone {
+                epoch: old_epoch,
+                keys: vec![key],
+                result: Err(ReadMissesError::Infer(InferError::Cancelled)),
+            });
+            guard.completed.push(PrefetchBatchDone {
+                epoch: old_epoch,
+                keys: vec![key],
+                result: Ok(vec![LoadedNvmeExpert {
+                    key,
+                    nvme_bytes_read: 384,
+                    payload: RamInsertPayload {
+                        ggml_type: 12,
+                        gate_bytes: 128,
+                        up_bytes: 128,
+                        down_bytes: 128,
+                        buffer: Arc::new(stale_buf),
+                        gguf_meta: None,
+                    },
+                }]),
+            });
+        }
+        pool.async_prefetcher = Some(prefetcher);
+
+        let inserted_stale = pool.drain_completed_gguf_prefetches();
+        assert_eq!(inserted_stale, 0);
+        assert_eq!(pool.in_flight_gguf_prefetch_count(), 1);
+        assert_eq!(pool.in_flight_prefetch_keys.get(&key).copied(), Some(new_epoch));
+        assert_eq!(pool.prefetch_io_errors(), 0);
+        assert!(!pool.ram_contains(key));
+
+        // Now deliver the matching `new_epoch` completion and verify clean removal + RAM insert.
+        let fresh_buf = AlignedIoBuffer::new(384)?;
+        if let Some(ref prefetcher) = pool.async_prefetcher
+            && let Ok(mut guard) = prefetcher.state.lock()
+        {
+            guard.completed.push(PrefetchBatchDone {
+                epoch: new_epoch,
+                keys: vec![key],
+                result: Ok(vec![LoadedNvmeExpert {
+                    key,
+                    nvme_bytes_read: 384,
+                    payload: RamInsertPayload {
+                        ggml_type: 12,
+                        gate_bytes: 128,
+                        up_bytes: 128,
+                        down_bytes: 128,
+                        buffer: Arc::new(fresh_buf),
+                        gguf_meta: None,
+                    },
+                }]),
+            });
+        }
+        let inserted_fresh = pool.drain_completed_gguf_prefetches();
+        assert_eq!(inserted_fresh, 1);
+        assert_eq!(pool.in_flight_gguf_prefetch_count(), 0);
+        assert!(pool.ram_contains(key));
         Ok(())
     }
 }

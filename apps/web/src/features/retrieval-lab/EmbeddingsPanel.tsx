@@ -44,6 +44,24 @@ const DEFAULT_EMBEDDING_INPUTS: TextRow[] = [
 ];
 
 /** Multi-text embedding request runner with pairwise cosine similarity matrix. */
+function decodeEmbeddingVector(embedding: string | readonly number[]): number[] {
+  if (typeof embedding !== "string") {
+    return embedding.map((v) => Number(v));
+  }
+  const binary = atob(embedding);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const view = new DataView(bytes.buffer);
+  const count = Math.floor(bytes.byteLength / 4);
+  const out: number[] = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    out[i] = view.getFloat32(i * 4, true);
+  }
+  return out;
+}
+
 export function EmbeddingsPanel({ modelId }: EmbeddingsPanelProps) {
   const { sdkClient } = useStudio();
   const baseId = useId();
@@ -121,7 +139,7 @@ export function EmbeddingsPanel({ modelId }: EmbeddingsPanelProps) {
     }
     return [...result.response.data]
       .sort((a, b) => a.index - b.index)
-      .map((item) => item.embedding);
+      .map((item) => decodeEmbeddingVector(item.embedding));
   }, [result]);
 
   const matrix = useMemo(() => computeSimilarityMatrix(sortedVectors), [sortedVectors]);

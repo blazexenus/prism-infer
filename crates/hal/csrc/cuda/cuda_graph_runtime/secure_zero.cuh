@@ -52,6 +52,15 @@ static inline void cg_zero_request_scratch_device_locked(CudaGraphModel* m, uint
     const size_t gdn_val_dim = (size_t)m->cfg.gdn_num_v_heads * m->cfg.gdn_v_head_dim;
     const size_t router_in_elems = (m->q4_ple_embed_dim > h) ? (size_t)m->q4_ple_embed_dim : h;
     const size_t ple_b_cap = (size_t)m->ple_batch.cap;
+    const size_t qsa_b_cap = (size_t)m->qsa_batch_cap;
+    const size_t qsa_q_bytes = qsa_b_cap ? ((qsa_b_cap * (size_t)m->qsa_max_q_dim * sizeof(float)) ? (qsa_b_cap * (size_t)m->qsa_max_q_dim * sizeof(float)) : 16u) : 0u;
+    const size_t qsa_k_bytes = qsa_b_cap ? ((qsa_b_cap * (size_t)m->qsa_max_kv_dim * sizeof(float)) ? (qsa_b_cap * (size_t)m->qsa_max_kv_dim * sizeof(float)) : 16u) : 0u;
+    const size_t qsa_w_bytes = qsa_b_cap ? ((qsa_b_cap * (size_t)m->qsa_max_n_heads * sizeof(float)) ? (qsa_b_cap * (size_t)m->qsa_max_n_heads * sizeof(float)) : 16u) : 0u;
+    const size_t qsa_sub_cap = (size_t)m->qsa_sel_sub_cap;
+    const size_t qsa_blk_cap = (size_t)m->qsa_sel_blk_cap;
+    const size_t qsa_cand_cap = (size_t)m->qsa_sel_cand_cap;
+    const size_t qsa_words_cap = (size_t)m->qsa_sel_words_cap;
+    const size_t qsa_act_cap = (size_t)m->qsa_sel_active_cap;
     const CgZeroRange dev_ranges[] = {
         { m->buf_x, B * h * sizeof(float) },
         { m->buf_norm, B * h * sizeof(float) },
@@ -140,7 +149,17 @@ static inline void cg_zero_request_scratch_device_locked(CudaGraphModel* m, uint
         { m->buf_moe_batch_gu, B * (2u * mi) * sizeof(float) },
         { m->buf_moe_batch_act, B * mi * sizeof(float) },
         { m->buf_moe_batch_dn, B * h * sizeof(float) },
-        { m->buf_moe_batch_out, B * h * sizeof(float) }
+        { m->buf_moe_batch_out, B * h * sizeof(float) },
+        { m->buf_qsa_q, qsa_q_bytes },
+        { m->buf_qsa_k, qsa_k_bytes },
+        { m->buf_qsa_w, qsa_w_bytes },
+        { m->buf_qsa_blk_scores, qsa_sub_cap * qsa_blk_cap * sizeof(float) },
+        { m->buf_qsa_blk_order, qsa_sub_cap * qsa_blk_cap * sizeof(uint32_t) },
+        { m->buf_qsa_cand_pos, qsa_sub_cap * qsa_cand_cap * sizeof(uint32_t) },
+        { m->buf_qsa_cand_score, qsa_sub_cap * qsa_cand_cap * sizeof(float) },
+        { m->buf_qsa_bits, qsa_sub_cap * qsa_words_cap * sizeof(uint32_t) },
+        { m->buf_qsa_active_idx, qsa_sub_cap * qsa_act_cap * sizeof(uint32_t) },
+        { m->buf_qsa_active_cnt, qsa_sub_cap * sizeof(uint32_t) }
     };
     cg_zero_ranges_device(dev_ranges, sizeof(dev_ranges) / sizeof(dev_ranges[0]), m->stream);
 

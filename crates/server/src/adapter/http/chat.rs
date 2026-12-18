@@ -6,12 +6,19 @@
 
 #[path = "chat/metrics.rs"]
 mod metrics;
+#[path = "chat/responses_acc.rs"]
+mod responses_acc;
+#[path = "chat/responses_stream.rs"]
+pub(crate) mod responses_stream;
 #[path = "chat/retrieval.rs"]
 mod retrieval;
 
+pub(crate) use self::responses_stream::handle_responses;
+
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -20,15 +27,18 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
 use prism_engine::error::InferError;
-use prism_engine::frontend::{StructuredGrammarPlan, ToolChoiceConstraint};
+use prism_engine::frontend::{ParsedToolCall, StructuredGrammarPlan, ToolChoiceConstraint};
 use prism_engine::loader::prism_pack::quant_scheme_name;
 use prism_engine::policy::exact_cache::{ExactCache, ExactCacheKey};
-use prism_engine::policy::normalize_submit_envelope;
 use prism_engine::policy::pii::{RedactSession, RedactStreamRestorer};
-use prism_engine::runtime::causal_lm::{CausalLmModel, GenerateChatRequest, PreparedChat};
+use prism_engine::policy::{CacheSaltInput, ResolvedCacheSalt, normalize_submit_envelope, resolve_cache_salt};
+use prism_engine::runtime::causal_lm::{
+    CausalLmModel, GenerateChatRequest, PreparedChat, SamplingExtensions, TokenLogprob,
+};
 use prism_engine::runtime::encoder::l2_normalize_slice;
-use prism_engine::runtime::tokenizer::ChatMessageInput;
+use prism_engine::runtime::tokenizer::{HfTokenizer, StructuredChatMessage};
 use prism_engine::runtime::vision::mix_media_attachments_salt;
 use prism_engine::scheduler::{
     LpmDispatchPermit, RequestLane, VegasBatchLease,
@@ -46,25 +56,27 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::adapter::http::{
     AppState, CancellableSseStream, ConfidentialStreamDropGuard, SSE_CHANNEL_CAPACITY,
     attach_streaming_inference_headers, authorize_admin_headers, authorize_admin_mutation,
-    authorize_headers, build_error_response, cached_hit_response, error_response,
-    extract_request_lane, finish_json_response, spillover_or_err_with_pii,
-    supervisor_error_response, validate_admin_paths,
+    authorize_headers, cached_hit_response, classify_infer_error, error_response, error_response_for,
+    extract_request_lane, finish_json_response, has_no_disk_cache_header,
+    spillover_or_err_with_pii, supervisor_error_response_for,
+    validate_admin_paths,
 };
 use crate::app::dispatch::{
-    build_lpm_dispatch_request, build_responses_output_items, canonical_json_bytes,
-    collect_messages_and_media, extract_cached_total_tokens, inject_openai_tools_into_messages,
-    next_scoped_id, redact_chat_messages, resolve_sampling_params, restore_tool_calls,
+    build_lpm_dispatch_request, canonical_json_bytes,
+    collect_messages_and_media, extract_cached_total_tokens, fallback_flatten_structured_tools,
+    inject_openai_tools_into_messages, next_scoped_id, redact_chat_messages,
+    resolve_openai_finish_reason, resolve_sampling_params, restore_tool_calls, structured_to_chat_inputs,
 };
 use crate::domain::{
     ApiErrorBody, ApiErrorEnvelope, BackendAvailabilityDto, ChatAssistantMessage, ChatChoice,
-    ChatCompletionRequest, ChatCompletionResponse, DeviceHealthStatus, DevicesHealthzResponse, EmbeddingItem,
-    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, ExecPlanTopologySummary,
+    ChatChoiceLogprobs, ChatCompletionRequest, ChatCompletionResponse, ChatTokenLogprob,
+    ChatTopLogprob, DeviceHealthStatus, DevicesHealthzResponse, EmbeddingItem, EmbeddingRequest,
+    EmbeddingResponse, EmbeddingUsage, EmbeddingVectorDto, ExecPlanTopologySummary,
     HealthzCapabilities, HealthzResponse, ModelListItem, ModelTopologyArtifact, ModelsListResponse,
-    PromptTokensDetails, RETRY_AFTER_UNAVAILABLE_SECS, RerankDocumentInput, RerankRequest,
-    RerankResponse, RerankResultItem, ResponsesApiRequest, ResponsesApiResponse,
-    ResponsesInputDto, ResponsesUsageStats, SamplingOverrides, ShmOverallState, SpilloverTrigger,
-    StopSequencesDto, SupervisorOverallStatus, ToolChoice, ToolChoiceMode, TopologyResponse,
-    UnloadModelResponse, UsageStats,
+    PromptTokensDetails, RETRY_AFTER_UNAVAILABLE_SECS, RerankDocumentInput, RerankDocumentText,
+    RerankRequest, RerankResponse, RerankResultItem, SamplingOverrides,
+    ShmOverallState, SpilloverTrigger, StopSequencesDto, SupervisorOverallStatus, ToolChoice,
+    ToolChoiceMode, TopologyResponse, UnloadModelResponse, UsageStats,
 };
 use crate::infra::enterprise::api_keys::ApiKeyLease;
 use crate::infra::enterprise::redact_json_bytes_for_spillover;
@@ -238,6 +250,7 @@ pub(crate) async fn handle_list_models(State(state): State<AppState>, headers: H
                         quant_scheme_name(p.resolved_quantization).to_owned()
                     })
                 });
+            let task = state.pool.model_spec(&m.model_id).map(|s| s.task);
             let weight_fingerprint = state.pool.weight_fingerprint(&m.model_id);
             ModelListItem {
                 id: m.model_id,
@@ -246,6 +259,7 @@ pub(crate) async fn handle_list_models(State(state): State<AppState>, headers: H
                 runtime_status: m.runtime_status,
                 placement_tier: m.placement_tier,
                 active_backend,
+                task,
                 quant_scheme,
                 weight_fingerprint,
             }
@@ -369,15 +383,25 @@ struct ChatChunkChoice {
     index: usize,
     delta: ChatChunkDelta,
     finish_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<ChatChoiceLogprobs>,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatChunkToolFunction {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    arguments: String,
 }
 
 #[derive(Debug, Serialize)]
 struct ChatChunkToolCall {
     index: usize,
-    id: String,
-    #[serde(rename = "type")]
-    kind: &'static str,
-    function: prism_engine::frontend::ParsedToolFunction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
+    function: ChatChunkToolFunction,
 }
 
 #[derive(Debug, Serialize)]
@@ -392,22 +416,27 @@ struct ChatChunkDelta {
     tool_calls: Option<Vec<ChatChunkToolCall>>,
 }
 
-pub(crate) fn check_dispatch_and_bind(
+pub(crate) fn check_dispatch_and_bind_for(
     state: &AppState,
     model_id: &str,
+    is_anthropic: bool,
 ) -> Result<(Arc<AtomicBool>, ShmRequestLease), Response> {
     refresh_supervisors(state);
     let cancel = Arc::new(AtomicBool::new(false));
     let (_dev_id, lease) = state
         .shm_supervisor
         .bind_request_cancel(Some(model_id), Some(&state.health_guard), Arc::clone(&cancel))
-        .map_err(supervisor_error_response)?;
+        .map_err(|e| supervisor_error_response_for(is_anthropic, e))?;
     Ok((cancel, lease))
 }
 
-pub(crate) fn ensure_not_interrupted(cancel: &AtomicBool) -> Result<(), Response> {
+pub(crate) fn ensure_not_interrupted_for(
+    cancel: &AtomicBool,
+    is_anthropic: bool,
+) -> Result<(), Response> {
     if cancel.load(Ordering::Acquire) {
-        return Err(build_error_response(
+        return Err(crate::adapter::http::build_error_response_for(
+            is_anthropic,
             StatusCode::SERVICE_UNAVAILABLE,
             "service_unavailable",
             Some("worker_recovering"),
@@ -418,19 +447,14 @@ pub(crate) fn ensure_not_interrupted(cancel: &AtomicBool) -> Result<(), Response
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn extract_submit_envelope(headers: &HeaderMap) -> EngineSubmitEnvelope {
     let raw_salt = headers
         .get("x-prism-cache-salt")
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    let no_disk_cache = headers
-        .get("x-prism-no-disk-cache")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            let trimmed = v.trim();
-            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-        });
+    let no_disk_cache = has_no_disk_cache_header(headers);
     let (_, priority) = extract_request_lane(headers, 0);
     normalize_submit_envelope(EngineSubmitEnvelope {
         cache_salt: raw_salt,
@@ -440,9 +464,51 @@ pub(crate) fn extract_submit_envelope(headers: &HeaderMap) -> EngineSubmitEnvelo
     })
 }
 
+pub(crate) fn resolve_submit_envelope(
+    state: &AppState,
+    headers: &HeaderMap,
+    api_key_lease: Option<&ApiKeyLease>,
+    prompt_cache_key: Option<&str>,
+    anthropic_cache_control_scope: Option<&str>,
+) -> (EngineSubmitEnvelope, ResolvedCacheSalt) {
+    let explicit_salt = headers
+        .get("x-prism-cache-salt")
+        .and_then(|v| v.to_str().ok());
+    let no_disk_cache = has_no_disk_cache_header(headers);
+    let (_, priority) = extract_request_lane(headers, 0);
+    let resolved = resolve_cache_salt(&CacheSaltInput {
+        explicit_salt,
+        prompt_cache_key,
+        anthropic_cache_control_scope,
+        default_policy: state.default_salt_policy,
+        api_key_scope: api_key_lease.map(ApiKeyLease::scope),
+        api_keys_enabled: state.enterprise.api_keys.is_enabled(),
+        is_non_loopback: state.is_non_loopback_listener,
+        no_disk_cache,
+    });
+    let envelope = normalize_submit_envelope(EngineSubmitEnvelope {
+        cache_salt: resolved.salt.clone(),
+        no_disk_cache,
+        priority,
+        ..Default::default()
+    });
+    (envelope, resolved)
+}
+
 pub(crate) fn parse_json_bytes<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Response> {
-    serde_json::from_slice::<T>(body)
-        .map_err(|e| error_response(InferError::InvalidRequest(format!("invalid JSON body: {e}"))))
+    parse_json_bytes_for(body, false)
+}
+
+pub(crate) fn parse_json_bytes_for<T: for<'de> Deserialize<'de>>(
+    body: &[u8],
+    is_anthropic: bool,
+) -> Result<T, Response> {
+    serde_json::from_slice::<T>(body).map_err(|e| {
+        error_response_for(
+            is_anthropic,
+            InferError::InvalidRequest(format!("invalid JSON body: {e}")),
+        )
+    })
 }
 
 pub(crate) struct AcquiredInferSlot {
@@ -478,7 +544,7 @@ pub(crate) async fn acquire_infer_slot_with_spillover(
     api_key_lease: &mut Option<ApiKeyLease>,
 ) -> Result<AcquiredInferSlot, Response> {
     let req_start = Instant::now();
-    let (cancel, shm_lease) = check_dispatch_and_bind(state, model_id)?;
+    let (cancel, shm_lease) = check_dispatch_and_bind_for(state, model_id, is_anthropic)?;
     let (lane, _) = extract_request_lane(headers, envelope.priority);
     let vegas_lease = match state.enterprise.vegas.try_acquire_lane(lane) {
         Ok(lease) => lease,
@@ -497,7 +563,7 @@ pub(crate) async fn acquire_infer_slot_with_spillover(
             {
                 return Err(resp);
             }
-            return Err(error_response(err));
+            return Err(error_response_for(is_anthropic, err));
         }
     };
     let permit = match acquire_concurrency_with_backpressure(state, model_id, envelope, prompt).await {
@@ -517,11 +583,11 @@ pub(crate) async fn acquire_infer_slot_with_spillover(
             {
                 return Err(resp);
             }
-            return Err(error_response(InferError::TooManyRequests(msg)));
+            return Err(error_response_for(is_anthropic, InferError::TooManyRequests(msg)));
         }
-        Err(e) => return Err(error_response(e)),
+        Err(e) => return Err(error_response_for(is_anthropic, e)),
     };
-    ensure_not_interrupted(&cancel)?;
+    ensure_not_interrupted_for(&cancel, is_anthropic)?;
     Ok(AcquiredInferSlot {
         cancel,
         shm_lease,
@@ -592,13 +658,14 @@ pub(crate) async fn resolve_causal_with_spillover(
                     {
                         return Err(resp);
                     }
-                    return Err(error_response(e));
+                    return Err(error_response_for(is_anthropic, e));
                 }
-                Ok(Ok(Err(e))) => return Err(error_response(e)),
+                Ok(Ok(Err(e))) => return Err(error_response_for(is_anthropic, e)),
                 Ok(Err(e)) => {
-                    return Err(error_response(InferError::InvalidRequest(format!(
-                        "wake worker join error: {e}"
-                    ))));
+                    return Err(error_response_for(
+                        is_anthropic,
+                        InferError::InvalidRequest(format!("wake worker join error: {e}")),
+                    ));
                 }
                 Err(_) => {
                     if let Some(resp) = spillover_or_err_with_pii(
@@ -615,9 +682,12 @@ pub(crate) async fn resolve_causal_with_spillover(
                     {
                         return Err(resp);
                     }
-                    return Err(error_response(InferError::TooManyRequests(format!(
-                        "model '{model_id}' wake window timed out"
-                    ))));
+                    return Err(error_response_for(
+                        is_anthropic,
+                        InferError::TooManyRequests(format!(
+                            "model '{model_id}' wake window timed out"
+                        )),
+                    ));
                 }
             }
         }
@@ -626,8 +696,12 @@ pub(crate) async fn resolve_causal_with_spillover(
     let result = if model_state.is_some_and(|st| st.runtime_status == EngineRuntimeStatus::Sleeping) {
         let pool = Arc::clone(&state.pool);
         let id = model_id.to_owned();
-        tokio::task::spawn_blocking(move || pool.get_causal(&id)).await
-            .map_err(|err| error_response(InferError::InvalidRequest(format!("wake worker failed: {err}"))))?
+        tokio::task::spawn_blocking(move || pool.get_causal(&id)).await.map_err(|err| {
+            error_response_for(
+                is_anthropic,
+                InferError::InvalidRequest(format!("wake worker failed: {err}")),
+            )
+        })?
     } else {
         state.pool.get_causal(model_id)
     };
@@ -648,9 +722,9 @@ pub(crate) async fn resolve_causal_with_spillover(
             {
                 return Err(resp);
             }
-            Err(error_response(e))
+            Err(error_response_for(is_anthropic, e))
         }
-        Err(e) => Err(error_response(e)),
+        Err(e) => Err(error_response_for(is_anthropic, e)),
     }
 }
 
@@ -676,6 +750,158 @@ pub(crate) async fn acquire_concurrency_with_backpressure(
         permit.update_sequence_stats(p.tokens().len().div_ceil(prism_engine::scheduler::kv_pool::KV_BLOCK_SIZE), budget);
     }
     Ok(permit)
+}
+
+fn build_sampling_extensions_from_chat(
+    presence_penalty: Option<f32>,
+    logit_bias: Option<&HashMap<String, f32>>,
+    logprobs: Option<bool>,
+    top_logprobs: Option<u8>,
+) -> Result<(SamplingExtensions, bool), InferError> {
+    if let Some(p) = presence_penalty
+        && !p.is_finite()
+    {
+        return Err(InferError::InvalidRequest(
+            "presence_penalty must be a finite number".to_owned(),
+        ));
+    }
+    let mut parsed_bias = HashMap::new();
+    if let Some(raw_map) = logit_bias {
+        for (raw_id, &bias) in raw_map {
+            let token_id = raw_id.trim().parse::<u32>().map_err(|_| {
+                InferError::InvalidRequest(format!(
+                    "invalid logit_bias token id '{raw_id}': expected unsigned integer"
+                ))
+            })?;
+            if !bias.is_finite() {
+                return Err(InferError::InvalidRequest(format!(
+                    "invalid logit_bias value for token '{raw_id}': must be finite"
+                )));
+            }
+            parsed_bias.insert(token_id, bias);
+        }
+    }
+    if let Some(n) = top_logprobs
+        && n > 20
+    {
+        return Err(InferError::InvalidRequest(
+            "top_logprobs must be between 0 and 20".to_owned(),
+        ));
+    }
+    if logprobs == Some(false) && top_logprobs.is_some() {
+        return Err(InferError::InvalidRequest(
+            "top_logprobs requires logprobs=true".to_owned(),
+        ));
+    }
+    let enable_logprobs = logprobs.unwrap_or(false) || top_logprobs.is_some();
+    let top_k_logprobs = if enable_logprobs {
+        top_logprobs.unwrap_or(0)
+    } else {
+        0
+    };
+    let ext = SamplingExtensions {
+        presence_penalty: presence_penalty.unwrap_or(0.0),
+        logit_bias: parsed_bias,
+        logprobs: enable_logprobs,
+        top_logprobs: top_k_logprobs,
+        thinking_budget: None,
+    };
+    Ok((ext, enable_logprobs))
+}
+
+fn has_non_default_sampling_ext(ext: &SamplingExtensions) -> bool {
+    ext.presence_penalty.abs() > f32::EPSILON
+        || !ext.logit_bias.is_empty()
+        || ext.logprobs
+        || ext.top_logprobs > 0
+        || ext.thinking_budget.is_some()
+}
+
+fn token_logprob_to_dto(tokenizer: &HfTokenizer, lp: &TokenLogprob) -> ChatTokenLogprob {
+    let token = tokenizer.decode(&[lp.token_id]);
+    let bytes = Some(token.as_bytes().to_vec());
+    let top_logprobs = lp
+        .top_logprobs
+        .iter()
+        .map(|entry| {
+            let t = tokenizer.decode(&[entry.token_id]);
+            let b = Some(t.as_bytes().to_vec());
+            ChatTopLogprob {
+                token: t,
+                logprob: entry.logprob,
+                bytes: b,
+            }
+        })
+        .collect();
+    ChatTokenLogprob {
+        token,
+        logprob: lp.logprob,
+        bytes,
+        top_logprobs,
+    }
+}
+
+fn drain_logprobs_since(
+    sink: Option<&Arc<Mutex<Vec<TokenLogprob>>>>,
+    cursor: &mut usize,
+    tokenizer: &HfTokenizer,
+) -> Option<ChatChoiceLogprobs> {
+    let sink = sink?;
+    let guard = sink.lock().ok()?;
+    if *cursor >= guard.len() {
+        return None;
+    }
+    let slice = &guard[*cursor..];
+    *cursor = guard.len();
+    let content = slice
+        .iter()
+        .map(|lp| token_logprob_to_dto(tokenizer, lp))
+        .collect();
+    Some(ChatChoiceLogprobs { content })
+}
+
+fn split_utf8_chunks(s: &str, max_bytes: usize) -> Vec<String> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_bytes.max(1);
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < s.len() {
+        let mut end = (start + cap).min(s.len());
+        while end < s.len() && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            end = s[start..]
+                .char_indices()
+                .nth(1)
+                .map_or(s.len(), |(idx, _)| start + idx);
+        }
+        out.push(s[start..end].to_owned());
+        start = end;
+    }
+    out
+}
+
+fn collect_structured_extra_sensitive(
+    messages: &[StructuredChatMessage],
+    no_disk_cache: bool,
+    extra: &mut Vec<Vec<u8>>,
+) {
+    if !no_disk_cache {
+        return;
+    }
+    for m in messages {
+        if let Some(rc) = m.reasoning_content.as_ref().filter(|s| !s.is_empty()) {
+            extra.push(rc.as_bytes().to_vec());
+        }
+        if let Some(calls) = m.tool_calls.as_ref()
+            && let Ok(encoded) = serde_json::to_vec(calls)
+        {
+            extra.push(encoded);
+        }
+    }
 }
 
 #[utoipa::path(
@@ -704,23 +930,40 @@ pub(crate) async fn handle_chat_completions(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    let (sampling_ext, enable_logprobs) = match build_sampling_extensions_from_chat(
+        req.presence_penalty,
+        req.logit_bias.as_ref(),
+        req.logprobs,
+        req.top_logprobs,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => return error_response(e),
+    };
     let explicit_thinking = req.enable_thinking.or_else(|| {
         req.reasoning_effort
             .as_deref()
             .map(|e| !e.eq_ignore_ascii_case("none"))
     });
-    let grammar_plan = match StructuredGrammarPlan::from_request_with_tool_choice(
+    let allow_parallel = req.parallel_tool_calls.unwrap_or(true);
+    let grammar_plan = match StructuredGrammarPlan::from_request_with_tool_choice_with_parallel(
         req.response_format.as_ref(),
         tool_choice_constraint(req.tool_choice.as_ref()),
         &req.tools,
         explicit_thinking,
+        allow_parallel,
     ) {
         Ok(plan) => plan,
         Err(e) => return error_response(e),
     };
     let tools_disabled = req.tool_choice.as_ref().is_some_and(ToolChoice::is_none);
 
-    let mut envelope = extract_submit_envelope(&headers);
+    let (mut envelope, resolved_salt) = resolve_submit_envelope(
+        &state,
+        &headers,
+        api_key_lease.as_ref(),
+        req.prompt_cache_key.as_deref(),
+        None,
+    );
     let mut pii_session = state
         .enterprise
         .config
@@ -773,6 +1016,7 @@ pub(crate) async fn handle_chat_completions(
         )
         && !req.stream
         && !envelope.no_disk_cache
+        && resolved_salt.reusable
         && state.enterprise.exact_cache.is_enabled()
         && state.pool.list_states().into_iter().any(|m| {
             m.model_id == spec_ref.id && m.runtime_status == EngineRuntimeStatus::Sleeping
@@ -820,9 +1064,13 @@ pub(crate) async fn handle_chat_completions(
         Err(resp) => return resp,
     };
 
+    let supports_native = model.tokenizer.supports_native_tools();
+    if !supports_native {
+        fallback_flatten_structured_tools(&mut messages);
+    }
     let native_tools = if tools_disabled || req.tools.is_empty() {
         Vec::new()
-    } else if model.tokenizer.supports_native_tools() {
+    } else if supports_native {
         req.tools
     } else {
         inject_openai_tools_into_messages(&req.tools, &mut messages);
@@ -844,7 +1092,7 @@ pub(crate) async fn handle_chat_completions(
         &model,
     );
 
-    let cache_eligible = !req.stream && params.temperature.abs() <= f32::EPSILON;
+    let cache_eligible = resolved_salt.reusable && !req.stream && params.temperature.abs() <= f32::EPSILON;
     let (cache_key, cache_status) = if let Some((key, status)) = prechecked_cache {
         (key, status)
     } else {
@@ -869,14 +1117,24 @@ pub(crate) async fn handle_chat_completions(
         (key, status)
     };
 
-    let mut prepared = match model.prepare_chat(
-        &messages, !media_attachments.is_empty(), grammar_plan.as_ref(), Some(&native_tools), explicit_thinking,
+    let mut prepared = match model.prepare_chat_structured(
+        &messages,
+        !media_attachments.is_empty(),
+        grammar_plan.as_ref(),
+        Some(&native_tools),
+        explicit_thinking,
     ) {
-        Ok(prompt) if headers.get("x-prism-cache-salt")
-            .and_then(|value| value.to_str().ok()).is_some_and(|s| !s.trim().is_empty()) => prompt,
+        Ok(prompt) if resolved_salt.reusable => prompt,
         Ok(prompt) => prompt.request_local(),
         Err(err) => return error_response(err),
     };
+    if has_non_default_sampling_ext(&sampling_ext) {
+        prepared = prepared.with_sampling_extensions(sampling_ext);
+    }
+    let logprob_sink = enable_logprobs.then(|| Arc::new(Mutex::new(Vec::new())));
+    if let Some(sink) = &logprob_sink {
+        prepared = prepared.with_logprob_sink(Arc::clone(sink));
+    }
     if let Some(pred_text) = predicted_text.as_deref().filter(|s| !s.is_empty()) {
         let pred_tokens = model.tokenizer.encode(pred_text, false);
         if !pred_tokens.is_empty() {
@@ -926,8 +1184,9 @@ pub(crate) async fn handle_chat_completions(
             let mut ttft_recorded = false;
             let cancel_flag = worker_guard.cancel_flag();
             let stop_abort = AtomicBool::new(false);
+            let legacy_messages = structured_to_chat_inputs(&messages);
             let gen_req = GenerateChatRequest {
-                messages: &messages,
+                messages: &legacy_messages,
                 media: &media_attachments,
                 params: &params,
                 envelope: &envelope,
@@ -973,19 +1232,29 @@ pub(crate) async fn handle_chat_completions(
                 reasoning = sess.restore_text(&reasoning);
                 restore_tool_calls(&mut tool_calls, Some(sess));
             }
-            if parser.is_stopped() {
-                out.finish_reason = "stop".to_owned();
-            } else if !tool_calls.is_empty() {
-                out.finish_reason = "tool_calls".to_owned();
-            }
+            out.finish_reason = resolve_openai_finish_reason(
+                !tool_calls.is_empty(),
+                parser.is_stopped(),
+                out.finish_reason,
+            );
+            let mut lp_cursor = 0usize;
+            let choice_logprobs =
+                drain_logprobs_since(logprob_sink.as_ref(), &mut lp_cursor, &model.tokenizer);
             worker_guard.mark_completed();
-            Ok::<_, InferError>((out, content, reasoning, tool_calls, envelope.no_disk_cache))
+            Ok::<_, InferError>((
+                out,
+                content,
+                reasoning,
+                tool_calls,
+                choice_logprobs,
+                envelope.no_disk_cache,
+            ))
         })
         .await;
 
         http_guard.mark_finished();
         return match res {
-            Ok(Ok((out, content, reasoning, tool_calls, no_disk_cache))) => {
+            Ok(Ok((out, content, reasoning, tool_calls, choice_logprobs, no_disk_cache))) => {
                 let total_tokens = out.prompt_tokens + out.completion_tokens;
                 if let Some(lease) = api_key_lease {
                     lease.record_tokens(total_tokens as u64);
@@ -1009,6 +1278,7 @@ pub(crate) async fn handle_chat_completions(
                             tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
                         },
                         finish_reason: out.finish_reason,
+                        logprobs: choice_logprobs,
                     }],
                     usage: UsageStats {
                         prompt_tokens: out.prompt_tokens,
@@ -1052,23 +1322,25 @@ pub(crate) async fn handle_chat_completions(
     let req_start = slot.req_start;
     let audit_headers = state.enterprise.config.audit_headers;
     let no_disk_cache = envelope.no_disk_cache;
+    let legacy_messages = structured_to_chat_inputs(&messages);
     let prompt_tokens_for_quota = {
         let exact = prepared.tokens().len();
         if exact > 0 {
             exact
         } else {
-            model.estimate_chat_prompt_tokens(&messages)
+            model.estimate_chat_prompt_tokens(&legacy_messages)
         }
     };
     let mut extra_sensitive = vec![outbound_json];
     if let Some(pred) = predicted_text {
         extra_sensitive.push(pred.into_bytes());
     }
+    collect_structured_extra_sensitive(&messages, no_disk_cache, &mut extra_sensitive);
     let mut drop_guard = ConfidentialStreamDropGuard::new(
         Arc::clone(&pool),
         no_disk_cache,
         envelope.cache_salt.clone(),
-        messages,
+        legacy_messages,
         extra_sensitive,
     );
 
@@ -1083,6 +1355,7 @@ pub(crate) async fn handle_chat_completions(
         }
         let send_chunk = |delta: ChatChunkDelta,
                           finish_reason: Option<String>,
+                          logprobs: Option<ChatChoiceLogprobs>,
                           usage: Option<UsageStats>|
          -> bool {
             let chunk = ChatCompletionChunk {
@@ -1097,6 +1370,7 @@ pub(crate) async fn handle_chat_completions(
                         index: 0,
                         delta,
                         finish_reason,
+                        logprobs,
                     }]
                 },
                 usage,
@@ -1106,6 +1380,58 @@ pub(crate) async fn handle_chat_completions(
             };
             tx.blocking_send(Ok(Event::default().data(payload))).is_ok()
         };
+        let send_tool_calls_incremental = |calls: Vec<ParsedToolCall>,
+                                           chunk_logprobs: &mut Option<ChatChoiceLogprobs>|
+         -> bool {
+            for tc in calls {
+                let first_lp = chunk_logprobs.take();
+                if !send_chunk(
+                    ChatChunkDelta {
+                        role: None,
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: Some(vec![ChatChunkToolCall {
+                            index: tc.index,
+                            id: Some(tc.id),
+                            kind: Some(tc.kind),
+                            function: ChatChunkToolFunction {
+                                name: Some(tc.function.name),
+                                arguments: String::new(),
+                            },
+                        }]),
+                    },
+                    None,
+                    first_lp,
+                    None,
+                ) {
+                    return false;
+                }
+                for arg_slice in split_utf8_chunks(&tc.function.arguments, 32) {
+                    if !send_chunk(
+                        ChatChunkDelta {
+                            role: None,
+                            content: None,
+                            reasoning_content: None,
+                            tool_calls: Some(vec![ChatChunkToolCall {
+                                index: tc.index,
+                                id: None,
+                                kind: None,
+                                function: ChatChunkToolFunction {
+                                    name: None,
+                                    arguments: arg_slice,
+                                },
+                            }]),
+                        },
+                        None,
+                        None,
+                        None,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
 
         if !send_chunk(
             ChatChunkDelta {
@@ -1114,6 +1440,7 @@ pub(crate) async fn handle_chat_completions(
                 reasoning_content: None,
                 tool_calls: None,
             },
+            None,
             None,
             None,
         ) {
@@ -1132,6 +1459,7 @@ pub(crate) async fn handle_chat_completions(
         let mut emitted_pieces = 0usize;
         let mut streamed_text = String::new();
         let track_stream_tokens = api_key_lease.is_some();
+        let mut lp_cursor = 0usize;
         let cancel_flag = worker_guard.cancel_flag();
         let stop_abort = AtomicBool::new(false);
         let gen_req = GenerateChatRequest {
@@ -1173,30 +1501,45 @@ pub(crate) async fn handle_chat_completions(
                 if !parsed.tool_calls.is_empty() {
                     emitted_tool_calls = true;
                 }
-                if !parsed.content.is_empty()
-                    || !parsed.reasoning_content.is_empty()
-                    || !parsed.tool_calls.is_empty()
-                {
+                let mut chunk_lp = drain_logprobs_since(
+                    logprob_sink.as_ref(),
+                    &mut lp_cursor,
+                    &model.tokenizer,
+                );
+                if !parsed.content.is_empty() || !parsed.reasoning_content.is_empty() {
                     let ok = send_chunk(
                         ChatChunkDelta {
                             role: None,
                             content: (!parsed.content.is_empty()).then_some(parsed.content),
                             reasoning_content: (!parsed.reasoning_content.is_empty())
                                 .then_some(parsed.reasoning_content),
-                            tool_calls: (!parsed.tool_calls.is_empty()).then(|| {
-                                parsed
-                                    .tool_calls
-                                    .into_iter()
-                                    .map(|tc| ChatChunkToolCall {
-                                        index: tc.index,
-                                        id: tc.id,
-                                        kind: tc.kind,
-                                        function: tc.function,
-                                    })
-                                    .collect()
-                            }),
+                            tool_calls: None,
                         },
                         None,
+                        chunk_lp.take(),
+                        None,
+                    );
+                    if !ok {
+                        cancel_flag.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+                if !parsed.tool_calls.is_empty()
+                    && !send_tool_calls_incremental(parsed.tool_calls, &mut chunk_lp)
+                {
+                    cancel_flag.store(true, Ordering::Release);
+                    return;
+                }
+                if let Some(lp) = chunk_lp {
+                    let ok = send_chunk(
+                        ChatChunkDelta {
+                            role: None,
+                            content: None,
+                            reasoning_content: None,
+                            tool_calls: None,
+                        },
+                        None,
+                        Some(lp),
                         None,
                     );
                     if !ok {
@@ -1210,58 +1553,51 @@ pub(crate) async fn handle_chat_completions(
             },
         );
 
-        let mut tail = parser.finish();
-        if let Some(sess) = pii_session.as_ref() {
-            let mut restored_c = content_restorer.push(&tail.content, sess);
-            restored_c.push_str(&content_restorer.finish());
-            tail.content = restored_c;
-            let mut restored_r = reasoning_restorer.push(&tail.reasoning_content, sess);
-            restored_r.push_str(&reasoning_restorer.finish());
-            tail.reasoning_content = restored_r;
-            restore_tool_calls(&mut tail.tool_calls, Some(sess));
-        }
-        if !tail.tool_calls.is_empty() {
-            emitted_tool_calls = true;
-        }
-        if !tail.content.is_empty()
-            || !tail.reasoning_content.is_empty()
-            || !tail.tool_calls.is_empty()
-        {
-            let _ = send_chunk(
-                ChatChunkDelta {
-                    role: None,
-                    content: (!tail.content.is_empty()).then_some(tail.content),
-                    reasoning_content: (!tail.reasoning_content.is_empty())
-                        .then_some(tail.reasoning_content),
-                    tool_calls: (!tail.tool_calls.is_empty()).then(|| {
-                        tail.tool_calls
-                            .into_iter()
-                            .map(|tc| ChatChunkToolCall {
-                                index: tc.index,
-                                id: tc.id,
-                                kind: tc.kind,
-                                function: tc.function,
-                            })
-                            .collect()
-                    }),
-                },
-                None,
-                None,
-            );
-        }
-
         match out {
             Ok(done) => {
+                let mut tail = parser.finish();
+                if let Some(sess) = pii_session.as_ref() {
+                    let mut restored_c = content_restorer.push(&tail.content, sess);
+                    restored_c.push_str(&content_restorer.finish());
+                    tail.content = restored_c;
+                    let mut restored_r = reasoning_restorer.push(&tail.reasoning_content, sess);
+                    restored_r.push_str(&reasoning_restorer.finish());
+                    tail.reasoning_content = restored_r;
+                    restore_tool_calls(&mut tail.tool_calls, Some(sess));
+                }
+                if !tail.tool_calls.is_empty() {
+                    emitted_tool_calls = true;
+                }
+                let mut tail_lp = drain_logprobs_since(
+                    logprob_sink.as_ref(),
+                    &mut lp_cursor,
+                    &model.tokenizer,
+                );
+                if !tail.content.is_empty() || !tail.reasoning_content.is_empty() {
+                    let _ = send_chunk(
+                        ChatChunkDelta {
+                            role: None,
+                            content: (!tail.content.is_empty()).then_some(tail.content),
+                            reasoning_content: (!tail.reasoning_content.is_empty())
+                                .then_some(tail.reasoning_content),
+                            tool_calls: None,
+                        },
+                        None,
+                        tail_lp.take(),
+                        None,
+                    );
+                }
+                if !tail.tool_calls.is_empty() {
+                    let _ = send_tool_calls_incremental(tail.tool_calls, &mut tail_lp);
+                }
                 if let Some(lease) = api_key_lease {
                     lease.record_tokens((done.prompt_tokens + done.completion_tokens) as u64);
                 }
-                let finish_reason = if parser.is_stopped() {
-                    "stop".to_owned()
-                } else if emitted_tool_calls {
-                    "tool_calls".to_owned()
-                } else {
-                    done.finish_reason
-                };
+                let finish_reason = resolve_openai_finish_reason(
+                    emitted_tool_calls,
+                    parser.is_stopped(),
+                    done.finish_reason,
+                );
                 let _ = send_chunk(
                     ChatChunkDelta {
                         role: None,
@@ -1270,6 +1606,7 @@ pub(crate) async fn handle_chat_completions(
                         tool_calls: None,
                     },
                     Some(finish_reason),
+                    tail_lp.take(),
                     None,
                 );
                 if include_usage {
@@ -1280,6 +1617,7 @@ pub(crate) async fn handle_chat_completions(
                             reasoning_content: None,
                             tool_calls: None,
                         },
+                        None,
                         None,
                         Some(UsageStats {
                             prompt_tokens: done.prompt_tokens,
@@ -1324,11 +1662,12 @@ pub(crate) async fn handle_chat_completions(
                     };
                     lease.record_tokens((prompt_tokens_for_quota + completion_tokens) as u64);
                 }
+                let (_, kind, code, _) = classify_infer_error(&err);
                 let err_env = ApiErrorEnvelope {
                     error: ApiErrorBody {
                         message: err.to_string(),
-                        kind: "internal_error".to_owned(),
-                        code: None,
+                        kind: kind.to_owned(),
+                        code: code.map(str::to_owned),
                     },
                 };
                 if let Ok(payload) = serde_json::to_string(&err_env) {
@@ -1383,7 +1722,16 @@ pub(crate) async fn handle_embeddings(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let envelope = extract_submit_envelope(&headers);
+    let use_base64 = match req.encoding_format.as_deref().map(str::trim) {
+        None | Some("float") | Some("") => false,
+        Some("base64") => true,
+        Some(other) => {
+            return error_response(InferError::InvalidRequest(format!(
+                "unsupported encoding_format '{other}' (expected 'float' or 'base64')"
+            )));
+        }
+    };
+    let (envelope, _) = resolve_submit_envelope(&state, &headers, api_key_lease.as_ref(), None, None);
     let mut pii_session = state
         .enterprise
         .config
@@ -1528,10 +1876,19 @@ pub(crate) async fn handle_embeddings(
                 l2_normalize_slice(&mut vec);
             }
             total_tokens += toks;
+            let embedding = if use_base64 {
+                let mut raw = Vec::with_capacity(vec.len() * 4);
+                for v in &vec {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+                EmbeddingVectorDto::Base64(base64::engine::general_purpose::STANDARD.encode(&raw))
+            } else {
+                EmbeddingVectorDto::Float(vec)
+            };
             items.push(EmbeddingItem {
                 object: "embedding",
                 index: idx,
-                embedding: vec,
+                embedding,
             });
         }
         worker_guard.mark_completed();
@@ -1621,7 +1978,7 @@ pub(crate) async fn handle_rerank(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let envelope = extract_submit_envelope(&headers);
+    let (envelope, _) = resolve_submit_envelope(&state, &headers, api_key_lease.as_ref(), None, None);
     let mut pii_session = state
         .enterprise
         .config
@@ -1653,6 +2010,8 @@ pub(crate) async fn handle_rerank(
         .into_iter()
         .map(RerankDocumentInput::into_text)
         .collect();
+    let return_documents = req.return_documents.unwrap_or(false);
+    let original_docs = return_documents.then(|| docs.clone());
     let mut query = req.query;
     if let Some(sess) = pii_session.as_mut() {
         query = sess.redact_text(&query);
@@ -1766,6 +2125,9 @@ pub(crate) async fn handle_rerank(
                 .map(|(idx, relevance_score)| RerankResultItem {
                     index: idx,
                     relevance_score,
+                    document: original_docs.as_ref().and_then(|list| {
+                        list.get(idx).map(|text| RerankDocumentText { text: text.clone() })
+                    }),
                 })
                 .collect();
             results.sort_by(|a, b| b.relevance_score.total_cmp(&a.relevance_score));
@@ -1954,675 +2316,6 @@ pub(crate) async fn handle_unload_model(
     }
 }
 
-#[derive(Debug, Serialize)]
-#[serde(tag = "type")]
-enum ResponsesStreamEvent {
-    #[serde(rename = "response.created")]
-    Created { response: ResponsesApiResponse },
-    #[serde(rename = "response.reasoning_summary_text.delta")]
-    ReasoningDelta { item_id: String, delta: String },
-    #[serde(rename = "response.output_text.delta")]
-    OutputTextDelta {
-        item_id: String,
-        output_index: usize,
-        content_index: usize,
-        delta: String,
-    },
-    #[serde(rename = "response.function_call_arguments.done")]
-    FunctionCallDone {
-        item_id: String,
-        call_id: String,
-        name: String,
-        arguments: String,
-    },
-    #[serde(rename = "response.completed")]
-    Completed { response: ResponsesApiResponse },
-    #[serde(rename = "error")]
-    Error { message: String },
-}
-
-impl ResponsesStreamEvent {
-    const fn event_name(&self) -> &'static str {
-        match self {
-            Self::Created { .. } => "response.created",
-            Self::ReasoningDelta { .. } => "response.reasoning_summary_text.delta",
-            Self::OutputTextDelta { .. } => "response.output_text.delta",
-            Self::FunctionCallDone { .. } => "response.function_call_arguments.done",
-            Self::Completed { .. } => "response.completed",
-            Self::Error { .. } => "error",
-        }
-    }
-}
-
-#[utoipa::path(
-    post,
-    path = "/v1/responses",
-    tag = "inference",
-    security(("bearer_auth" = [])),
-    request_body = ResponsesApiRequest,
-    responses(
-        (status = 200, description = "OpenAI Responses API payload", body = ResponsesApiResponse),
-        (status = 400, description = "Invalid request", body = ApiErrorEnvelope),
-        (status = 401, description = "Unauthorized", body = ApiErrorEnvelope)
-    )
-)]
-pub(crate) async fn handle_responses(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let mut api_key_lease = match authorize_headers(&state, &headers) {
-        Ok(lease) => lease,
-        Err(resp) => return resp,
-    };
-    let req: ResponsesApiRequest = match parse_json_bytes(&body) {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
-    let explicit_thinking = req
-        .reasoning
-        .as_ref()
-        .and_then(|r| r.effort.as_deref())
-        .map(|e| !e.eq_ignore_ascii_case("none"));
-    let format_dto = req
-        .response_format
-        .or_else(|| req.text.and_then(|t| t.format));
-    let grammar_plan = match StructuredGrammarPlan::from_request_with_tool_choice(
-        format_dto.as_ref(),
-        tool_choice_constraint(req.tool_choice.as_ref()),
-        &req.tools,
-        explicit_thinking,
-    ) {
-        Ok(plan) => plan,
-        Err(e) => return error_response(e),
-    };
-    let tools_disabled = req.tool_choice.as_ref().is_some_and(ToolChoice::is_none);
-
-    let mut envelope = extract_submit_envelope(&headers);
-    let mut pii_session = state
-        .enterprise
-        .config
-        .pii_redaction
-        .then(|| state.enterprise.pii.start_session());
-    let outbound_json = if state.enterprise.config.pii_redaction && state.enterprise.spillover.is_enabled() {
-        redact_json_bytes_for_spillover(&body, pii_session.as_mut())
-    } else {
-        body.to_vec()
-    };
-
-    let spec = state.pool.model_spec(&req.model);
-    let mut messages = Vec::new();
-    if let Some(sys) = req.instructions
-        && !sys.trim().is_empty()
-    {
-        messages.push(ChatMessageInput {
-            role: "system".to_owned(),
-            content: sys,
-        });
-    }
-    let media_attachments = match req.input {
-        ResponsesInputDto::Text(text) => {
-            messages.push(ChatMessageInput {
-                role: "user".to_owned(),
-                content: text,
-            });
-            Vec::new()
-        }
-        ResponsesInputDto::Messages(list) => {
-            match collect_messages_and_media(list, spec.as_ref(), &mut messages) {
-                Ok(media) => media,
-                Err(e) => return error_response(e),
-            }
-        }
-    };
-    redact_chat_messages(&mut messages, pii_session.as_mut());
-    mix_media_attachments_salt(&mut envelope, &media_attachments);
-    let stop_sequences = req
-        .stop
-        .map(StopSequencesDto::into_vec)
-        .unwrap_or_default();
-
-    let canonical_body = canonical_json_bytes(&body);
-    let request_hash = ExactCache::hash_parts(&[
-        b"responses",
-        &canonical_body,
-        &[u8::from(state.enterprise.config.pii_redaction)],
-    ]);
-    let model_name = req.model.clone();
-
-    let mut prechecked_cache: Option<(ExactCacheKey, ExactCacheStatus)> = None;
-    if let Some(spec_ref) = spec.as_ref()
-        && matches!(
-            spec_ref.task,
-            ModelTaskKind::Chat | ModelTaskKind::ChatMultimodal
-        )
-        && !req.stream
-        && !envelope.no_disk_cache
-        && state.enterprise.exact_cache.is_enabled()
-        && state.pool.list_states().into_iter().any(|m| {
-            m.model_id == spec_ref.id && m.runtime_status == EngineRuntimeStatus::Sleeping
-        })
-        && req
-            .temperature
-            .unwrap_or(spec_ref.defaults.temperature)
-            .abs()
-            <= f32::EPSILON
-        && let Some(weight_fp) = state.pool.weight_fingerprint(&model_name)
-    {
-        let key = ExactCacheKey {
-            cache_salt: envelope.cache_salt.clone(),
-            model_id: model_name.clone(),
-            weight_fingerprint: weight_fp,
-            request_hash: request_hash.clone(),
-        };
-        let (status, cached_hit) =
-            state
-                .enterprise
-                .exact_cache
-                .get(&key, true, envelope.no_disk_cache);
-        if let Some(hit) = cached_hit {
-            if let Some(lease) = api_key_lease {
-                lease.record_tokens(extract_cached_total_tokens(&hit.body));
-            }
-            return cached_hit_response(&state, hit, envelope.no_disk_cache);
-        }
-        prechecked_cache = Some((key, status));
-    }
-
-    let model = match resolve_causal_with_spillover(
-        &state,
-        &req.model,
-        &envelope,
-        "/v1/responses",
-        &outbound_json,
-        false,
-        &mut pii_session,
-        &mut api_key_lease,
-    )
-    .await
-    {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
-
-    let native_tools = if tools_disabled || req.tools.is_empty() {
-        Vec::new()
-    } else if model.tokenizer.supports_native_tools() {
-        req.tools
-    } else {
-        inject_openai_tools_into_messages(&req.tools, &mut messages);
-        Vec::new()
-    };
-
-    let params = resolve_sampling_params(
-        SamplingOverrides {
-            max_tokens: req.max_output_tokens,
-            default_max_tokens: 512,
-            temperature: req.temperature,
-            top_p: req.top_p,
-            top_k: req.top_k,
-            min_p: req.min_p,
-            repetition_penalty: req.repetition_penalty,
-            frequency_penalty: req.frequency_penalty,
-            seed: req.seed,
-        },
-        spec.as_ref(),
-        &model,
-    );
-
-    let cache_eligible = !req.stream && params.temperature.abs() <= f32::EPSILON;
-    let (cache_key, cache_status) = if let Some((key, status)) = prechecked_cache {
-        (key, status)
-    } else {
-        let weight_fp = model.weight_fingerprint().to_owned();
-        let key = ExactCacheKey {
-            cache_salt: envelope.cache_salt.clone(),
-            model_id: model_name.clone(),
-            weight_fingerprint: weight_fp,
-            request_hash,
-        };
-        let (status, cached_hit) =
-            state
-                .enterprise
-                .exact_cache
-                .get(&key, cache_eligible, envelope.no_disk_cache);
-        if let Some(hit) = cached_hit {
-            if let Some(lease) = api_key_lease {
-                lease.record_tokens(extract_cached_total_tokens(&hit.body));
-            }
-            return cached_hit_response(&state, hit, envelope.no_disk_cache);
-        }
-        (key, status)
-    };
-
-    let prepared = match model.prepare_chat(
-        &messages, !media_attachments.is_empty(), grammar_plan.as_ref(), Some(&native_tools), explicit_thinking,
-    ) {
-        Ok(prompt) if headers.get("x-prism-cache-salt")
-            .and_then(|value| value.to_str().ok()).is_some_and(|s| !s.trim().is_empty()) => prompt,
-        Ok(prompt) => prompt.request_local(),
-        Err(err) => return error_response(err),
-    };
-    let slot = match acquire_infer_slot_with_spillover(
-        &state,
-        &headers,
-        &model_name,
-        Some((&model, &prepared, params.max_tokens)),
-        &envelope,
-        "/v1/responses",
-        &outbound_json,
-        false,
-        &mut pii_session,
-        &mut api_key_lease,
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-
-    let (created_at, resp_id) = next_scoped_id("resp", '-');
-    let (_, msg_id) = next_scoped_id("msg", '-');
-    let pool = Arc::clone(&state.pool);
-    let audit_headers = state.enterprise.config.audit_headers;
-    let no_disk_cache = envelope.no_disk_cache;
-
-    if req.stream {
-        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
-        let (http_guard, worker_guard) =
-            state
-                .request_tracker
-                .begin_request(slot.shm_lease, slot.cancel, slot.permit);
-        let vegas = Arc::clone(&state.enterprise.vegas);
-        let vegas_lease = slot.vegas_lease;
-        let lane = slot.lane;
-        let req_start = slot.req_start;
-        let prompt_tokens_for_quota = {
-            let exact = prepared.tokens().len();
-            if exact > 0 {
-                exact
-            } else {
-                model.estimate_chat_prompt_tokens(&messages)
-            }
-        };
-        let mut drop_guard = ConfidentialStreamDropGuard::new(
-            Arc::clone(&pool),
-            no_disk_cache,
-            envelope.cache_salt.clone(),
-            messages,
-            vec![outbound_json],
-        );
-
-        tokio::task::spawn_blocking(move || {
-            let _vegas_lease = vegas_lease;
-            if worker_guard.is_cancelled() {
-                if let Some(lease) = api_key_lease {
-                    lease.record_tokens(prompt_tokens_for_quota as u64);
-                }
-                worker_guard.mark_aborted();
-                return;
-            }
-            let send_ev = |ev: &ResponsesStreamEvent| -> bool {
-                let Ok(payload) = serde_json::to_string(ev) else {
-                    return false;
-                };
-                tx.blocking_send(Ok(Event::default().event(ev.event_name()).data(payload)))
-                    .is_ok()
-            };
-            let initial = ResponsesApiResponse {
-                id: resp_id.clone(),
-                object: "response",
-                created_at,
-                status: "in_progress",
-                model: model_name.clone(),
-                output: Vec::new(),
-                output_text: String::new(),
-                usage: ResponsesUsageStats {
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    total_tokens: 0,
-                },
-            };
-            if !send_ev(&ResponsesStreamEvent::Created { response: initial }) {
-                if let Some(lease) = api_key_lease {
-                    lease.record_tokens(prompt_tokens_for_quota as u64);
-                }
-                worker_guard.mark_aborted();
-                return;
-            }
-
-            let mut parser = prepared.parser(stop_sequences);
-            let mut content_restorer = RedactStreamRestorer::new();
-            let mut reasoning_restorer = RedactStreamRestorer::new();
-            let mut full_reasoning = String::new();
-            let mut full_content = String::new();
-            let mut all_tools = Vec::new();
-            let mut ttft_recorded = false;
-            let mut emitted_pieces = 0usize;
-            let mut streamed_text = String::new();
-            let track_stream_tokens = api_key_lease.is_some();
-            let reasoning_item_id = next_scoped_id("rs", '_').1;
-            let cancel_flag = worker_guard.cancel_flag();
-            let stop_abort = AtomicBool::new(false);
-            let gen_req = GenerateChatRequest {
-                messages: &drop_guard.messages,
-                media: &media_attachments,
-                params: &params,
-                envelope: &envelope,
-                cancel: cancel_flag,
-            };
-
-            let out = model.generate_prepared_chat(
-                &gen_req,
-                grammar_plan.as_ref(),
-                prepared.with_progress(worker_guard.progress()),
-                Some(&stop_abort),
-                pool.radix(),
-                |piece| {
-                    if !ttft_recorded {
-                        ttft_recorded = true;
-                        vegas.observe_ttft_ms(lane, req_start.elapsed().as_secs_f64() * 1000.0);
-                    }
-                    if !piece.is_empty() {
-                        emitted_pieces = emitted_pieces.saturating_add(1);
-                        if track_stream_tokens {
-                            streamed_text.push_str(piece);
-                        }
-                    }
-                    let mut delta = parser.push(piece);
-                    if let Some(sess) = pii_session.as_ref() {
-                        if !delta.reasoning_content.is_empty() {
-                            delta.reasoning_content =
-                                reasoning_restorer.push(&delta.reasoning_content, sess);
-                        }
-                        if !delta.content.is_empty() {
-                            delta.content = content_restorer.push(&delta.content, sess);
-                        }
-                        restore_tool_calls(&mut delta.tool_calls, Some(sess));
-                    }
-                    if !delta.reasoning_content.is_empty() {
-                        full_reasoning.push_str(&delta.reasoning_content);
-                        if !send_ev(&ResponsesStreamEvent::ReasoningDelta {
-                            item_id: reasoning_item_id.clone(),
-                            delta: delta.reasoning_content,
-                        }) {
-                            cancel_flag.store(true, Ordering::Release);
-                            return;
-                        }
-                    }
-                    if !delta.content.is_empty() {
-                        full_content.push_str(&delta.content);
-                        if !send_ev(&ResponsesStreamEvent::OutputTextDelta {
-                            item_id: msg_id.clone(),
-                            output_index: usize::from(!full_reasoning.is_empty()),
-                            content_index: 0,
-                            delta: delta.content,
-                        }) {
-                            cancel_flag.store(true, Ordering::Release);
-                            return;
-                        }
-                    }
-                    for tc in delta.tool_calls {
-                        let ok = send_ev(&ResponsesStreamEvent::FunctionCallDone {
-                            item_id: next_scoped_id("fc", '_').1,
-                            call_id: tc.id.clone(),
-                            name: tc.function.name.clone(),
-                            arguments: tc.function.arguments.clone(),
-                        });
-                        all_tools.push(tc);
-                        if !ok {
-                            cancel_flag.store(true, Ordering::Release);
-                            return;
-                        }
-                    }
-                    if delta.hit_stop {
-                        stop_abort.store(true, Ordering::Release);
-                    }
-                },
-            );
-            let mut tail = parser.finish();
-            if let Some(sess) = pii_session.as_ref() {
-                let mut r_tail = reasoning_restorer.push(&tail.reasoning_content, sess);
-                r_tail.push_str(&reasoning_restorer.finish());
-                tail.reasoning_content = r_tail;
-                let mut c_tail = content_restorer.push(&tail.content, sess);
-                c_tail.push_str(&content_restorer.finish());
-                tail.content = c_tail;
-                restore_tool_calls(&mut tail.tool_calls, Some(sess));
-            }
-            if !tail.reasoning_content.is_empty() {
-                full_reasoning.push_str(&tail.reasoning_content);
-                let _ = send_ev(&ResponsesStreamEvent::ReasoningDelta {
-                    item_id: reasoning_item_id,
-                    delta: tail.reasoning_content,
-                });
-            }
-            if !tail.content.is_empty() {
-                full_content.push_str(&tail.content);
-                let _ = send_ev(&ResponsesStreamEvent::OutputTextDelta {
-                    item_id: msg_id.clone(),
-                    output_index: usize::from(!full_reasoning.is_empty()),
-                    content_index: 0,
-                    delta: tail.content,
-                });
-            }
-            for tc in tail.tool_calls {
-                let _ = send_ev(&ResponsesStreamEvent::FunctionCallDone {
-                    item_id: next_scoped_id("fc", '_').1,
-                    call_id: tc.id.clone(),
-                    name: tc.function.name.clone(),
-                    arguments: tc.function.arguments.clone(),
-                });
-                all_tools.push(tc);
-            }
-
-            match out {
-                Ok(done) => {
-                    if let Some(lease) = api_key_lease {
-                        lease.record_tokens((done.prompt_tokens + done.completion_tokens) as u64);
-                    }
-                    let output = build_responses_output_items(
-                        &msg_id,
-                        &full_reasoning,
-                        &full_content,
-                        all_tools,
-                    );
-                    let completed = ResponsesApiResponse {
-                        id: resp_id,
-                        object: "response",
-                        created_at,
-                        status: "completed",
-                        model: model_name,
-                        output,
-                        output_text: full_content.clone(),
-                        usage: ResponsesUsageStats {
-                            input_tokens: done.prompt_tokens,
-                            output_tokens: done.completion_tokens,
-                            total_tokens: done.prompt_tokens + done.completion_tokens,
-                        },
-                    };
-                    let _ = send_ev(&ResponsesStreamEvent::Completed {
-                        response: completed,
-                    });
-                    worker_guard.mark_completed();
-                }
-                Err(InferError::Cancelled) => {
-                    if let Some(lease) = api_key_lease {
-                        let completion_tokens = if streamed_text.is_empty() {
-                            emitted_pieces
-                        } else {
-                            model
-                                .tokenizer
-                                .encode(&streamed_text, false)
-                                .len()
-                                .max(usize::from(emitted_pieces > 0))
-                        };
-                        lease.record_tokens((prompt_tokens_for_quota + completion_tokens) as u64);
-                    }
-                    worker_guard.mark_aborted();
-                }
-                Err(err) => {
-                    if (ttft_recorded || emitted_pieces > 0)
-                        && let Some(lease) = api_key_lease
-                    {
-                        let completion_tokens = if streamed_text.is_empty() {
-                            emitted_pieces
-                        } else {
-                            model
-                                .tokenizer
-                                .encode(&streamed_text, false)
-                                .len()
-                                .max(usize::from(emitted_pieces > 0))
-                        };
-                        lease.record_tokens((prompt_tokens_for_quota + completion_tokens) as u64);
-                    }
-                    let _ = send_ev(&ResponsesStreamEvent::Error {
-                        message: err.to_string(),
-                    });
-                    worker_guard.mark_aborted();
-                }
-            }
-            drop_guard.push_sensitive_text(streamed_text);
-            drop_guard.push_sensitive_text(full_reasoning);
-            drop_guard.push_sensitive_text(full_content);
-            drop(drop_guard);
-        });
-
-        let stream = CancellableSseStream {
-            inner: ReceiverStream::new(rx),
-            http_guard,
-        };
-        let mut resp = Sse::new(stream)
-            .keep_alive(KeepAlive::default())
-            .into_response();
-        attach_streaming_inference_headers(
-            &mut resp,
-            audit_headers,
-            no_disk_cache,
-            ExactCacheStatus::Bypass,
-        );
-        return resp;
-    }
-
-    let (mut http_guard, worker_guard) =
-        state
-            .request_tracker
-            .begin_request(slot.shm_lease, slot.cancel, slot.permit);
-    let vegas = Arc::clone(&state.enterprise.vegas);
-    let vegas_lease = slot.vegas_lease;
-    let lane = slot.lane;
-    let req_start = slot.req_start;
-    let res = tokio::task::spawn_blocking(move || {
-        let _vegas_lease = vegas_lease;
-        if worker_guard.is_cancelled() {
-            worker_guard.mark_aborted();
-            return Err(InferError::Cancelled);
-        }
-        let mut parser = prepared.parser(stop_sequences);
-        let mut reasoning = String::new();
-        let mut content = String::new();
-        let mut tool_calls = Vec::new();
-        let mut ttft_recorded = false;
-        let cancel_flag = worker_guard.cancel_flag();
-        let stop_abort = AtomicBool::new(false);
-        let gen_req = GenerateChatRequest {
-            messages: &messages,
-            media: &media_attachments,
-            params: &params,
-            envelope: &envelope,
-            cancel: cancel_flag,
-        };
-
-        let out = match model.generate_prepared_chat(
-            &gen_req,
-            grammar_plan.as_ref(),
-            prepared.with_progress(worker_guard.progress()),
-            Some(&stop_abort),
-            pool.radix(),
-            |piece| {
-                if !ttft_recorded {
-                    ttft_recorded = true;
-                    vegas.observe_ttft_ms(lane, req_start.elapsed().as_secs_f64() * 1000.0);
-                }
-                let delta = parser.push(piece);
-                reasoning.push_str(&delta.reasoning_content);
-                content.push_str(&delta.content);
-                tool_calls.extend(delta.tool_calls);
-                if delta.hit_stop {
-                    stop_abort.store(true, Ordering::Release);
-                }
-            },
-        ) {
-            Ok(o) => o,
-            Err(e) => {
-                worker_guard.mark_aborted();
-                return Err(e);
-            }
-        };
-        if !ttft_recorded {
-            vegas.observe_ttft_ms(lane, req_start.elapsed().as_secs_f64() * 1000.0);
-        }
-        let tail = parser.finish();
-        reasoning.push_str(&tail.reasoning_content);
-        content.push_str(&tail.content);
-        tool_calls.extend(tail.tool_calls);
-        if let Some(sess) = pii_session.as_ref() {
-            reasoning = sess.restore_text(&reasoning);
-            content = sess.restore_text(&content);
-            restore_tool_calls(&mut tool_calls, Some(sess));
-        }
-        worker_guard.mark_completed();
-        Ok::<_, InferError>((out, reasoning, content, tool_calls))
-    })
-    .await;
-
-    http_guard.mark_finished();
-    match res {
-        Ok(Ok((out, reasoning, content, tool_calls))) => {
-            let total_tokens = out.prompt_tokens + out.completion_tokens;
-            if let Some(lease) = api_key_lease {
-                lease.record_tokens(total_tokens as u64);
-            }
-            let disk_write_bytes = if no_disk_cache {
-                0
-            } else {
-                out.disk_write_bytes
-            };
-            let output = build_responses_output_items(&msg_id, &reasoning, &content, tool_calls);
-            let dto = ResponsesApiResponse {
-                id: resp_id,
-                object: "response",
-                created_at,
-                status: "completed",
-                model: model_name,
-                output,
-                output_text: content,
-                usage: ResponsesUsageStats {
-                    input_tokens: out.prompt_tokens,
-                    output_tokens: out.completion_tokens,
-                    total_tokens,
-                },
-            };
-            let Ok(bytes) = serde_json::to_vec(&dto) else {
-                return error_response(InferError::InvalidRequest(
-                    "failed to serialize responses payload".to_owned(),
-                ));
-            };
-            finish_json_response(
-                &state,
-                bytes,
-                Some(cache_key),
-                cache_eligible,
-                cache_status,
-                no_disk_cache,
-                disk_write_bytes,
-            )
-        }
-        Ok(Err(e)) => error_response(e),
-        Err(e) => error_response(InferError::InvalidRequest(format!("worker join error: {e}"))),
-    }
-}
-
 #[utoipa::path(
     get,
     path = "/admin/v1/models/{model_id}/residency",
@@ -2705,13 +2398,17 @@ mod tests;
 mod audit_tests;
 
 #[cfg(test)]
+#[path = "gateway_p1_tests.rs"]
+mod gateway_p1_tests;
+
+#[cfg(test)]
 mod mm_tests {
     use super::*;
     use axum::http::HeaderValue;
     use crate::adapter::http::build_router;
     use crate::domain::ChatContentDto;
     use crate::infra::enterprise::EnterpriseRuntime;
-    use prism_engine::frontend::{ParsedToolCall, ParsedToolFunction};
+    use prism_engine::frontend::ParsedToolCall;
     use prism_engine::policy::pii::PiiRedactor;
     use prism_engine::policy::validate_request_media_limit;
     use prism_engine::runtime::pool::ModelPool;
@@ -2855,15 +2552,16 @@ mod mm_tests {
                     reasoning_content: None,
                     tool_calls: Some(vec![ChatChunkToolCall {
                         index: 2,
-                        id: "call_3".to_owned(),
-                        kind: "function",
-                        function: ParsedToolFunction {
-                            name: "fn_x".to_owned(),
+                        id: Some("call_3".to_owned()),
+                        kind: Some("function"),
+                        function: ChatChunkToolFunction {
+                            name: Some("fn_x".to_owned()),
                             arguments: "{}".to_owned(),
                         },
                     }]),
                 },
                 finish_reason: None,
+                logprobs: None,
             }],
             usage: None,
         };
@@ -3122,4 +2820,88 @@ mod mm_tests {
         server.abort();
         Ok(())
     }
+
+    #[tokio::test]
+    async fn v1_models_exposes_task_field_for_all_model_task_kinds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use prism_hal::HalDevice;
+        use prism_protocol::{
+            AccelBackend, HardwareConfig, KvCacheDtype, ModelSpec, ModelTaskKind,
+            QuantizationMode, ResidencyMode,
+        };
+        use tower::ServiceExt;
+
+        let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+        let pool = Arc::new(ModelPool::new(dev, HardwareConfig::default()));
+        for (id, task) in [
+            ("m-chat", ModelTaskKind::Chat),
+            ("m-mm", ModelTaskKind::ChatMultimodal),
+            ("m-emb", ModelTaskKind::Embedding),
+            ("m-rerank", ModelTaskKind::Rerank),
+        ] {
+            let st = pool.load_model(
+                ModelSpec {
+                    id: id.to_owned(),
+                    aliases: Vec::new(),
+                    path: format!("/nonexistent/{id}"),
+                    task,
+                    quantization: QuantizationMode::Float,
+                    kv_cache_dtype: KvCacheDtype::Fp16,
+                    residency: ResidencyMode::OnDemand,
+                    max_context_len: 128,
+                    sla_min_kv_tokens: 128,
+                    sla_target_tpot_ms: 50,
+                    hard_fuse_tpot_ms: 500,
+                    mtp_steps: "auto".to_owned(),
+                    default_dimensions: None,
+                    idle_unload_secs: None,
+                    mm_max_images_per_req: None,
+                    mm_max_pixels: None,
+                    defaults: Default::default(),
+                },
+                None,
+            );
+            assert_eq!(st.model_id, id);
+        }
+
+        let state = AppState::new(pool, 2, 8, 2_000);
+        let app = crate::adapter::http::build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await?;
+        let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let data = json
+            .get("data")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("missing data array in /v1/models")?;
+        let mut tasks = std::collections::BTreeMap::new();
+        for item in data {
+            let id = item
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("missing id")?;
+            let task = item
+                .get("task")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("missing task")?;
+            tasks.insert(id.to_owned(), task.to_owned());
+        }
+        assert_eq!(tasks.get("m-chat").map(String::as_str), Some("chat"));
+        assert_eq!(
+            tasks.get("m-mm").map(String::as_str),
+            Some("chat_multimodal")
+        );
+        assert_eq!(tasks.get("m-emb").map(String::as_str), Some("embedding"));
+        assert_eq!(tasks.get("m-rerank").map(String::as_str), Some("rerank"));
+        Ok(())
+    }
+
 }

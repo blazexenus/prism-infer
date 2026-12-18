@@ -6,7 +6,8 @@ use prism_protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    ConcurrencySnapshot, DeviceHealthRecord, HealthzCapabilities, TelemetrySummaryDto,
+    ConcurrencySnapshot, DeviceHealthRecord, HealthzCapabilities, ResponseFormatSchemaDto,
+    TelemetrySummaryDto,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -16,9 +17,95 @@ pub struct ClientEnvelopeHeaders {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ClientImageUrl {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClientInputAudio {
+    pub data: String,
+    pub format: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClientContentPart {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<ClientImageUrl>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_audio: Option<ClientInputAudio>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum ClientMessageContent {
+    Text(String),
+    Parts(Vec<ClientContentPart>),
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ClientChatMessage {
     pub role: String,
     pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RichClientChatMessage {
+    pub role: String,
+    pub content: ClientMessageContent,
+}
+
+impl RichClientChatMessage {
+    #[must_use]
+    pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: ClientMessageContent::Text(content.into()),
+        }
+    }
+
+    #[must_use]
+    pub fn parts(role: impl Into<String>, parts: Vec<ClientContentPart>) -> Self {
+        Self {
+            role: role.into(),
+            content: ClientMessageContent::Parts(parts),
+        }
+    }
+
+    #[must_use]
+    pub fn text_for_in_process(&self) -> String {
+        match &self.content {
+            ClientMessageContent::Text(s) => s.clone(),
+            ClientMessageContent::Parts(parts) => {
+                let mut segs = Vec::with_capacity(parts.len());
+                for p in parts {
+                    if p.kind == "image_url" || p.image_url.is_some() {
+                        segs.push("<|image_pad|>".to_owned());
+                    } else if p.kind == "input_audio" || p.input_audio.is_some() {
+                        segs.push("<|audio_pad|>".to_owned());
+                    } else if let Some(t) = &p.text {
+                        segs.push(t.clone());
+                    }
+                }
+                segs.join("\n")
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn display_text(&self) -> String {
+        match &self.content {
+            ClientMessageContent::Text(s) => s.clone(),
+            ClientMessageContent::Parts(parts) => parts
+                .iter()
+                .filter_map(|p| p.text.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,6 +134,33 @@ pub struct ChatClientRequest {
     pub seed: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<ClientStreamOptions>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RichChatClientRequest {
+    pub model: String,
+    pub messages: Vec<RichClientChatMessage>,
+    pub stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repetition_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormatSchemaDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<ClientStreamOptions>,
 }

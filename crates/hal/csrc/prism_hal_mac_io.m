@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "prism_async_storage.h"
+#include "prism_io_cancel_table.h"
 
 @interface PrismMacOpenFile : NSObject
 @property (nonatomic, assign) int fd;
@@ -53,11 +54,15 @@ static NSMutableArray<PrismMacArena*>* g_arenas = nil;
 static uint64_t g_next_file_handle = 1;
 static uint64_t g_next_arena_handle = 1;
 
+static PrismIoCancelTable g_mac_cancel_table = PRISM_IO_CANCEL_TABLE_INIT;
+
 static pthread_once_t g_mtl_io_once = PTHREAD_ONCE_INIT;
 static id<MTLDevice> g_mtl_io_device = nil;
 static id g_mtl_io_queue_high = nil;
 static id g_mtl_io_queue_normal = nil;
 static id g_mtl_io_queue_low = nil;
+
+#define PRISM_MAC_CQ_OVERFLOW_CAP 1024u
 
 static pthread_mutex_t g_cq_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cq_cond = PTHREAD_COND_INITIALIZER;
@@ -65,6 +70,10 @@ static PrismDirectReadCompletion* g_cq_ring = NULL;
 static uint32_t g_cq_cap = 0;
 static uint32_t g_cq_head = 0;
 static uint32_t g_cq_count = 0;
+static uint32_t g_cq_inflight_reserved = 0;
+static PrismDirectReadCompletion g_cq_overflow[PRISM_MAC_CQ_OVERFLOW_CAP];
+static uint32_t g_cq_overflow_head = 0;
+static uint32_t g_cq_overflow_count = 0;
 
 static void init_metal_io_once(void) {
     @autoreleasepool {
@@ -144,61 +153,92 @@ static void ensure_mac_tables_locked(void) {
     }
 }
 
-static int push_completion(uint64_t user_tag, uint64_t bytes_read, int32_t status) {
-    pthread_mutex_lock(&g_cq_mutex);
-    if (g_cq_count == g_cq_cap) {
-        uint32_t new_cap = (g_cq_cap == 0) ? 256u : (g_cq_cap * 2u);
-        PrismDirectReadCompletion* new_ring =
-            (PrismDirectReadCompletion*)calloc(new_cap, sizeof(PrismDirectReadCompletion));
-        if (new_ring == NULL) {
-            pthread_mutex_unlock(&g_cq_mutex);
-            return PRISM_STORAGE_ERR_NOMEM;
-        }
-        for (uint32_t i = 0; i < g_cq_count; ++i) {
-            uint32_t idx = (g_cq_head + i) % g_cq_cap;
-            new_ring[i] = g_cq_ring[idx];
-        }
-        free(g_cq_ring);
-        g_cq_ring = new_ring;
-        g_cq_cap = new_cap;
-        g_cq_head = 0;
+static int ensure_mac_cq_capacity_locked(uint32_t min_cap) {
+    if (min_cap <= g_cq_cap) {
+        return PRISM_STORAGE_OK;
     }
-    uint32_t tail = (g_cq_head + g_cq_count) % g_cq_cap;
-    g_cq_ring[tail].user_tag = user_tag;
-    g_cq_ring[tail].bytes_read = bytes_read;
-    g_cq_ring[tail].status = status;
-    g_cq_ring[tail].reserved = 0;
-    g_cq_count += 1;
-    pthread_cond_broadcast(&g_cq_cond);
+    uint32_t new_cap = (g_cq_cap == 0u) ? 256u : g_cq_cap;
+    while (new_cap < min_cap) {
+        if (new_cap > (UINT32_MAX / 2u)) {
+            new_cap = min_cap;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    PrismDirectReadCompletion* new_ring =
+        (PrismDirectReadCompletion*)calloc(new_cap, sizeof(PrismDirectReadCompletion));
+    if (new_ring == NULL && new_cap > min_cap) {
+        new_cap = min_cap;
+        new_ring =
+            (PrismDirectReadCompletion*)calloc(new_cap, sizeof(PrismDirectReadCompletion));
+    }
+    if (new_ring == NULL) {
+        return PRISM_STORAGE_ERR_NOMEM;
+    }
+    for (uint32_t i = 0; i < g_cq_count; ++i) {
+        uint32_t idx = (g_cq_head + i) % g_cq_cap;
+        new_ring[i] = g_cq_ring[idx];
+    }
+    free(g_cq_ring);
+    g_cq_ring = new_ring;
+    g_cq_cap = new_cap;
+    g_cq_head = 0u;
+    return PRISM_STORAGE_OK;
+}
+
+static int reserve_mac_cq_slots(uint32_t count) {
+    pthread_mutex_lock(&g_cq_mutex);
+    uint64_t needed64 =
+        (uint64_t)g_cq_count + (uint64_t)g_cq_inflight_reserved + (uint64_t)count;
+    if (needed64 > (uint64_t)UINT32_MAX ||
+        ensure_mac_cq_capacity_locked((uint32_t)needed64) != PRISM_STORAGE_OK) {
+        pthread_mutex_unlock(&g_cq_mutex);
+        return PRISM_STORAGE_ERR_NOMEM;
+    }
+    g_cq_inflight_reserved += count;
     pthread_mutex_unlock(&g_cq_mutex);
     return PRISM_STORAGE_OK;
 }
 
-static int pread_exact_nocache(
-    int fd,
-    void* dst_ptr,
-    uint64_t byte_len,
-    uint64_t file_offset,
-    uint64_t* out_bytes_read
-) {
-    uint8_t* dst = (uint8_t*)dst_ptr;
-    uint64_t total = 0;
-    while (total < byte_len) {
-        size_t chunk = (size_t)(byte_len - total);
-        ssize_t n = pread(fd, dst + total, chunk, (off_t)(file_offset + total));
-        if (n > 0) {
-            total += (uint64_t)n;
-        } else if (n == 0) {
-            break;
-        } else if (errno == EINTR) {
-            continue;
-        } else {
-            *out_bytes_read = total;
-            return PRISM_STORAGE_ERR_IO;
+static int push_completion(uint64_t user_tag, uint64_t bytes_read, int32_t status) {
+    pthread_mutex_lock(&g_cq_mutex);
+    if (g_cq_inflight_reserved > 0u) {
+        g_cq_inflight_reserved -= 1u;
+    }
+    if (g_cq_count == g_cq_cap) {
+        uint32_t try_cap = (g_cq_cap == 0u)
+            ? 256u
+            : ((g_cq_cap <= (UINT32_MAX / 2u)) ? (g_cq_cap * 2u) : (g_cq_cap + 1u));
+        if (ensure_mac_cq_capacity_locked(try_cap) != PRISM_STORAGE_OK) {
+            (void)ensure_mac_cq_capacity_locked(g_cq_cap + 1u);
         }
     }
-    *out_bytes_read = total;
-    return PRISM_STORAGE_OK;
+    int rc = PRISM_STORAGE_OK;
+    if (g_cq_count < g_cq_cap) {
+        uint32_t tail = (g_cq_head + g_cq_count) % g_cq_cap;
+        g_cq_ring[tail].user_tag = user_tag;
+        g_cq_ring[tail].bytes_read = bytes_read;
+        g_cq_ring[tail].status = status;
+        g_cq_ring[tail].reserved = 0u;
+        g_cq_count += 1u;
+    } else if (g_cq_overflow_count < PRISM_MAC_CQ_OVERFLOW_CAP) {
+        uint32_t otail = (g_cq_overflow_head + g_cq_overflow_count) % PRISM_MAC_CQ_OVERFLOW_CAP;
+        g_cq_overflow[otail].user_tag = user_tag;
+        g_cq_overflow[otail].bytes_read = bytes_read;
+        g_cq_overflow[otail].status = status;
+        g_cq_overflow[otail].reserved = 0u;
+        g_cq_overflow_count += 1u;
+    } else {
+        rc = PRISM_STORAGE_ERR_NOMEM;
+    }
+    pthread_cond_broadcast(&g_cq_cond);
+    pthread_mutex_unlock(&g_cq_mutex);
+    return rc;
+}
+
+static void mac_emit_completion(uint64_t user_tag, uint64_t bytes_read, int32_t status, void* ctx) {
+    (void)ctx;
+    push_completion(user_tag, bytes_read, status);
 }
 
 static int is_aligned_storage_ptr(const void* ptr) {
@@ -384,6 +424,10 @@ static int mac_submit_batch_read(const PrismDirectReadReq* reqs, uint32_t count)
     }
     pthread_mutex_unlock(&g_mac_state_mutex);
 
+    if (reserve_mac_cq_slots(count) != PRISM_STORAGE_OK) {
+        return PRISM_STORAGE_ERR_NOMEM;
+    }
+
     for (uint32_t tier = PRISM_IO_PRIO_DUE_PARKED; tier <= PRISM_IO_PRIO_READ_AHEAD; ++tier) {
         for (uint32_t i = 0; i < count; ++i) {
             if (reqs[i].priority != tier) {
@@ -429,15 +473,58 @@ static int mac_submit_batch_read(const PrismDirectReadReq* reqs, uint32_t count)
                                 sourceHandleOffset:(NSUInteger)offset];
                             }
                             dispatch_queue_t fallback_q = select_gcd_io_queue(tier);
+                            PrismIoCancelEntry* req =
+                                prism_io_cancel_register(&g_mac_cancel_table, user_tag, 1u, NULL);
+                            if (req == NULL) {
+                                push_completion(user_tag, 0u, PRISM_STORAGE_ERR_NOMEM);
+                                continue;
+                            }
+                            if (prism_io_cancel_is_requested(req)) {
+                                prism_io_cancel_finish(
+                                    &g_mac_cancel_table, req, 0u, PRISM_STORAGE_ERR_CANCELLED,
+                                    mac_emit_completion, NULL);
+                                prism_io_cancel_release(req);
+                                continue;
+                            }
                             [cmd_buf addCompletedHandler:^(id<MTLIOCommandBuffer> completed) {
+                                if (prism_io_cancel_is_requested(req)) {
+                                    prism_io_cancel_finish(
+                                        &g_mac_cancel_table, req, 0u, PRISM_STORAGE_ERR_CANCELLED,
+                                        mac_emit_completion, NULL);
+                                    prism_io_cancel_release(req);
+                                    return;
+                                }
                                 if (completed.status == MTLIOStatusComplete) {
-                                    push_completion(user_tag, byte_len, PRISM_STORAGE_OK);
+                                    prism_io_cancel_finish(
+                                        &g_mac_cancel_table, req, byte_len, PRISM_STORAGE_OK,
+                                        mac_emit_completion, NULL);
+                                    prism_io_cancel_release(req);
                                 } else {
+                                    if (!prism_io_cancel_transition_to_worker(
+                                            &g_mac_cancel_table, req)) {
+                                        prism_io_cancel_finish(
+                                            &g_mac_cancel_table, req, 0u,
+                                            PRISM_STORAGE_ERR_CANCELLED,
+                                            mac_emit_completion, NULL);
+                                        prism_io_cancel_release(req);
+                                        return;
+                                    }
                                     dispatch_async(fallback_q, ^{
+                                        if (!prism_io_cancel_try_start(req)) {
+                                            prism_io_cancel_finish(
+                                                &g_mac_cancel_table, req, 0u,
+                                                PRISM_STORAGE_ERR_CANCELLED,
+                                                mac_emit_completion, NULL);
+                                            prism_io_cancel_release(req);
+                                            return;
+                                        }
                                         uint64_t actual = 0;
-                                        int rc = pread_exact_nocache(
-                                            entry.fd, dst_ptr, byte_len, offset, &actual);
-                                        push_completion(user_tag, actual, rc);
+                                        int rc = prism_io_pread_exact_cancellable(
+                                            entry.fd, dst_ptr, byte_len, offset, req, &actual);
+                                        prism_io_cancel_finish(
+                                            &g_mac_cancel_table, req, actual, rc,
+                                            mac_emit_completion, NULL);
+                                        prism_io_cancel_release(req);
                                     });
                                 }
                             }];
@@ -449,10 +536,26 @@ static int mac_submit_batch_read(const PrismDirectReadReq* reqs, uint32_t count)
             }
 
             dispatch_queue_t q = select_gcd_io_queue(tier);
+            PrismIoCancelEntry* req =
+                prism_io_cancel_register(&g_mac_cancel_table, user_tag, 0u, NULL);
+            if (req == NULL) {
+                push_completion(user_tag, 0u, PRISM_STORAGE_ERR_NOMEM);
+                continue;
+            }
             dispatch_async(q, ^{
+                if (!prism_io_cancel_try_start(req)) {
+                    prism_io_cancel_finish(
+                        &g_mac_cancel_table, req, 0u, PRISM_STORAGE_ERR_CANCELLED,
+                        mac_emit_completion, NULL);
+                    prism_io_cancel_release(req);
+                    return;
+                }
                 uint64_t actual = 0;
-                int rc = pread_exact_nocache(entry.fd, dst_ptr, byte_len, offset, &actual);
-                push_completion(user_tag, actual, rc);
+                int rc = prism_io_pread_exact_cancellable(
+                    entry.fd, dst_ptr, byte_len, offset, req, &actual);
+                prism_io_cancel_finish(
+                    &g_mac_cancel_table, req, actual, rc, mac_emit_completion, NULL);
+                prism_io_cancel_release(req);
             });
         }
     }
@@ -484,7 +587,7 @@ static int mac_poll_completions(
     }
 
     pthread_mutex_lock(&g_cq_mutex);
-    while (g_cq_count < target_wait) {
+    while ((g_cq_count + g_cq_overflow_count) < target_wait) {
         if (timeout_ms == 0) {
             break;
         }
@@ -516,6 +619,17 @@ static int mac_poll_completions(
     if (drain > 0) {
         g_cq_head = (g_cq_head + drain) % g_cq_cap;
         g_cq_count -= drain;
+    }
+    uint32_t rem_cap = max_count - drain;
+    uint32_t od = (g_cq_overflow_count < rem_cap) ? g_cq_overflow_count : rem_cap;
+    for (uint32_t i = 0; i < od; ++i) {
+        uint32_t idx = (g_cq_overflow_head + i) % PRISM_MAC_CQ_OVERFLOW_CAP;
+        out_completions[drain + i] = g_cq_overflow[idx];
+    }
+    if (od > 0) {
+        g_cq_overflow_head = (g_cq_overflow_head + od) % PRISM_MAC_CQ_OVERFLOW_CAP;
+        g_cq_overflow_count -= od;
+        drain += od;
     }
     pthread_mutex_unlock(&g_cq_mutex);
 
@@ -804,6 +918,11 @@ static int mac_probe_storage_tier(const char* path_utf8, PrismStorageProbeInfo* 
     return PRISM_STORAGE_OK;
 }
 
+static int32_t mac_cancel_batch(const uint64_t* user_tags, uint32_t count) {
+    return prism_io_cancel_batch(
+        &g_mac_cancel_table, user_tags, count, NULL, mac_emit_completion, NULL);
+}
+
 static const PrismAsyncStorageVTable g_mac_storage_vtable = {
     PRISM_STORAGE_ABI_VERSION,
     0u,
@@ -812,7 +931,8 @@ static const PrismAsyncStorageVTable g_mac_storage_vtable = {
     mac_submit_batch_read,
     mac_poll_completions,
     mac_close_direct,
-    mac_probe_storage_tier
+    mac_probe_storage_tier,
+    mac_cancel_batch
 };
 
 const PrismAsyncStorageVTable* prism_hal_async_storage_vtable(void) {

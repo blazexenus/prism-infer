@@ -19,6 +19,7 @@
 #include "../prism_hal.h"
 #include "../prism_ggml_iq_tables.h"
 #include "vulkan_loader.h"
+#include "vulkan_sync.h"
 #include "vulkan_spirv_shaders.h"
 #include "vulkan_graph_gemm_shaders.h"
 
@@ -26,34 +27,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifdef _WIN32
-#define PRISM_VK_EXPORT __declspec(dllexport)
-typedef CRITICAL_SECTION PrismVkMutex;
-static INIT_ONCE g_vk_mutex_once = INIT_ONCE_STATIC_INIT;
-static PrismVkMutex g_vk_mutex;
-static BOOL CALLBACK vk_init_mutex_cb(PINIT_ONCE once, PVOID p, PVOID* c) {
-    (void)once; (void)p; (void)c;
-    InitializeCriticalSection(&g_vk_mutex);
-    return TRUE;
-}
-static void vk_lock(void) {
-    InitOnceExecuteOnce(&g_vk_mutex_once, vk_init_mutex_cb, NULL, NULL);
-    EnterCriticalSection(&g_vk_mutex);
-}
-static void vk_unlock(void) { LeaveCriticalSection(&g_vk_mutex); }
-#else
-#include <pthread.h>
-#if defined(__GNUC__) || defined(__clang__)
-#define PRISM_VK_EXPORT __attribute__((visibility("default")))
-#else
-#define PRISM_VK_EXPORT
-#endif
-typedef pthread_mutex_t PrismVkMutex;
-static PrismVkMutex g_vk_mutex = PTHREAD_MUTEX_INITIALIZER;
-static void vk_lock(void) { pthread_mutex_lock(&g_vk_mutex); }
-static void vk_unlock(void) { pthread_mutex_unlock(&g_vk_mutex); }
-#endif
 
 #if defined(__LP64__) || defined(_WIN64)
 _Static_assert(sizeof(VkPhysicalDeviceLimits) == 504u, "VkPhysicalDeviceLimits ABI size");
@@ -472,13 +445,13 @@ static int vk_ensure_ready_unlocked(void) {
     g_vk.cmd_copy_buffer =
         (PFN_prism_vkCmdCopyBuffer)g_vk.api.get_device_proc_addr(g_vk.device, "vkCmdCopyBuffer");
     g_vk.next_buf_handle = 1u;
-    g_vk.ready = 1;
+    vk_atomic_store_int(&g_vk.ready, 1);
     const PrismGgmlIqTableBlob* iq_blob = prism_ggml_iq_table_blob();
     g_vk.iq_table_handle = iq_blob
         ? vk_alloc_buf_ex_unlocked(sizeof(PrismGgmlIqTableBlob), iq_blob, 1)
         : 0u;
     if (g_vk.iq_table_handle == 0u) {
-        g_vk.ready = 0;
+        vk_atomic_store_int(&g_vk.ready, 0);
         vk_destroy_runtime_objects_unlocked();
         if (g_vk.device && g_vk.api.destroy_device) g_vk.api.destroy_device(g_vk.device, NULL);
         g_vk.device = VK_NULL_HANDLE;
@@ -574,19 +547,21 @@ static int vk_ensure_staging_unlocked(size_t need_bytes) {
 
 static void vk_recover_wait_failure_unlocked(int32_t wr) {
     if (wr == VK_ERROR_DEVICE_LOST) {
-        g_vk.ready = 0;
+        vk_atomic_store_int(&g_vk.ready, 0);
         g_vk.last_err = PRISM_HAL_ERR_RUNTIME;
         return;
     }
     int32_t drain_rc = VK_TIMEOUT;
+    vk_queue_lock();
     if (g_vk.queue && g_vk.api.queue_wait_idle) {
         drain_rc = g_vk.api.queue_wait_idle(g_vk.queue);
     }
     if (drain_rc != VK_SUCCESS && g_vk.device && g_vk.api.device_wait_idle) {
         drain_rc = g_vk.api.device_wait_idle(g_vk.device);
     }
+    vk_queue_unlock();
     if (drain_rc != VK_SUCCESS) {
-        g_vk.ready = 0;
+        vk_atomic_store_int(&g_vk.ready, 0);
         g_vk.last_err = PRISM_HAL_ERR_RUNTIME;
     }
 }
@@ -626,7 +601,10 @@ static int vk_upload_via_staging_unlocked(
         if (g_vk.api.end_command_buffer(g_vk.cmd_buf) != VK_SUCCESS) return -1;
         if (g_vk.api.reset_fences(g_vk.device, 1u, &g_vk.fence) != VK_SUCCESS) return -1;
         VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0u, NULL, NULL, 1u, &g_vk.cmd_buf, 0u, NULL };
-        if (g_vk.api.queue_submit(g_vk.queue, 1u, &si, g_vk.fence) != VK_SUCCESS) return -1;
+        vk_queue_lock();
+        int32_t qrc = g_vk.api.queue_submit(g_vk.queue, 1u, &si, g_vk.fence);
+        vk_queue_unlock();
+        if (qrc != VK_SUCCESS) return -1;
         int32_t wr = g_vk.api.wait_for_fences(g_vk.device, 1u, &g_vk.fence, VK_TRUE, 5000000000ull);
         if (wr != VK_SUCCESS) {
             vk_recover_wait_failure_unlocked(wr);
@@ -987,7 +965,10 @@ static int vk_end_submit_wait_unlocked(void) {
     if (g_vk.api.end_command_buffer(g_vk.cmd_buf) != VK_SUCCESS) return PRISM_HAL_ERR_RUNTIME;
     if (g_vk.api.reset_fences(g_vk.device, 1u, &g_vk.fence) != VK_SUCCESS) return PRISM_HAL_ERR_RUNTIME;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0u, NULL, NULL, 1u, &g_vk.cmd_buf, 0u, NULL };
-    if (g_vk.api.queue_submit(g_vk.queue, 1u, &si, g_vk.fence) != VK_SUCCESS) return PRISM_HAL_ERR_RUNTIME;
+    vk_queue_lock();
+    int32_t qrc = g_vk.api.queue_submit(g_vk.queue, 1u, &si, g_vk.fence);
+    vk_queue_unlock();
+    if (qrc != VK_SUCCESS) return PRISM_HAL_ERR_RUNTIME;
     int32_t wr = g_vk.api.wait_for_fences(g_vk.device, 1u, &g_vk.fence, VK_TRUE, 5000000000ull);
     if (wr != VK_SUCCESS) {
         vk_recover_wait_failure_unlocked(wr);
@@ -1080,28 +1061,28 @@ static int vk_dispatch_quant_chunked_unlocked(
 
 static uint64_t vk_register_buffer(const void* data, size_t bytes) {
     if (!data || bytes == 0u) return 0u;
-    vk_lock();
+    vk_dev_lock();
     uint64_t h = (vk_ensure_ready_unlocked() == PRISM_HAL_OK)
         ? vk_alloc_buf_ex_unlocked(bytes, data, 1) : 0u;
-    vk_unlock();
+    vk_dev_unlock();
     return h;
 }
 
 static void vk_unregister_buffer(uint64_t handle) {
     if (handle == 0u) return;
-    vk_lock();
+    vk_dev_lock();
     if (handle != g_vk.iq_table_handle) {
         vk_free_buf_unlocked(handle);
     }
-    vk_unlock();
+    vk_dev_unlock();
 }
 
 static int vk_probe_device(PrismHalDeviceInfo* out_info) {
     if (!out_info) return PRISM_HAL_ERR_INVALID;
-    vk_lock();
+    vk_dev_lock();
     int rc = vk_ensure_ready_unlocked();
     PrismVulkanProbeCaps c = g_vk.caps;
-    vk_unlock();
+    vk_dev_unlock();
     if (rc != PRISM_HAL_OK) return rc;
 
     memset(out_info, 0, sizeof(*out_info));
@@ -1126,7 +1107,7 @@ static int vk_probe_device(PrismHalDeviceInfo* out_info) {
 static int vk_rmsnorm_f32(size_t n, const float* x, const float* weight, float eps, float* out) {
     if (!x || !weight || !out || n == 0u || n > 0xFFFFFFFFu) return PRISM_HAL_ERR_INVALID;
     size_t bytes = n * sizeof(float);
-    vk_lock();
+    vk_dev_lock();
     int rc = vk_ensure_ready_unlocked();
     if (rc == PRISM_HAL_OK) {
         VkBufSlot* sx = vk_ensure_scratch_unlocked(0u, bytes);
@@ -1142,7 +1123,7 @@ static int vk_rmsnorm_f32(size_t n, const float* x, const float* weight, float e
             if (rc == PRISM_HAL_OK) memcpy(out, so->mapped, bytes);
         }
     }
-    vk_unlock();
+    vk_dev_unlock();
     return rc;
 }
 
@@ -1150,7 +1131,7 @@ static int vk_silu_mul_f32(size_t n, const float* gate, const float* up, float* 
     if (!gate || !up || !out || n == 0u || n > 0xFFFFFFFFu) return PRISM_HAL_ERR_INVALID;
     size_t gx_sz = (n - 1u) / 64u + 1u;
     size_t bytes = n * sizeof(float);
-    vk_lock();
+    vk_dev_lock();
     int rc = vk_ensure_ready_unlocked();
     if (rc == PRISM_HAL_OK) {
         uint32_t max_gx = (g_vk.max_workgroup_count_x > 0u)
@@ -1172,7 +1153,7 @@ static int vk_silu_mul_f32(size_t n, const float* gate, const float* up, float* 
             }
         }
     }
-    vk_unlock();
+    vk_dev_unlock();
     return rc;
 }
 
@@ -1186,7 +1167,7 @@ static int vk_wht_block_f32(size_t n, size_t block_size, float* data) {
     uint32_t inv_bits = 0u;
     float inv_sqrt_b = 1.0f / sqrtf((float)block_size);
     memcpy(&inv_bits, &inv_sqrt_b, sizeof(float));
-    vk_lock();
+    vk_dev_lock();
     int rc = vk_ensure_ready_unlocked();
     if (rc == PRISM_HAL_OK) {
         VkBufSlot* sd = vk_ensure_scratch_unlocked(0u, bytes);
@@ -1198,7 +1179,7 @@ static int vk_wht_block_f32(size_t n, size_t block_size, float* data) {
             if (rc == PRISM_HAL_OK) memcpy(data, sd->mapped, bytes);
         }
     }
-    vk_unlock();
+    vk_dev_unlock();
     return rc;
 }
 
@@ -1206,7 +1187,7 @@ static int vk_gemv_f32_resident(size_t out_dim, size_t in_dim, const float* x, u
     if (!x || !y || out_dim == 0u || in_dim == 0u || out_dim > 0xFFFFFFFFu || in_dim > 0xFFFFFFFFu) {
         return PRISM_HAL_ERR_INVALID;
     }
-    vk_lock();
+    vk_dev_lock();
     int rc = vk_ensure_ready_unlocked();
     if (rc == PRISM_HAL_OK) {
         VkBufSlot* sw = vk_find_slot_unlocked(w_handle);
@@ -1223,7 +1204,7 @@ static int vk_gemv_f32_resident(size_t out_dim, size_t in_dim, const float* x, u
             }
         }
     }
-    vk_unlock();
+    vk_dev_unlock();
     return rc;
 }
 
@@ -1268,17 +1249,17 @@ static int vk_gemm_f32(
         m > 0xFFFFFFFFu || n > 0xFFFFFFFFu || k > 0xFFFFFFFFu) {
         return PRISM_HAL_ERR_INVALID;
     }
-    vk_lock();
+    vk_dev_lock();
     int rc = vk_ensure_ready_unlocked();
-    if (rc != PRISM_HAL_OK) { vk_unlock(); return rc; }
+    if (rc != PRISM_HAL_OK) { vk_dev_unlock(); return rc; }
 
     if (n > ((size_t)-1) / k || (n * k) > ((size_t)-1) / sizeof(float)) {
-        vk_unlock();
+        vk_dev_unlock();
         return PRISM_HAL_ERR_NOMEM;
     }
     size_t b_bytes = n * k * sizeof(float);
     VkBufSlot* sw = vk_ensure_scratch_unlocked(1u, b_bytes);
-    if (!sw) { vk_unlock(); return PRISM_HAL_ERR_NOMEM; }
+    if (!sw) { vk_dev_unlock(); return PRISM_HAL_ERR_NOMEM; }
 
     float* b_dst = (float*)sw->mapped;
     if (trans_b) { memcpy(b_dst, b, b_bytes); }
@@ -1292,21 +1273,21 @@ static int vk_gemm_f32(
     if (gemm_pipe != VK_NULL_HANDLE && gy64 <= 65535ull) {
         if (m > ((size_t)-1) / k || (m * k) > ((size_t)-1) / sizeof(float) ||
             m > ((size_t)-1) / n || (m * n) > ((size_t)-1) / sizeof(float)) {
-            vk_unlock();
+            vk_dev_unlock();
             return PRISM_HAL_ERR_NOMEM;
         }
         size_t a_bytes = m * k * sizeof(float);
         size_t c_bytes = m * n * sizeof(float);
         VkBufSlot* sx = vk_ensure_scratch_unlocked(0u, a_bytes);
         VkBufSlot* sy = vk_ensure_scratch_unlocked(2u, c_bytes);
-        if (!sx || !sy) { vk_unlock(); return PRISM_HAL_ERR_NOMEM; }
+        if (!sx || !sy) { vk_dev_unlock(); return PRISM_HAL_ERR_NOMEM; }
         memcpy(sx->mapped, a, a_bytes);
         rc = vk_dispatch_sgemm_nt_unlocked(gemm_pipe, sx, sw, sy, (uint32_t)m, (uint32_t)n, (uint32_t)k);
         if (rc == PRISM_HAL_OK) memcpy(c, sy->mapped, c_bytes);
     } else {
         VkBufSlot* sx = vk_ensure_scratch_unlocked(0u, k * sizeof(float));
         VkBufSlot* sy = vk_ensure_scratch_unlocked(2u, n * sizeof(float));
-        if (!sx || !sy) { vk_unlock(); return PRISM_HAL_ERR_NOMEM; }
+        if (!sx || !sy) { vk_dev_unlock(); return PRISM_HAL_ERR_NOMEM; }
         for (size_t i = 0u; i < m && rc == PRISM_HAL_OK; ++i) {
             memcpy(sx->mapped, a + i * k, k * sizeof(float));
             rc = vk_dispatch_chunked_unlocked(
@@ -1314,7 +1295,7 @@ static int vk_gemm_f32(
             if (rc == PRISM_HAL_OK) memcpy(c + i * n, sy->mapped, n * sizeof(float));
         }
     }
-    vk_unlock();
+    vk_dev_unlock();
     return rc;
 }
 
@@ -1337,7 +1318,7 @@ static int vk_gemv_quant_cached(
     uint32_t qpipe = (kind == PRISM_VK_WEIGHT_KIND_W8) ? PRISM_VK_QPIPE_GEMV_W8 : PRISM_VK_QPIPE_GEMV_W4;
     uint32_t extra = (kind == PRISM_VK_WEIGHT_KIND_W8) ? 0u : (uint32_t)packed_row;
 
-    vk_lock();
+    vk_dev_lock();
     int rc = vk_ensure_ready_unlocked();
     if (rc == PRISM_HAL_OK) {
         VkBufSlot* sx = vk_ensure_scratch_unlocked(0u, in_dim * sizeof(float));
@@ -1358,7 +1339,7 @@ static int vk_gemv_quant_cached(
             }
         }
     }
-    vk_unlock();
+    vk_dev_unlock();
     return rc;
 }
 
@@ -1381,7 +1362,7 @@ static int vk_gemv_quant_resident(
     uint32_t qpipe = (kind == PRISM_VK_WEIGHT_KIND_W8) ? PRISM_VK_QPIPE_GEMV_W8 : PRISM_VK_QPIPE_GEMV_W4;
     uint32_t extra = (kind == PRISM_VK_WEIGHT_KIND_W8) ? 0u : (uint32_t)packed_row;
 
-    vk_lock();
+    vk_dev_lock();
     int rc = vk_ensure_ready_unlocked();
     if (rc == PRISM_HAL_OK) {
         VkBufSlot* sw = vk_find_slot_unlocked(w_handle);
@@ -1402,7 +1383,7 @@ static int vk_gemv_quant_resident(
             }
         }
     }
-    vk_unlock();
+    vk_dev_unlock();
     return rc;
 }
 
@@ -1499,7 +1480,7 @@ PRISM_VK_EXPORT int prism_hal_gemv_ggml_resident(
         return PRISM_HAL_ERR_NOMEM;
     }
 
-    vk_lock();
+    vk_dev_lock();
     int rc = vk_ensure_ready_unlocked();
     if (rc == PRISM_HAL_OK) {
         VkBufSlot* sw = vk_find_slot_unlocked(w_handle);
@@ -1526,7 +1507,7 @@ PRISM_VK_EXPORT int prism_hal_gemv_ggml_resident(
             }
         }
     }
-    vk_unlock();
+    vk_dev_unlock();
     return rc;
 }
 
@@ -1537,7 +1518,7 @@ static void vk_zero_memory(void* ptr, size_t len) {
 
 static int vk_query_device_health(int32_t dev_id, HalDeviceHealth* out_health) {
     if (!out_health || dev_id != 0) return PRISM_HAL_ERR_INVALID;
-    vk_lock(); int rc = vk_ensure_ready_unlocked(); uint64_t total_b = g_vk.caps.total_memory_bytes; vk_unlock();
+    vk_dev_lock(); int rc = vk_ensure_ready_unlocked(); uint64_t total_b = g_vk.caps.total_memory_bytes; vk_dev_unlock();
     if (rc != PRISM_HAL_OK) return rc;
     memset(out_health, 0, sizeof(*out_health));
     out_health->vram_total_bytes = total_b;
@@ -1550,7 +1531,7 @@ static int vk_verify_tree_mask_support(HalVerifyMaskMode mode) {
 }
 
 static int vk_exec_plan_compile(const PrismExecPlanDesc* desc, uint64_t* out_plan_handle) {
-    vk_lock(); int rc = vk_ensure_ready_unlocked(); vk_unlock();
+    vk_dev_lock(); int rc = vk_ensure_ready_unlocked(); vk_dev_unlock();
     if (rc != PRISM_HAL_OK) return rc;
     return prism_exec_plan_compile_with_vtable(prism_hal_vulkan_vtable(), desc, out_plan_handle);
 }
@@ -1597,6 +1578,9 @@ int prism_vulkan_validate_embedded_spirv(void) {
     for (size_t i = 0u; i < PRISM_VK_SPV_GRAPH_MODULE_COUNT; ++i) {
         if (prism_spirv_validate_module_desc(&kPrismSpirvGraphModules[i]) != 0) return -1;
     }
+    for (size_t i = 0u; i < PRISM_VK_SPV_GRAPH_FP16_KV_MODULE_COUNT; ++i) {
+        if (prism_spirv_validate_module_desc(&kPrismSpirvGraphFp16KvModules[i]) != 0) return -1;
+    }
     for (size_t i = 0u; i < PRISM_VK_SPV_GRAPH_GEMM_MODULE_COUNT; ++i) {
         if (prism_vk_validate_gemm_spirv_module(&kPrismSpirvGraphGemmModules[i]) != 0) return -1;
     }
@@ -1607,6 +1591,7 @@ size_t prism_vulkan_spirv_module_count(void) { return PRISM_SPIRV_EMBEDDED_MODUL
 size_t prism_vulkan_quant_spirv_module_count(void) { return PRISM_SPIRV_QUANT_MODULE_COUNT; }
 size_t prism_vulkan_ggml_spirv_module_count(void) { return PRISM_SPIRV_GGML_MODULE_COUNT; }
 size_t prism_vulkan_graph_spirv_module_count(void) { return PRISM_VK_SPV_GRAPH_MODULE_COUNT; }
+size_t prism_vulkan_fp16_kv_spirv_module_count(void) { return PRISM_VK_SPV_GRAPH_FP16_KV_MODULE_COUNT; }
 
 static int vk_copy_spirv_module_info(
     const PrismSpirvModuleDesc* m, const char** out_name, size_t* out_words,
@@ -1657,14 +1642,32 @@ int prism_vulkan_get_graph_spirv_module_info(
         &kPrismSpirvGraphModules[idx], out_name, out_words, out_magic, out_version, out_checksum);
 }
 
+int prism_vulkan_get_fp16_kv_spirv_module_info(
+    size_t idx, const char** out_name, size_t* out_words,
+    uint32_t* out_magic, uint32_t* out_version, uint32_t* out_checksum
+) {
+    if (idx >= PRISM_VK_SPV_GRAPH_FP16_KV_MODULE_COUNT) return PRISM_HAL_ERR_INVALID;
+    return vk_copy_spirv_module_info(
+        &kPrismSpirvGraphFp16KvModules[idx], out_name, out_words, out_magic, out_version, out_checksum);
+}
+
+int prism_vulkan_get_fp16_kv_spirv_words(
+    size_t idx, const uint32_t** out_words, size_t* out_word_count
+) {
+    if (idx >= PRISM_VK_SPV_GRAPH_FP16_KV_MODULE_COUNT) return PRISM_HAL_ERR_INVALID;
+    if (out_words) *out_words = kPrismSpirvGraphFp16KvModules[idx].words;
+    if (out_word_count) *out_word_count = kPrismSpirvGraphFp16KvModules[idx].word_count;
+    return PRISM_HAL_OK;
+}
+
 int prism_vulkan_probe_caps(PrismVulkanProbeCaps* out_caps) {
     if (!out_caps) return PRISM_HAL_ERR_INVALID;
     memset(out_caps, 0, sizeof(*out_caps));
     out_caps->tdr_chunk_tokens = PRISM_VULKAN_TDR_MAX_CHUNK_TOKENS;
     out_caps->blocked_moltenvk_on_macos = (uint32_t)prism_vk_is_macos_blocked_platform();
-    vk_lock();
+    vk_dev_lock();
     int rc = vk_ensure_ready_unlocked();
     if (rc == PRISM_HAL_OK) *out_caps = g_vk.caps;
-    vk_unlock();
+    vk_dev_unlock();
     return rc;
 }

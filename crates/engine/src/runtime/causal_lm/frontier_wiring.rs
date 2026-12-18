@@ -389,7 +389,7 @@ pub(crate) fn frontier_cpu_path_reasons(
     frontier: Option<&FrontierRuntimeState>,
     backend: AccelBackend,
 ) -> Vec<&'static str> {
-    let allow_attn_sinks = matches!(backend, AccelBackend::Cuda | AccelBackend::Metal);
+    let allow_gpu_frontier = matches!(backend, AccelBackend::Cuda | AccelBackend::Metal);
     let mut reasons = Vec::new();
     let has_mla_layer = layers.iter().any(|l| matches!(l.attn, LayerAttention::Mla(_)));
     let has_dsa_layer = layers
@@ -413,7 +413,7 @@ pub(crate) fn frontier_cpu_path_reasons(
     {
         reasons.push("DSA");
     }
-    if (arch.indexer_n_heads > 0 && arch.indexer_budget > 0) || has_qsa_layer {
+    if !allow_gpu_frontier && ((arch.indexer_n_heads > 0 && arch.indexer_budget > 0) || has_qsa_layer) {
         reasons.push("QSA");
     }
     if (0..arch.num_hidden_layers).any(|idx| arch.is_mamba2_layer(idx)) || has_mamba2_layer {
@@ -428,7 +428,7 @@ pub(crate) fn frontier_cpu_path_reasons(
     if arch.attn_temperature_tuning {
         reasons.push("iRoPE");
     }
-    if !allow_attn_sinks && (arch.has_attention_sinks || has_sinks_layer) {
+    if !allow_gpu_frontier && (arch.has_attention_sinks || has_sinks_layer) {
         reasons.push("AttnSinks");
     }
     reasons
@@ -486,7 +486,8 @@ mod tests {
     use prism_protocol::{AccelBackend, QuantizationMode};
 
     use super::{
-        FrontierRuntimeState, uses_frontier_cpu_path_arch, uses_frontier_cpu_path_for_backend,
+        FrontierRuntimeState, uses_frontier_cpu_path_arch, uses_frontier_cpu_path_arch_for_backend,
+        uses_frontier_cpu_path_for_backend,
     };
     use crate::placement::config::ModelArchConfig;
     use crate::runtime::causal_lm::types::{
@@ -643,10 +644,6 @@ mod tests {
                 r#"{"model_type":"qwen3","vocab_size":1024,"hidden_size":256,"num_hidden_layers":2,"num_attention_heads":4,"index_n_heads":4,"index_topk":16}"#,
             ),
             (
-                "QSA",
-                r#"{"model_type":"qwen3","vocab_size":1024,"hidden_size":256,"num_hidden_layers":2,"num_attention_heads":4,"indexer_n_heads":4,"indexer_budget":16}"#,
-            ),
-            (
                 "Mamba-2",
                 r#"{"model_type":"nemotron_h","vocab_size":1024,"hidden_size":256,"num_hidden_layers":2,"num_attention_heads":4,"hybrid_override_pattern":"M*"}"#,
             ),
@@ -663,6 +660,26 @@ mod tests {
                 r#"{"model_type":"llama4","text_config":{"model_type":"llama4_text","vocab_size":1024,"hidden_size":256,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"no_rope_layer_interval":2,"attn_temperature_tuning":true,"floor_scale":8192,"attn_scale":0.1}}"#,
             ),
         ];
+
+        let qsa_arch = ModelArchConfig::from_json_str(
+            r#"{"model_type":"qwen4","vocab_size":1024,"hidden_size":256,"num_hidden_layers":2,"num_attention_heads":4,"indexer_n_heads":4,"indexer_budget":16}"#,
+        )?;
+        assert!(!uses_frontier_cpu_path_arch_for_backend(
+            &qsa_arch,
+            &[],
+            AccelBackend::Metal
+        ));
+        assert!(!uses_frontier_cpu_path_arch_for_backend(
+            &qsa_arch,
+            &[],
+            AccelBackend::Cuda
+        ));
+        assert!(uses_frontier_cpu_path_arch_for_backend(
+            &qsa_arch,
+            &[],
+            AccelBackend::Vulkan
+        ));
+        assert!(uses_frontier_cpu_path_arch(&qsa_arch, &[]));
 
         for (label, cfg_json) in cases {
             let arch = ModelArchConfig::from_json_str(cfg_json)?;

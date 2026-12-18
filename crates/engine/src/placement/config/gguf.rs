@@ -350,6 +350,7 @@ impl ModelArchConfig {
         let eos_token_ids = get_tok_u32(&["tokenizer.ggml.eos_token_id"])
             .into_iter()
             .collect();
+        let hidden_act = resolve_gguf_hidden_act(store, arch, &lower)?;
 
         Ok(Self {
             family,
@@ -414,13 +415,7 @@ impl ModelArchConfig {
             attention_k_eq_v: is_gemma4 && num_global_key_value_heads.is_some(),
             attn_logit_softcapping,
             final_logit_softcapping,
-            hidden_act: if family == ModelFamily::Gemma {
-                "gelu_pytorch_tanh".to_owned()
-            } else if frontier.is_modernbert {
-                "gelu".to_owned()
-            } else {
-                "silu".to_owned()
-            },
+            hidden_act,
             linear_conv_kernel_dim: ssm_conv_kernel,
             linear_key_head_dim: ssm_state,
             linear_num_key_heads: ssm_k_heads,
@@ -490,6 +485,213 @@ impl ModelArchConfig {
             eoa_token_id,
         })
     }
+}
+
+fn normalize_gguf_activation(raw: &str) -> Option<&'static str> {
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "gelu_pytorch_tanh"
+        | "gelu_tanh"
+        | "gelu_new"
+        | "gelu_fast"
+        | "gelu_approx"
+        | "gelu_approximate"
+        | "geglu"
+        | "geglu_tanh" => Some("gelu_pytorch_tanh"),
+        "gelu" | "gelu_erf" | "quick_gelu" => Some("gelu"),
+        "silu" | "swish" | "swiglu" => Some("silu"),
+        "relu" => Some("relu"),
+        "relu2" | "relu_squared" | "relu_2" | "squared_relu" => Some("relu2"),
+        _ => None,
+    }
+}
+
+fn is_ffn_gate_tensor_name(name: &str) -> bool {
+    // Exclude vision-only blocks (`v.*`) and MoE router weights (`ffn_gate_inp*`).
+    if name.starts_with("v.") || name.contains("ffn_gate_inp") {
+        return false;
+    }
+    name.contains("ffn_gate")
+}
+
+fn is_non_gated_ffn_tensor_name(name: &str) -> bool {
+    if name.starts_with("v.") {
+        return false;
+    }
+    name.contains("ffn_up") || name.contains("ffn_down")
+}
+
+fn resolve_gguf_hidden_act(
+    store: &GgufStore,
+    arch: &str,
+    lower: &str,
+) -> Result<String, InferError> {
+    let lower = lower.trim();
+    for suffix in [
+        "feed_forward_activation",
+        "activation",
+        "hidden_act",
+        "hidden_activation",
+    ] {
+        let key = format!("{arch}.{suffix}");
+        if let Some(val) = store.metadata.get(&key) {
+            let raw = val.as_str().ok_or_else(|| {
+                InferError::InvalidArtifact(format!(
+                    "GGUF metadata '{key}' must be a string activation name"
+                ))
+            })?;
+            return normalize_gguf_activation(raw)
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    InferError::InvalidArtifact(format!(
+                        "unsupported GGUF activation '{raw}' in '{key}' for architecture '{arch}'"
+                    ))
+                });
+        }
+    }
+
+    let has_ffn_gate = store.tensors.keys().any(|k| is_ffn_gate_tensor_name(k));
+    let has_ffn_tensor = has_ffn_gate
+        || store
+            .tensors
+            .keys()
+            .any(|k| is_non_gated_ffn_tensor_name(k));
+
+    if lower.contains("gemma") {
+        return Ok("gelu_pytorch_tanh".to_owned());
+    }
+
+    if matches!(
+        lower,
+        "modernbert"
+            | "bert"
+            | "roberta"
+            | "xlm-roberta"
+            | "xlm_roberta"
+            | "xlmr"
+            | "bge"
+            | "camembert"
+            | "deberta"
+            | "distilbert"
+            | "electra"
+            | "mpnet"
+            | "jina-bert"
+            | "jina_bert"
+            | "jina-bert-v2"
+            | "jina-bert-v3"
+            | "gpt2"
+            | "gpt-2"
+            | "gpt_2"
+            | "gptj"
+            | "gpt-j"
+            | "gpt_j"
+            | "gptneox"
+            | "gpt-neox"
+            | "gpt_neox"
+            | "starcoder"
+            | "starcoder2"
+            | "phi2"
+            | "phi-2"
+            | "phi_2"
+            | "phi1"
+            | "phi-1"
+            | "phi_1"
+            | "phi1_5"
+            | "bloom"
+            | "mpt"
+            | "refact"
+            | "persimmon"
+    ) || lower.contains("modernbert")
+        || lower.contains("roberta")
+        || lower.contains("xlmr")
+        || lower.contains("starcoder")
+    {
+        return Ok("gelu".to_owned());
+    }
+
+    // Check Falcon gated variants (`falcon_h1`, `falcon3`, `falcon_mamba`) before plain `falcon`.
+    if lower.starts_with("falcon_h1")
+        || lower.starts_with("falcon-h1")
+        || lower.starts_with("falcon3")
+        || lower.starts_with("falcon_3")
+        || lower.starts_with("falcon-3")
+        || lower.starts_with("falcon_mamba")
+        || lower.starts_with("falcon-mamba")
+    {
+        return Ok("silu".to_owned());
+    }
+
+    if lower.contains("nomic-bert")
+        || lower.contains("nomic_bert")
+        || lower == "falcon"
+        || lower == "falcon2"
+        || lower == "phi"
+    {
+        return Ok(if has_ffn_gate { "silu" } else { "gelu" }.to_owned());
+    }
+
+    let is_known_swiglu = lower.contains("llama")
+        || lower.contains("qwen")
+        || lower.contains("mistral")
+        || lower.contains("mixtral")
+        || lower.contains("ministral")
+        || lower.contains("pixtral")
+        || lower.contains("devstral")
+        || lower.contains("magistral")
+        || lower.contains("deepseek")
+        || lower.contains("command-r")
+        || lower.contains("command_r")
+        || lower.starts_with("cohere")
+        || lower.starts_with("phi3")
+        || lower.starts_with("phi-3")
+        || lower.starts_with("phi_3")
+        || lower.starts_with("phi4")
+        || lower.starts_with("phi-4")
+        || lower.starts_with("phi_4")
+        || lower.contains("phimoe")
+        || lower == "yi"
+        || lower.starts_with("yi-")
+        || lower.starts_with("yi_")
+        || lower.contains("internlm")
+        || lower.contains("olmo")
+        || lower.contains("granite")
+        || lower.contains("gpt-oss")
+        || lower.contains("gpt_oss")
+        || lower.contains("glm")
+        || lower.contains("nemotron")
+        || lower.starts_with("mamba2")
+        || lower.starts_with("mamba_2")
+        || lower.starts_with("mamba-2")
+        || lower.contains("jamba")
+        || lower.contains("bamba")
+        || lower.contains("zamba")
+        || lower.contains("baichuan")
+        || lower.contains("minicpm")
+        || lower.contains("minimax")
+        || lower.contains("exaone")
+        || lower.contains("arctic")
+        || lower.contains("stablelm")
+        || lower.contains("solar")
+        || lower.contains("orion")
+        || lower.contains("smollm")
+        || lower.contains("hunyuan")
+        || lower.contains("seed_oss")
+        || lower.contains("seed-oss");
+
+    if is_known_swiglu {
+        if has_ffn_tensor && !has_ffn_gate {
+            return Ok("gelu".to_owned());
+        }
+        return Ok("silu".to_owned());
+    }
+
+    if has_ffn_gate {
+        return Ok("silu".to_owned());
+    }
+
+    Err(InferError::UnsupportedArchitecture(format!(
+        "cannot determine hidden_act for unrecognized GGUF architecture '{arch}' without explicit activation metadata or ffn_gate tensors"
+    )))
 }
 
 pub(super) fn meta_f32(store: &GgufStore, arch: &str, suffixes: &[&str]) -> Option<f32> {

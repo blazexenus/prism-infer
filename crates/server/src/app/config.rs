@@ -3,9 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use prism_protocol::{
-    AccelBackend, DEFAULT_HAL_PLUGIN_DIR, EnterpriseConfig, HardwareConfig, KvCacheDtype,
-    ModelDefaults, ModelSpec, ModelTaskKind, PRISM_ENGINE_VERSION, PRISM_FORMAT_VERSION,
-    QuantizationMode, ResidencyMode, RunMode, ServerConfig,
+    AccelBackend, CacheConfig, DEFAULT_HAL_PLUGIN_DIR, EnterpriseConfig, HardwareConfig,
+    KvCacheDtype, ModelDefaults, ModelSpec, ModelTaskKind, PRISM_ENGINE_VERSION,
+    PRISM_FORMAT_VERSION, QuantizationMode, ResidencyMode, RunMode, ServerConfig,
 };
 
 use crate::domain::{
@@ -84,6 +84,7 @@ pub fn build_sanitized_config_report(parsed: &ParsedEngineToml) -> ConfigCheckRe
             .api_key_env
             .trim()
             .is_empty(),
+        cache: parsed.cache,
         api_keys,
         models,
     }
@@ -264,19 +265,42 @@ pub fn build_cli_model_spec(
     }
 }
 
+/// Resolves optional `engine.toml` path for `prism serve`.
+///
+/// Precedence:
+/// 1. Explicit `--config <PATH>` -> `Some((path, false))`
+/// 2. `--no-auto-config` -> `None` (prevents host `./engine.toml` from polluting managed instances)
+/// 3. `./engine.toml` if present in `cwd` -> `Some((cwd/engine.toml, true))`
+#[must_use]
+pub fn resolve_auto_config_path(
+    explicit_config: Option<&Path>,
+    no_auto_config: bool,
+    cwd: &Path,
+) -> Option<(PathBuf, bool)> {
+    if let Some(cfg) = explicit_config {
+        return Some((cfg.to_path_buf(), false));
+    }
+    if no_auto_config {
+        return None;
+    }
+    let candidate = cwd.join("engine.toml");
+    candidate.is_file().then_some((candidate, true))
+}
+
 pub fn resolve_serve_plan(
     cli: ServeCliArgs,
     cfg: Option<ParsedEngineToml>,
     exe_dir: Option<&Path>,
     env_hal_dir: Option<&Path>,
 ) -> Result<ResolvedServePlan, ServerError> {
-    let (mut server, mut hardware, cfg_hal_dir, mut raw_models, enterprise) = match cfg {
+    let (mut server, mut hardware, cfg_hal_dir, mut raw_models, enterprise, cache) = match cfg {
         Some(c) => (
             c.server,
             c.hardware,
             c.explicit_hal_plugin_dir,
             c.models,
             c.enterprise,
+            c.cache,
         ),
         None => (
             ServerConfig::default(),
@@ -284,6 +308,7 @@ pub fn resolve_serve_plan(
             None,
             Vec::new(),
             EnterpriseConfig::default(),
+            CacheConfig::default(),
         ),
     };
 
@@ -291,6 +316,17 @@ pub fn resolve_serve_plan(
         server.listen = tcp.to_owned();
     } else if server.listen.trim().is_empty() {
         server.listen = "127.0.0.1:18100".to_owned();
+    }
+    for origin in &cli.cors_origins {
+        let clean = origin.trim().trim_end_matches('/');
+        if !clean.is_empty()
+            && !server
+                .cors_allowed_origins
+                .iter()
+                .any(|existing| existing.trim().trim_end_matches('/').eq_ignore_ascii_case(clean))
+        {
+            server.cors_allowed_origins.push(clean.to_owned());
+        }
     }
 
     if let Some(backend_raw) = &cli.backend {
@@ -410,5 +446,34 @@ pub fn resolve_serve_plan(
         run_mode,
         models,
         enterprise,
+        cache,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use prism_protocol::{CacheConfig, DefaultSaltPolicy, EnterpriseConfig, HardwareConfig, ServerConfig};
+
+    use super::build_sanitized_config_report;
+    use crate::domain::ParsedEngineToml;
+
+    #[test]
+    fn sanitized_config_report_includes_cache_default_salt_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parsed = ParsedEngineToml {
+            server: ServerConfig::default(),
+            hardware: HardwareConfig::default(),
+            explicit_hal_plugin_dir: None,
+            models: Vec::new(),
+            enterprise: EnterpriseConfig::default(),
+            cache: CacheConfig {
+                default_salt_policy: DefaultSaltPolicy::ApiKeyScoped,
+            },
+        };
+        let report = build_sanitized_config_report(&parsed);
+        assert_eq!(report.cache.default_salt_policy, DefaultSaltPolicy::ApiKeyScoped);
+        let json = serde_json::to_value(&report)?;
+        assert_eq!(json["cache"]["default_salt_policy"].as_str(), Some("api_key_scoped"));
+        Ok(())
+    }
 }

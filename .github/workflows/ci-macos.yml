@@ -11,7 +11,8 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
-      - "scripts/check_arch.py"
+      - "xtask/**"
+      - ".cargo/config.toml"
       - ".github/workflows/ci-macos.yml"
   pull_request:
     paths:
@@ -22,7 +23,8 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
-      - "scripts/check_arch.py"
+      - "xtask/**"
+      - ".cargo/config.toml"
       - ".github/workflows/ci-macos.yml"
   workflow_dispatch:
 
@@ -59,8 +61,10 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace --locked
 
-      - name: Check architecture boundaries
-        run: python3 scripts/check_arch.py
+      - name: Check architecture boundaries and generated SPIR-V headers
+        run: |
+          cargo xtask check-arch
+          cargo xtask check-spirv
 
       - name: Setup Node.js 24
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4

@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   CHAT_TASK_KINDS,
+  filterModelListItems,
   filterSelectableModels,
   formatSelectableModelLabel,
+  hasLegacyUntypedModels,
 } from "../../entities/model/selectors.ts";
 import {
   DEFAULT_DEPLOY_FORM,
@@ -123,4 +125,102 @@ test("toModelSpec preserves max_context_len = 0 auto-fit default and validateMax
   assert.equal(validateMaxContextInput("128").ok, false);
   assert.equal(validateMaxContextInput("256.5").ok, false);
   assert.equal(validateMaxContextInput("-1").ok, false);
+});
+
+test("filterModelListItems filters by ModelListItem.task and degrades gracefully when task is omitted", () => {
+  const items = [
+    {
+      id: "qwen3-chat",
+      object: "model",
+      owned_by: "prism-infer",
+      runtime_status: "ready",
+      placement_tier: "optimal",
+      active_backend: "metal",
+      task: "chat",
+    },
+    {
+      id: "qwen3-vl",
+      object: "model",
+      owned_by: "prism-infer",
+      runtime_status: "sleeping",
+      placement_tier: "fused",
+      active_backend: "metal",
+      task: "chat_multimodal",
+    },
+    {
+      id: "bge-embed",
+      object: "model",
+      owned_by: "prism-infer",
+      runtime_status: "ready",
+      placement_tier: "optimal",
+      active_backend: "cpu",
+      task: "embedding",
+    },
+    {
+      id: "bge-rerank",
+      object: "model",
+      owned_by: "prism-infer",
+      runtime_status: "sleeping",
+      placement_tier: "fused",
+      active_backend: "cpu",
+      task: "rerank",
+    },
+    {
+      id: "failed-chat",
+      object: "model",
+      owned_by: "prism-infer",
+      runtime_status: "failed",
+      placement_tier: "fused",
+      active_backend: "cpu",
+      task: "chat",
+    },
+    {
+      id: "legacy-no-task",
+      object: "model",
+      owned_by: "prism-infer",
+      runtime_status: "ready",
+      placement_tier: "optimal",
+      active_backend: "metal",
+      task: null,
+    },
+    {
+      id: "legacy-omitted-task",
+      object: "model",
+      owned_by: "prism-infer",
+      runtime_status: "sleeping",
+      placement_tier: "degraded_ram",
+      active_backend: "cpu",
+    },
+  ];
+
+  const chatItems = filterModelListItems(items, CHAT_TASK_KINDS);
+  assert.deepEqual(
+    chatItems.map((m) => m.id),
+    ["qwen3-chat", "qwen3-vl", "legacy-no-task", "legacy-omitted-task"],
+  );
+  assert.equal(hasLegacyUntypedModels(chatItems), true);
+  assert.deepEqual(
+    chatItems.map((m) => formatSelectableModelLabel(m)),
+    [
+      "qwen3-chat",
+      "qwen3-vl (on-demand)",
+      "legacy-no-task (task unspecified)",
+      "legacy-omitted-task (on-demand, task unspecified)",
+    ],
+  );
+
+  const typedOnly = chatItems.filter((m) => Boolean(m.task));
+  assert.equal(hasLegacyUntypedModels(typedOnly), false);
+
+  const embedItems = filterModelListItems(items, ["embedding"]);
+  assert.deepEqual(
+    embedItems.map((m) => m.id),
+    ["bge-embed", "legacy-no-task", "legacy-omitted-task"],
+  );
+
+  const rerankItems = filterModelListItems(items, ["rerank"]);
+  assert.deepEqual(
+    rerankItems.map((m) => m.id),
+    ["bge-rerank", "legacy-no-task", "legacy-omitted-task"],
+  );
 });

@@ -1,10 +1,61 @@
 //! Anthropic Messages API response & Server-Sent Events (SSE) serialization helpers.
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use prism_engine::frontend::ParsedStreamDelta;
 
 use crate::app::dispatch::next_scoped_id;
+
+/// Computes a deterministic SHA-256 hex signature for Anthropic thinking blocks.
+#[must_use]
+pub(crate) fn compute_thinking_signature(thinking: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hasher = Sha256::new();
+    hasher.update(b"prism-thinking-v1:");
+    hasher.update(thinking.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for &b in digest.as_slice() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Computes semantically consistent Anthropic usage breakdown (`input + cache_creation + cache_read == prompt_tokens`).
+#[must_use]
+pub(crate) fn build_anthropic_usage(
+    prompt_tokens: usize,
+    output_tokens: usize,
+    radix_hit_tokens: usize,
+    cache_reusable: bool,
+    has_cache_control: bool,
+) -> AnthropicUsage {
+    if !cache_reusable {
+        return AnthropicUsage {
+            input_tokens: prompt_tokens,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            output_tokens,
+        };
+    }
+    let cache_read_input_tokens = radix_hit_tokens.min(prompt_tokens);
+    let cache_creation_input_tokens = if has_cache_control {
+        prompt_tokens.saturating_sub(cache_read_input_tokens)
+    } else {
+        0
+    };
+    let input_tokens = prompt_tokens
+        .saturating_sub(cache_read_input_tokens)
+        .saturating_sub(cache_creation_input_tokens);
+    AnthropicUsage {
+        input_tokens,
+        cache_creation_input_tokens,
+        cache_read_input_tokens,
+        output_tokens,
+    }
+}
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(tag = "type")]
@@ -12,7 +63,7 @@ pub(crate) enum AnthropicContentBlockOut {
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "thinking")]
-    Thinking { thinking: String },
+    Thinking { thinking: String, signature: String },
     #[serde(rename = "tool_use")]
     ToolUse {
         id: String,
@@ -21,9 +72,11 @@ pub(crate) enum AnthropicContentBlockOut {
     },
 }
 
-#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, utoipa::ToSchema)]
 pub(crate) struct AnthropicUsage {
     pub(crate) input_tokens: usize,
+    pub(crate) cache_creation_input_tokens: usize,
+    pub(crate) cache_read_input_tokens: usize,
     pub(crate) output_tokens: usize,
 }
 
@@ -93,6 +146,8 @@ enum SseDelta {
     Text { text: String },
     #[serde(rename = "thinking_delta")]
     Thinking { thinking: String },
+    #[serde(rename = "signature_delta")]
+    Signature { signature: String },
     #[serde(rename = "input_json_delta")]
     InputJson { partial_json: String },
 }
@@ -105,6 +160,9 @@ struct SseStopDelta {
 
 #[derive(Debug, Serialize)]
 struct SseOutputUsage {
+    input_tokens: usize,
+    cache_creation_input_tokens: usize,
+    cache_read_input_tokens: usize,
     output_tokens: usize,
 }
 
@@ -135,6 +193,7 @@ pub(super) struct AnthropicSseEmitter<F> {
     model: String,
     next_index: usize,
     active: Option<(usize, ActiveBlockKind)>,
+    thinking_buf: String,
     has_tool_use: bool,
     emit: F,
 }
@@ -146,6 +205,7 @@ impl<F: FnMut(&str, String) -> bool> AnthropicSseEmitter<F> {
             model,
             next_index: 0,
             active: None,
+            thinking_buf: String::new(),
             has_tool_use: false,
             emit,
         }
@@ -170,6 +230,8 @@ impl<F: FnMut(&str, String) -> bool> AnthropicSseEmitter<F> {
                 stop_sequence: None,
                 usage: AnthropicUsage {
                     input_tokens,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
                     output_tokens: 0,
                 },
             },
@@ -182,7 +244,17 @@ impl<F: FnMut(&str, String) -> bool> AnthropicSseEmitter<F> {
     }
 
     fn close_active(&mut self) -> bool {
-        if let Some((index, _)) = self.active.take() {
+        if let Some((index, kind)) = self.active.take() {
+            if kind == ActiveBlockKind::Thinking {
+                let sig = compute_thinking_signature(&self.thinking_buf);
+                self.thinking_buf.clear();
+                if !self.send(&SseEvent::ContentBlockDelta {
+                    index,
+                    delta: SseDelta::Signature { signature: sig },
+                }) {
+                    return false;
+                }
+            }
             return self.send(&SseEvent::ContentBlockStop { index });
         }
         true
@@ -202,6 +274,7 @@ impl<F: FnMut(&str, String) -> bool> AnthropicSseEmitter<F> {
         let content_block = match kind {
             ActiveBlockKind::Thinking => AnthropicContentBlockOut::Thinking {
                 thinking: String::new(),
+                signature: String::new(),
             },
             ActiveBlockKind::Text => AnthropicContentBlockOut::Text {
                 text: String::new(),
@@ -222,6 +295,7 @@ impl<F: FnMut(&str, String) -> bool> AnthropicSseEmitter<F> {
             let Some(index) = self.ensure_block(ActiveBlockKind::Thinking) else {
                 return false;
             };
+            self.thinking_buf.push_str(&delta.reasoning_content);
             if !self.send(&SseEvent::ContentBlockDelta {
                 index,
                 delta: SseDelta::Thinking {
@@ -282,7 +356,7 @@ impl<F: FnMut(&str, String) -> bool> AnthropicSseEmitter<F> {
     pub(super) fn emit_finish(
         &mut self,
         finish_reason: &str,
-        output_tokens: usize,
+        usage: AnthropicUsage,
         hit_stop_seq: bool,
         stop_sequence: Option<String>,
     ) {
@@ -299,7 +373,12 @@ impl<F: FnMut(&str, String) -> bool> AnthropicSseEmitter<F> {
                     stop_sequence
                 },
             },
-            usage: SseOutputUsage { output_tokens },
+            usage: SseOutputUsage {
+                input_tokens: usage.input_tokens,
+                cache_creation_input_tokens: usage.cache_creation_input_tokens,
+                cache_read_input_tokens: usage.cache_read_input_tokens,
+                output_tokens: usage.output_tokens,
+            },
         });
         let _ = self.send(&SseEvent::MessageStop);
     }
@@ -351,7 +430,12 @@ mod tests {
         assert!(emitter.emit_delta(tail));
         emitter.emit_finish(
             "stop",
-            4,
+            AnthropicUsage {
+                input_tokens: 17,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                output_tokens: 4,
+            },
             parser.is_stopped(),
             parser.matched_stop_sequence().map(str::to_owned),
         );
@@ -362,6 +446,11 @@ mod tests {
         }));
         assert!(events.iter().any(|(e, v)| {
             e == "content_block_delta" && v["delta"]["type"] == "thinking_delta"
+        }));
+        assert!(events.iter().any(|(e, v)| {
+            e == "content_block_delta"
+                && v["delta"]["type"] == "signature_delta"
+                && v["delta"]["signature"].as_str().is_some_and(|s| s.len() == 64)
         }));
         assert!(events.iter().any(|(e, v)| {
             e == "content_block_delta" && v["delta"]["type"] == "text_delta"
@@ -389,7 +478,12 @@ mod tests {
         assert!(stop_em.emit_delta(p2.finish()));
         stop_em.emit_finish(
             "stop",
-            2,
+            AnthropicUsage {
+                input_tokens: 9,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                output_tokens: 2,
+            },
             p2.is_stopped(),
             p2.matched_stop_sequence().map(str::to_owned),
         );

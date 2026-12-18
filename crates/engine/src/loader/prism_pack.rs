@@ -22,7 +22,7 @@ use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use half::{bf16, f16};
@@ -489,6 +489,59 @@ pub fn write_prism_v2_with_meta(
     Ok(meta)
 }
 
+/// Incremental progress snapshot emitted while streaming a Safetensors checkpoint into `.prism`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackProgress {
+    pub bytes_processed: u64,
+    pub total_bytes: u64,
+    pub tensors_done: usize,
+    pub total_tensors: usize,
+}
+
+/// Execution options controlling `.prism` packing progress callbacks and cooperative cancellation.
+#[derive(Clone, Default)]
+pub struct PackOptions {
+    pub progress: Option<Arc<dyn Fn(PackProgress) + Send + Sync>>,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl std::fmt::Debug for PackOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackOptions")
+            .field("has_progress", &self.progress.is_some())
+            .field("cancel", &self.cancel)
+            .finish()
+    }
+}
+
+fn check_pack_cancelled(opts: &PackOptions) -> Result<(), InferError> {
+    if opts
+        .cancel
+        .as_deref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        return Err(InferError::Cancelled);
+    }
+    Ok(())
+}
+
+fn emit_pack_progress(
+    opts: &PackOptions,
+    bytes_processed: u64,
+    total_bytes: u64,
+    tensors_done: usize,
+    total_tensors: usize,
+) {
+    if let Some(cb) = opts.progress.as_ref() {
+        cb(PackProgress {
+            bytes_processed,
+            total_bytes,
+            tensors_done,
+            total_tensors,
+        });
+    }
+}
+
 /// Streams an entire HuggingFace / Safetensors checkpoint directory into a `16KB`-aligned
 /// `.prism` container one tensor at a time (`< 512MB` peak RSS via `MADV_DONTNEED`) and embeds
 /// `PrismArtifactMetaJson` (`engine_version`, `format_version`, `source_sha256`, `quant_scheme`).
@@ -501,17 +554,18 @@ pub fn pack_model_dir_to_prism(
     out_path: &Path,
     quant: QuantizationMode,
 ) -> Result<PrismArtifactMetaJson, InferError> {
-    if crate::loader::gguf::is_gguf_checkpoint_path(model_dir) {
-        return Err(InferError::InvalidArtifact(
-            "GGUF checkpoints are already pre-quantized and must be served directly without packing to .prism; .prism is reserved exclusively for Safetensors checkpoints".to_owned(),
-        ));
-    }
-    if quant == QuantizationMode::GgufNative {
-        return Err(InferError::InvalidArtifact(
-            "QuantizationMode::GgufNative is for direct GGUF execution and cannot be packed into .prism".to_owned(),
-        ));
-    }
-    pack_model_dir_to_prism_inner(device, model_dir, out_path, quant, true)
+    pack_model_dir_to_prism_with_options(device, model_dir, out_path, quant, PackOptions::default())
+}
+
+/// Streams a Safetensors checkpoint directory into `.prism` with progress reporting and cooperative cancellation.
+pub fn pack_model_dir_to_prism_with_options(
+    device: &HalDevice,
+    model_dir: &Path,
+    out_path: &Path,
+    quant: QuantizationMode,
+    opts: PackOptions,
+) -> Result<PrismArtifactMetaJson, InferError> {
+    pack_model_dir_to_prism_inner(device, model_dir, out_path, quant, true, &opts)
 }
 
 fn pack_model_dir_to_prism_inner(
@@ -520,7 +574,9 @@ fn pack_model_dir_to_prism_inner(
     out_path: &Path,
     quant: QuantizationMode,
     acquire_lock: bool,
+    opts: &PackOptions,
 ) -> Result<PrismArtifactMetaJson, InferError> {
+    check_pack_cancelled(opts)?;
     if crate::loader::gguf::is_gguf_checkpoint_path(model_dir) {
         return Err(InferError::InvalidArtifact(
             "GGUF checkpoints are already pre-quantized and must be served directly without packing to .prism; .prism is reserved exclusively for Safetensors checkpoints".to_owned(),
@@ -539,14 +595,25 @@ fn pack_model_dir_to_prism_inner(
             model_dir.display()
         )));
     }
+    let total_tensors = tensor_names.len();
+    let total_bytes: u64 = tensor_names
+        .iter()
+        .filter_map(|name| store.meta(name))
+        .map(|meta| meta.data_len as u64)
+        .sum();
+    check_pack_cancelled(opts)?;
     let source_sha256 = compute_source_fingerprint(model_dir, &store, &tensor_names)?;
+    check_pack_cancelled(opts)?;
     let initial_scheme = expected_prism_pack_scheme(quant);
-    let mut meta = build_artifact_meta(Some(device), source_sha256, initial_scheme, tensor_names.len());
+    let mut meta = build_artifact_meta(Some(device), source_sha256, initial_scheme, total_tensors);
 
     let mut writer = StreamingPrismWriter::begin(out_path, &tensor_names, &meta, acquire_lock)?;
+    emit_pack_progress(opts, 0, total_bytes, 0, total_tensors);
+    let mut bytes_processed = 0u64;
     let mut wrote_w4 = false;
     let mut wrote_w8 = false;
     for (idx, name) in tensor_names.iter().enumerate() {
+        check_pack_cancelled(opts)?;
         let tmeta = store
             .meta(name)
             .cloned()
@@ -617,7 +684,10 @@ fn pack_model_dir_to_prism_inner(
             }
         }
         store.advise_dontneed_tensor(name);
+        bytes_processed = bytes_processed.saturating_add(tmeta.data_len as u64);
+        emit_pack_progress(opts, bytes_processed, total_bytes, idx + 1, total_tensors);
     }
+    check_pack_cancelled(opts)?;
     meta.quant_scheme = if wrote_w4 {
         "w4_hadamard".to_owned()
     } else if wrote_w8 {
@@ -678,7 +748,7 @@ pub fn ensure_or_pack_prism_cache(
     }
 
     drop(store);
-    let meta = pack_model_dir_to_prism_inner(device, model_dir, &prism_path, quant, false)?;
+    let meta = pack_model_dir_to_prism_inner(device, model_dir, &prism_path, quant, false, &PackOptions::default())?;
     update_cache_manifest(cache_dir, &cache_key, &prism_path, &meta)?;
     if max_disk_gb > 0 {
         let max_bytes = max_disk_gb.saturating_mul(1024 * 1024 * 1024);
@@ -1391,11 +1461,31 @@ struct DescriptorSpec<'a> {
     scales_len: u64,
 }
 
+struct TmpFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TmpFileGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TmpFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 struct StreamingPrismWriter {
     target_path: PathBuf,
     tmp_path: PathBuf,
-    _lock: Option<FileLockGuard>,
     writer: BufWriter<File>,
+    tmp_guard: TmpFileGuard,
+    _lock: Option<FileLockGuard>,
     names_blob: Vec<u8>,
     name_spans: Vec<(u32, u32, u64)>,
     descriptors: Vec<[u8; DESCRIPTOR_BYTES]>,
@@ -1464,9 +1554,13 @@ impl StreamingPrismWriter {
 
         Ok(Self {
             target_path: target_path.to_path_buf(),
+            tmp_guard: TmpFileGuard {
+                path: tmp_path.clone(),
+                armed: true,
+            },
             tmp_path,
-            _lock: lock,
             writer: BufWriter::with_capacity(1024 * 1024, file),
+            _lock: lock,
             names_blob,
             name_spans,
             descriptors: vec![[0u8; DESCRIPTOR_BYTES]; names.len()],
@@ -1871,6 +1965,7 @@ impl StreamingPrismWriter {
         drop(file);
 
         std::fs::rename(&self.tmp_path, &self.target_path)?;
+        self.tmp_guard.disarm();
         Ok(())
     }
 }
@@ -2247,312 +2342,4 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use prism_hal::HalDevice;
-    use prism_protocol::{AccelBackend, QuantizationMode};
-
-    use super::{
-        PrismReader, PrismWriteTensor, compute_weight_content_fingerprint, pack_model_dir_to_prism,
-        quant_scheme_name, write_prism_v2,
-    };
-
-    #[test]
-    fn quant_scheme_name_and_prism_pack_metadata_never_mislabel_nvfp4()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::io::Write;
-
-        assert_eq!(
-            quant_scheme_name(QuantizationMode::Nvfp4Native),
-            "nvfp4_native"
-        );
-        assert_eq!(quant_scheme_name(QuantizationMode::Fp8Native), "fp8_native");
-        assert_eq!(
-            quant_scheme_name(QuantizationMode::W4Hadamard),
-            "w4_hadamard"
-        );
-
-        let tmp = tempfile::tempdir()?;
-        let model_dir = tmp.path().join("m");
-        std::fs::create_dir_all(&model_dir)?;
-        let header = r#"{"model.layers.0.self_attn.q_proj.weight":{"dtype":"F32","shape":[4,32],"data_offsets":[0,512]}}"#;
-        let mut st = std::fs::File::create(model_dir.join("model.safetensors"))?;
-        st.write_all(&(header.len() as u64).to_le_bytes())?;
-        st.write_all(header.as_bytes())?;
-        for i in 0..128 {
-            st.write_all(&((i as f32) * 0.01).to_le_bytes())?;
-        }
-        drop(st);
-
-        let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
-        let out_w4 = tmp.path().join("packed_w4.prism");
-        let meta = pack_model_dir_to_prism(
-            &dev,
-            &model_dir,
-            &out_w4,
-            QuantizationMode::Nvfp4Native,
-        )?;
-        // Actually stored W4Hadamard tensors -> metadata must reflect actual stored encoding
-        assert_eq!(meta.quant_scheme, "w4_hadamard");
-        assert_eq!(
-            PrismReader::open(&out_w4)?.metadata().quant_scheme,
-            "w4_hadamard"
-        );
-
-        // Model with only embeddings (no quantized linear tensors) must report "float", never "w4_hadamard"
-        let float_dir = tmp.path().join("m_float");
-        std::fs::create_dir_all(&float_dir)?;
-        let f_hdr = r#"{"model.embed_tokens.weight":{"dtype":"F32","shape":[4,32],"data_offsets":[0,512]}}"#;
-        let mut fst = std::fs::File::create(float_dir.join("model.safetensors"))?;
-        fst.write_all(&(f_hdr.len() as u64).to_le_bytes())?;
-        fst.write_all(f_hdr.as_bytes())?;
-        for i in 0..128 {
-            fst.write_all(&((i as f32) * 0.01).to_le_bytes())?;
-        }
-        drop(fst);
-
-        let out_float = tmp.path().join("packed_float.prism");
-        let float_meta = pack_model_dir_to_prism(
-            &dev,
-            &float_dir,
-            &out_float,
-            QuantizationMode::Nvfp4Native,
-        )?;
-        assert_eq!(float_meta.quant_scheme, "float");
-        assert_eq!(
-            PrismReader::open(&out_float)?.metadata().quant_scheme,
-            "float"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn prism_weight_fingerprint_detects_single_byte_weight_change_at_identical_file_size()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let tmp = tempfile::tempdir()?;
-        let mut weights_a = vec![1.0f32; 4 * 32];
-        let mut weights_b = weights_a.clone();
-        // Flip a single weight value while keeping identical tensor count, shape, and file size.
-        weights_b[73] += 0.25;
-
-        let path_a = tmp.path().join("model_a.prism");
-        let path_b = tmp.path().join("model_b.prism");
-        write_prism_v2(
-            &path_a,
-            &[PrismWriteTensor::F32 {
-                name: "model.layers.0.self_attn.q_proj.weight".to_owned(),
-                shape: vec![4, 32],
-                data: &weights_a,
-            }],
-        )?;
-        write_prism_v2(
-            &path_b,
-            &[PrismWriteTensor::F32 {
-                name: "model.layers.0.self_attn.q_proj.weight".to_owned(),
-                shape: vec![4, 32],
-                data: &weights_b,
-            }],
-        )?;
-
-        assert_eq!(
-            std::fs::metadata(&path_a)?.len(),
-            std::fs::metadata(&path_b)?.len(),
-            "test fixture requires identical .prism file sizes"
-        );
-
-        let reader_a = PrismReader::open(&path_a)?;
-        let reader_b = PrismReader::open(&path_b)?;
-        assert_ne!(
-            reader_a.weight_fingerprint(),
-            reader_b.weight_fingerprint(),
-            "weight_fingerprint must change when weight tensor bytes change at identical size"
-        );
-        assert_ne!(
-            reader_a.metadata().source_sha256,
-            reader_b.metadata().source_sha256,
-            "embedded source_sha256 must also reflect weight tensor content"
-        );
-        assert_eq!(
-            reader_a.weight_fingerprint(),
-            compute_weight_content_fingerprint(&path_a)?
-        );
-        assert_eq!(
-            reader_b.weight_fingerprint(),
-            compute_weight_content_fingerprint(&path_b)?
-        );
-
-        // Also prove 1-byte raw mutation inside the mapped tensor payload changes fingerprint.
-        let mut raw_b_mut = std::fs::read(&path_b)?;
-        let entry = reader_b
-            .entry("model.layers.0.self_attn.q_proj.weight")
-            .ok_or("missing tensor entry")?;
-        let byte_idx = entry.data_offset as usize + 17;
-        raw_b_mut[byte_idx] ^= 0x01;
-        let path_b_mut = tmp.path().join("model_b_mut.prism");
-        std::fs::write(&path_b_mut, &raw_b_mut)?;
-        assert_eq!(
-            std::fs::metadata(&path_b)?.len(),
-            std::fs::metadata(&path_b_mut)?.len()
-        );
-        assert_ne!(
-            compute_weight_content_fingerprint(&path_b)?,
-            compute_weight_content_fingerprint(&path_b_mut)?
-        );
-        weights_a[0] = 1.0;
-        Ok(())
-    }
-
-    #[test]
-    fn streaming_row_chunked_quantization_is_bit_identical_and_bounded()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::io::Write;
-
-        use crate::loader::safetensors::SafeTensorsStore;
-
-        use super::{
-            DEFAULT_GROUP_SIZE, DEFAULT_WHT_BLOCK_SIZE, STREAMING_QUANT_CHUNK_BUDGET_BYTES,
-            STREAMING_QUANT_MAX_CHUNK_ROWS, quantize_matrix_w4_hadamard,
-            quantize_matrix_w8_hadamard, streaming_quant_chunk_rows,
-        };
-
-        // Working F32 chunk buffer must stay strictly <= 16 MiB (and <= 256 rows).
-        for in_dim in [32usize, 128, 4096, 8192, 32_768, 131_072] {
-            let chunk_rows = streaming_quant_chunk_rows(in_dim);
-            assert!(chunk_rows >= 1);
-            assert!(chunk_rows <= STREAMING_QUANT_MAX_CHUNK_ROWS);
-            assert!(
-                chunk_rows * in_dim * std::mem::size_of::<f32>()
-                    <= STREAMING_QUANT_CHUNK_BUDGET_BYTES
-            );
-        }
-
-        // 600 rows exercises 3 chunks (256 + 256 + 88); two tensors test WHT=128 and WHT=32.
-        let tmp = tempfile::tempdir()?;
-        let model_dir = tmp.path().join("chunked_model");
-        std::fs::create_dir_all(&model_dir)?;
-
-        let out_a = 600usize;
-        let in_a = 128usize;
-        let out_b = 300usize;
-        let in_b = 96usize;
-        let bytes_a = out_a * in_a * 4;
-        let bytes_b = out_b * in_b * 4;
-        let header = format!(
-            "{{\"model.layers.0.self_attn.q_proj.weight\":{{\"dtype\":\"F32\",\"shape\":[{out_a},{in_a}],\"data_offsets\":[0,{bytes_a}]}},\"model.layers.0.mlp.down_proj.weight\":{{\"dtype\":\"F32\",\"shape\":[{out_b},{in_b}],\"data_offsets\":[{bytes_a},{}]}}}}",
-            bytes_a + bytes_b
-        );
-        let mut st = std::fs::File::create(model_dir.join("model.safetensors"))?;
-        st.write_all(&(header.len() as u64).to_le_bytes())?;
-        st.write_all(header.as_bytes())?;
-        for r in 0..out_a {
-            for c in 0..in_a {
-                let val = (((r * 131 + c * 17) % 251) as f32 - 125.0) * 0.037;
-                st.write_all(&val.to_le_bytes())?;
-            }
-        }
-        for r in 0..out_b {
-            for c in 0..in_b {
-                let val = (((r * 97 + c * 29) % 199) as f32 - 99.0) * 0.051;
-                st.write_all(&val.to_le_bytes())?;
-            }
-        }
-        drop(st);
-
-        let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
-        let store = SafeTensorsStore::open_dir(&model_dir)?;
-        let (_, full_a) = store.read_f32("model.layers.0.self_attn.q_proj.weight")?;
-        let (_, full_b) = store.read_f32("model.layers.0.mlp.down_proj.weight")?;
-
-        // W8 bit-identical check
-        let prism_w8 = tmp.path().join("stream_w8.prism");
-        pack_model_dir_to_prism(&dev, &model_dir, &prism_w8, QuantizationMode::W8HadamardAuto)?;
-        let r8 = PrismReader::open(&prism_w8)?;
-        for (tname, full, out_d, in_d) in [
-            ("model.layers.0.self_attn.q_proj.weight", &full_a, out_a, in_a),
-            ("model.layers.0.mlp.down_proj.weight", &full_b, out_b, in_b),
-        ] {
-            let expected = quantize_matrix_w8_hadamard(
-                &dev,
-                out_d,
-                in_d,
-                full,
-                DEFAULT_GROUP_SIZE,
-                DEFAULT_WHT_BLOCK_SIZE,
-            )?;
-            let actual = r8.read_w8_matrix(tname)?;
-            assert_eq!(actual.wht_block_size, expected.wht_block_size);
-            assert_eq!(actual.group_size, expected.group_size);
-            assert_eq!(actual.weights_q8, expected.weights_q8);
-            let actual_bits: Vec<u32> = actual.scales.iter().map(|v| v.to_bits()).collect();
-            let expected_bits: Vec<u32> = expected.scales.iter().map(|v| v.to_bits()).collect();
-            assert_eq!(actual_bits, expected_bits);
-        }
-
-        // W4 bit-identical check
-        let prism_w4 = tmp.path().join("stream_w4.prism");
-        pack_model_dir_to_prism(&dev, &model_dir, &prism_w4, QuantizationMode::W4Hadamard)?;
-        let r4 = PrismReader::open(&prism_w4)?;
-        for (tname, full, out_d, in_d) in [
-            ("model.layers.0.self_attn.q_proj.weight", &full_a, out_a, in_a),
-            ("model.layers.0.mlp.down_proj.weight", &full_b, out_b, in_b),
-        ] {
-            let expected = quantize_matrix_w4_hadamard(
-                &dev,
-                out_d,
-                in_d,
-                full,
-                DEFAULT_GROUP_SIZE,
-                DEFAULT_WHT_BLOCK_SIZE,
-            )?;
-            let actual = r4.read_w4_matrix(tname)?;
-            assert_eq!(actual.wht_block_size, expected.wht_block_size);
-            assert_eq!(actual.group_size, expected.group_size);
-            assert_eq!(actual.weights_q4_packed, expected.weights_q4_packed);
-            let actual_bits: Vec<u32> = actual.scales.iter().map(|v| v.to_bits()).collect();
-            let expected_bits: Vec<u32> = expected.scales.iter().map(|v| v.to_bits()).collect();
-            assert_eq!(actual_bits, expected_bits);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn pack_model_dir_to_prism_forbids_gguf_checkpoints() -> Result<(), Box<dyn std::error::Error>> {
-        let tmp = tempfile::tempdir()?;
-        let gguf_dir = tmp.path().join("gguf_model");
-        std::fs::create_dir_all(&gguf_dir)?;
-        std::fs::write(gguf_dir.join("model-Q4_K_M.gguf"), b"GGUF")?;
-
-        let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
-        let out_prism = tmp.path().join("forbidden.prism");
-        let err = pack_model_dir_to_prism(
-            &dev,
-            &gguf_dir,
-            &out_prism,
-            QuantizationMode::W8HadamardAuto,
-        )
-        .err()
-        .ok_or("packing GGUF to .prism must fail fast")?;
-        assert!(
-            err.to_string().contains(".prism is reserved exclusively for Safetensors"),
-            "unexpected error: {err}"
-        );
-        assert!(!out_prism.exists());
-
-        let cache_dir = tmp.path().join("cache");
-        let cache_err = super::ensure_or_pack_prism_cache(
-            &dev,
-            &gguf_dir,
-            &cache_dir,
-            10,
-            QuantizationMode::Auto,
-        )
-        .err()
-        .ok_or("ensure_or_pack_prism_cache on GGUF must fail fast")?;
-        assert!(
-            cache_err
-                .to_string()
-                .contains(".prism is reserved exclusively for Safetensors"),
-            "unexpected cache error: {cache_err}"
-        );
-        Ok(())
-    }
-}
+mod tests;

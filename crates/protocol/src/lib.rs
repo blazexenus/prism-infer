@@ -790,6 +790,38 @@ impl EnterpriseConfig {
     }
 }
 
+/// Default prefix-cache isolation salt policy when a request omits explicit `cache_salt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultSaltPolicy {
+    #[default]
+    LoopbackShared,
+    ApiKeyScoped,
+    RequestLocal,
+}
+
+impl DefaultSaltPolicy {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LoopbackShared => "loopback_shared",
+            Self::ApiKeyScoped => "api_key_scoped",
+            Self::RequestLocal => "request_local",
+        }
+    }
+}
+
+/// `[cache]` prefix-cache isolation configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CacheConfig {
+    #[serde(default)]
+    pub default_salt_policy: DefaultSaltPolicy,
+}
+
 /// Standalone `engine.toml` and embedded host configuration DTO.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -805,6 +837,8 @@ pub struct NativeInferConfig {
     pub models: Vec<ModelSpec>,
     #[serde(default)]
     pub enterprise: EnterpriseConfig,
+    #[serde(default)]
+    pub cache: CacheConfig,
 }
 
 /// In-process inference submission governance envelope.
@@ -898,6 +932,50 @@ pub struct ResidencySwitchRequest {
     pub residency: ResidencyMode,
     #[serde(default)]
     pub reason: String,
+}
+
+/// OpenAI-compatible Predicted Outputs text content part (`{ "type": "text", "text": "..." }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PredictionContentPart {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub text: String,
+}
+
+/// OpenAI-compatible Predicted Outputs content payload (`string` or array of text parts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(untagged)]
+pub enum PredictionContent {
+    Text(String),
+    Parts(Vec<PredictionContentPart>),
+}
+
+/// OpenAI-compatible Predicted Outputs configuration (`prediction`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PredictionConfig {
+    Content { content: PredictionContent },
+}
+
+impl PredictionConfig {
+    /// Extracts and concatenates predicted text content without panicking.
+    #[must_use]
+    pub fn text_content(&self) -> String {
+        match self {
+            Self::Content { content } => match content {
+                PredictionContent::Text(text) => text.clone(),
+                PredictionContent::Parts(parts) => {
+                    parts.iter().map(|part| part.text.as_str()).collect()
+                }
+            },
+        }
+    }
 }
 
 fn default_listen_addr() -> String {
@@ -1173,7 +1251,11 @@ mod tests {
         assert_eq!(cfg.spillover.timeout_ms, 15_000);
         assert!(cfg.api_keys.is_empty());
         assert!(cfg.studio_allowed_roots.is_empty());
-        assert!(super::ServerConfig::default().cors_allowed_origins.is_empty());
+        assert!(
+            super::ServerConfig::default()
+                .cors_allowed_origins
+                .is_empty()
+        );
         assert_eq!(super::ApiKeyRole::default(), super::ApiKeyRole::Inference);
         assert_eq!(super::ApiKeyRole::Inference.as_str(), "inference");
         assert_eq!(super::ApiKeyRole::Admin.as_str(), "admin");
@@ -1197,7 +1279,10 @@ mod tests {
         assert_eq!(super::ModelPullSource::ModelScope.as_str(), "modelscope");
         assert_eq!(super::ModelPullSource::HfMirror.as_str(), "hf_mirror");
         assert_eq!(super::ModelPullSource::HuggingFace.as_str(), "hugging_face");
-        assert_eq!(super::ModelPullSource::OfflineBundle.as_str(), "offline_bundle");
+        assert_eq!(
+            super::ModelPullSource::OfflineBundle.as_str(),
+            "offline_bundle"
+        );
         assert_eq!(
             serde_json::to_string(&super::ModelPullSource::HuggingFace).unwrap_or_default(),
             "\"hugging_face\""
@@ -1233,7 +1318,12 @@ mod tests {
         let json = serde_json::to_string(&schema).unwrap_or_default();
         assert!(json.contains("ServerConfig"));
         assert!(json.contains("HardwareConfig"));
+        assert!(json.contains("CacheConfig"));
         let _openapi_schema = <NativeInferConfig as utoipa::PartialSchema>::schema();
+        let pred_schema = schemars::schema_for!(super::PredictionConfig);
+        let pred_json = serde_json::to_string(&pred_schema).unwrap_or_default();
+        assert!(pred_json.contains("PredictionContent"));
+        let _pred_openapi = <super::PredictionConfig as utoipa::PartialSchema>::schema();
     }
 
     #[test]
@@ -1277,6 +1367,105 @@ mod tests {
         let roundtrip: super::ModelDefaults =
             serde_json::from_str(&serde_json::to_string(&programmatic)?)?;
         assert_eq!(roundtrip, programmatic);
+        Ok(())
+    }
+
+    #[test]
+    fn default_salt_policy_and_cache_config_defaults_and_deserialize()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            super::DefaultSaltPolicy::default(),
+            super::DefaultSaltPolicy::LoopbackShared
+        );
+        for (variant, expected) in [
+            (super::DefaultSaltPolicy::LoopbackShared, "loopback_shared"),
+            (super::DefaultSaltPolicy::ApiKeyScoped, "api_key_scoped"),
+            (super::DefaultSaltPolicy::RequestLocal, "request_local"),
+        ] {
+            assert_eq!(variant.as_str(), expected);
+            let encoded = serde_json::to_string(&variant)?;
+            assert_eq!(encoded, format!("\"{expected}\""));
+            let decoded: super::DefaultSaltPolicy = serde_json::from_str(&encoded)?;
+            assert_eq!(decoded, variant);
+        }
+
+        let default_cache = super::CacheConfig::default();
+        assert_eq!(
+            default_cache.default_salt_policy,
+            super::DefaultSaltPolicy::LoopbackShared
+        );
+
+        let from_empty_cache: super::CacheConfig = serde_json::from_str("{}")?;
+        assert_eq!(from_empty_cache, default_cache);
+
+        let api_scoped: super::CacheConfig =
+            serde_json::from_str(r#"{"default_salt_policy":"api_key_scoped"}"#)?;
+        assert_eq!(
+            api_scoped.default_salt_policy,
+            super::DefaultSaltPolicy::ApiKeyScoped
+        );
+
+        let min_cfg: NativeInferConfig = serde_json::from_str(r#"{"enabled":false}"#)?;
+        assert_eq!(min_cfg.cache, default_cache);
+
+        let explicit_cfg: NativeInferConfig =
+            serde_json::from_str(r#"{"cache":{"default_salt_policy":"request_local"}}"#)?;
+        assert_eq!(
+            explicit_cfg.cache.default_salt_policy,
+            super::DefaultSaltPolicy::RequestLocal
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prediction_config_deserializes_text_and_parts_and_extracts_text_content()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let text_cfg: super::PredictionConfig =
+            serde_json::from_str(r#"{"type":"content","content":"fn main() {}"}"#)?;
+        assert_eq!(
+            text_cfg,
+            super::PredictionConfig::Content {
+                content: super::PredictionContent::Text("fn main() {}".to_owned()),
+            }
+        );
+        assert_eq!(text_cfg.text_content(), "fn main() {}");
+        let text_roundtrip: super::PredictionConfig =
+            serde_json::from_str(&serde_json::to_string(&text_cfg)?)?;
+        assert_eq!(text_roundtrip, text_cfg);
+
+        let parts_json = r#"{"type":"content","content":[{"type":"text","text":"fn main() "},{"type":"text","text":"{\n    println!(\"ok\");\n}"}]}"#;
+        let parts_cfg: super::PredictionConfig = serde_json::from_str(parts_json)?;
+        assert_eq!(
+            parts_cfg,
+            super::PredictionConfig::Content {
+                content: super::PredictionContent::Parts(vec![
+                    super::PredictionContentPart {
+                        kind: "text".to_owned(),
+                        text: "fn main() ".to_owned(),
+                    },
+                    super::PredictionContentPart {
+                        kind: "text".to_owned(),
+                        text: "{\n    println!(\"ok\");\n}".to_owned(),
+                    },
+                ]),
+            }
+        );
+        assert_eq!(
+            parts_cfg.text_content(),
+            "fn main() {\n    println!(\"ok\");\n}"
+        );
+        let parts_roundtrip: super::PredictionConfig =
+            serde_json::from_str(&serde_json::to_string(&parts_cfg)?)?;
+        assert_eq!(parts_roundtrip, parts_cfg);
+
+        let empty_parts: super::PredictionConfig =
+            serde_json::from_str(r#"{"type":"content","content":[]}"#)?;
+        assert_eq!(empty_parts.text_content(), "");
+
+        let invalid = serde_json::from_str::<super::PredictionConfig>(
+            r#"{"type":"unknown","content":"ignored"}"#,
+        );
+        assert!(invalid.is_err());
         Ok(())
     }
 }

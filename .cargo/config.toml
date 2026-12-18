@@ -2,3 +2,4 @@
 tw = "test --workspace"
 cw = "check --workspace"
 nt = "nextest run --workspace"
+xtask = "run --locked --manifest-path xtask/Cargo.toml --"

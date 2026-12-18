@@ -5,8 +5,8 @@ use axum::http::StatusCode;
 use prism_engine::runtime::pool::ModelPool;
 use prism_hal::HalDevice;
 use prism_protocol::{
-    AccelBackend, EngineRuntimeStatus, EnterpriseConfig, HardwareConfig, KvCacheDtype, ModelSpec,
-    ModelTaskKind, QuantizationMode, ResidencyMode, SpilloverConfig,
+    AccelBackend, DefaultSaltPolicy, EngineRuntimeStatus, EnterpriseConfig, HardwareConfig,
+    KvCacheDtype, ModelSpec, ModelTaskKind, QuantizationMode, ResidencyMode, SpilloverConfig,
 };
 use prism_server::adapter::http::{AppState, build_router};
 use prism_server::domain::FileObject;
@@ -502,10 +502,14 @@ async fn http_context_length_exceeded_returns_400_across_endpoints() -> TestResu
             StatusCode::BAD_REQUEST,
             "/v1/messages (stream={stream}) must return 400 on ContextLengthExceeded"
         );
-        let err: ErrorEnvelopeDto = resp.json().await?;
-        assert_eq!(err.error.code.as_deref(), Some("context_length_exceeded"));
-        assert_eq!(err.error.kind, "invalid_request_error");
-        assert!(!err.error.message.is_empty());
+        let err_val: serde_json::Value = resp.json().await?;
+        assert_eq!(err_val["type"].as_str(), Some("error"));
+        assert_eq!(err_val["error"]["type"].as_str(), Some("invalid_request_error"));
+        assert!(
+            err_val["error"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty())
+        );
     }
 
     server.abort();
@@ -655,7 +659,7 @@ async fn http_ten_turn_sse_multiturn_prefix_cache_and_tenant_isolation() -> Test
     write_qwen3_test_model(&model_dir, 512)?;
     let pool = load_qwen3_pool(&model_dir, "mt-qwen", 512)?;
 
-    let state = AppState::new(pool, 2, 16, 5_000);
+    let state = AppState::new(Arc::clone(&pool), 2, 16, 5_000);
     let (base, server) = spawn_server(state).await?;
     let client = reqwest::Client::new();
 
@@ -724,21 +728,49 @@ async fn http_ten_turn_sse_multiturn_prefix_cache_and_tenant_isolation() -> Test
 
     let turn10_msgs = turn10_prompt_messages.ok_or("missing Turn 10 prompt snapshot")?;
 
-    // Anonymous requests (no X-Prism-Cache-Salt) must remain request-local: cached_tokens == 0
-    // on both first and repeated invocations, never leaking session-alpha's prefix cache.
+    // Under default LoopbackShared policy, omitting X-Prism-Cache-Salt never leaks session-alpha
+    // (attempt 1 cached_tokens == 0), while attempt 2 hits loopback:shared (cached_tokens > 0).
+    let (_, lb_1_usage) =
+        send_sse_chat(&client, &base, None, "mt-qwen", &turn10_msgs).await?;
+    let lb_1_cached = lb_1_usage
+        .prompt_tokens_details
+        .as_ref()
+        .ok_or("missing prompt_tokens_details on loopback attempt 1")?
+        .cached_tokens;
+    assert_eq!(
+        lb_1_cached, 0,
+        "loopback attempt 1 without X-Prism-Cache-Salt must not leak session-alpha's cache"
+    );
+    let (_, lb_2_usage) =
+        send_sse_chat(&client, &base, None, "mt-qwen", &turn10_msgs).await?;
+    let lb_2_cached = lb_2_usage
+        .prompt_tokens_details
+        .as_ref()
+        .ok_or("missing prompt_tokens_details on loopback attempt 2")?
+        .cached_tokens;
+    assert!(
+        lb_2_cached > 0,
+        "loopback attempt 2 under default LoopbackShared policy must hit prefix cache"
+    );
+
+    // Under explicit RequestLocal policy, anonymous requests remain strictly uncached (cached_tokens == 0).
+    let rl_state = AppState::new(Arc::clone(&pool), 2, 16, 5_000)
+        .with_default_salt_policy(DefaultSaltPolicy::RequestLocal);
+    let (rl_base, rl_server) = spawn_server(rl_state).await?;
     for attempt in 1..=2 {
         let (_, anon_usage) =
-            send_sse_chat(&client, &base, None, "mt-qwen", &turn10_msgs).await?;
+            send_sse_chat(&client, &rl_base, None, "mt-qwen", &turn10_msgs).await?;
         let anon_cached = anon_usage
             .prompt_tokens_details
             .as_ref()
-            .ok_or("missing prompt_tokens_details on anonymous response")?
+            .ok_or("missing prompt_tokens_details on request-local response")?
             .cached_tokens;
         assert_eq!(
             anon_cached, 0,
-            "anonymous attempt {attempt} without X-Prism-Cache-Salt must have cached_tokens == 0"
+            "RequestLocal attempt {attempt} without X-Prism-Cache-Salt must have cached_tokens == 0"
         );
     }
+    rl_server.abort();
 
     // Distinct cache salt `session-beta` must be strictly isolated from `session-alpha`.
     let (beta_t1_text, beta_t1_usage) =

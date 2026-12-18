@@ -52,6 +52,32 @@ impl Default for SamplingParams {
     }
 }
 
+/// Extended per-request sampling controls kept separate from [`SamplingParams`]
+/// to preserve struct-literal compatibility across the workspace.
+#[derive(Debug, Clone, Default)]
+pub struct SamplingExtensions {
+    pub presence_penalty: f32,
+    pub logit_bias: HashMap<u32, f32>,
+    pub logprobs: bool,
+    pub top_logprobs: u8,
+    pub thinking_budget: Option<u32>,
+}
+
+/// A single candidate token entry inside [`TokenLogprob::top_logprobs`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopLogprobEntry {
+    pub token_id: u32,
+    pub logprob: f32,
+}
+
+/// Log-probability record for a sampled token and its top-k alternatives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TokenLogprob {
+    pub token_id: u32,
+    pub logprob: f32,
+    pub top_logprobs: Vec<TopLogprobEntry>,
+}
+
 #[derive(Debug, Clone)]
 pub struct GenerateChatRequest<'a> {
     pub messages: &'a [ChatMessageInput],

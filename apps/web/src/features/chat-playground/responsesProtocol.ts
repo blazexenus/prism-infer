@@ -1,7 +1,9 @@
-import type { PrismSchemas } from "@prism-infer/sdk";
-import { type PlatformTransport, streamSseEvents } from "@/shared/platform";
+import { buildPrismHeaders, type PrismSchemas } from "@prism-infer/sdk";
+import { streamSseEvents } from "../../shared/platform/sse.ts";
+import type { PlatformTransport } from "../../shared/platform/types.ts";
 import {
   type BuildChatPayloadInput,
+  buildAnthropicMessagesPayload,
   buildOpenAiChatPayload,
   mergeToolCallDeltas,
   validateAndParseToolsJson,
@@ -165,6 +167,28 @@ export function buildResponsesApiPayload(
   });
 }
 
+/** Build the wire payload for any active endpoint (`chat_completions`, `responses`, `anthropic`). */
+export function buildEndpointPayload(
+  input: BuildChatPayloadInput,
+  endpoint: ChatEndpointMode,
+  toolChoice: ToolChoiceSelection,
+): { ok: true; payload: unknown } | { ok: false; error: string } {
+  if (endpoint === "responses") {
+    return buildResponsesApiPayload(input, toolChoice);
+  }
+  const baseBuilt =
+    endpoint === "anthropic" ? buildAnthropicMessagesPayload(input) : buildOpenAiChatPayload(input);
+  if (!baseBuilt.ok) {
+    return baseBuilt;
+  }
+  return attachToolChoiceToPayload(baseBuilt.payload, {
+    toolsEnabled: input.params.toolsEnabled,
+    structuredOutputEnabled: input.params.structuredOutputEnabled,
+    endpoint,
+    toolChoice,
+  });
+}
+
 /** Parse one `/v1/responses` SSE JSON event (`response.*` or `error`). */
 export function parseResponsesStreamEvent(
   rawJson: string,
@@ -225,14 +249,18 @@ export function parseResponsesStreamEvent(
 
   if (eventType === "response.completed") {
     if (isRecord(parsed.response) && isRecord(parsed.response.usage)) {
-      const inputTokens = readOptionalNumber(parsed.response.usage, "input_tokens");
-      const outputTokens = readOptionalNumber(parsed.response.usage, "output_tokens");
-      if (inputTokens !== null || outputTokens !== null) {
+      const usageRec = parsed.response.usage;
+      const inputTokens = readOptionalNumber(usageRec, "input_tokens");
+      const outputTokens = readOptionalNumber(usageRec, "output_tokens");
+      const cachedTokens = isRecord(usageRec.input_tokens_details)
+        ? readOptionalNumber(usageRec.input_tokens_details, "cached_tokens")
+        : null;
+      if (inputTokens !== null || outputTokens !== null || cachedTokens !== null) {
         return {
           usage: {
             promptTokens: inputTokens,
             completionTokens: outputTokens,
-            cachedTokens: null,
+            cachedTokens,
           },
           isMessageStop: true,
         };
@@ -248,6 +276,8 @@ export interface StreamResponsesTurnParams {
   transport: PlatformTransport;
   remoteBaseUrl: string;
   payload: unknown;
+  cacheSalt?: string;
+  noDiskCache?: boolean;
   signal: AbortSignal;
   onUpdate: (patch: Partial<ChatTurn>) => void;
 }
@@ -257,6 +287,8 @@ export async function streamResponsesTurn({
   transport,
   remoteBaseUrl,
   payload,
+  cacheSalt,
+  noDiskCache,
   signal,
   onUpdate,
 }: StreamResponsesTurnParams): Promise<void> {
@@ -268,6 +300,8 @@ export async function streamResponsesTurn({
   let accumulatedToolCalls: ChatToolCall[] = [];
   let promptTokens: number | null = null;
   let completionTokens: number | null = null;
+  let cachedTokens: number | null = null;
+  let cacheStatus: string | null = null;
 
   const routePath = "/v1/responses";
 
@@ -276,12 +310,14 @@ export async function streamResponsesTurn({
       transport.kind === "browser" && remoteBaseUrl
         ? `${remoteBaseUrl.replace(/\/+$/, "")}${routePath}`
         : routePath;
+    const prismHeaders = buildPrismHeaders({ cacheSalt, noDiskCache });
     const response = await transport.fetch(
       new Request(targetUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Accept: "text/event-stream",
+          ...prismHeaders,
         },
         body: JSON.stringify(payload),
         signal,
@@ -296,6 +332,8 @@ export async function streamResponsesTurn({
       });
       return;
     }
+
+    cacheStatus = response.headers.get("x-prism-cache-status");
 
     await streamSseEvents(
       response,
@@ -329,6 +367,9 @@ export async function streamResponsesTurn({
           }
           if (chunk.usage.completionTokens !== null) {
             completionTokens = chunk.usage.completionTokens;
+          }
+          if (chunk.usage.cachedTokens !== null) {
+            cachedTokens = chunk.usage.cachedTokens;
           }
         }
         onUpdate({
@@ -364,8 +405,9 @@ export async function streamResponsesTurn({
         tokPerSec,
         promptTokens,
         completionTokens: effectiveCompletion,
-        cachedTokens: null,
+        cachedTokens,
         elapsedMs,
+        cacheStatus,
       },
     });
   } catch (err) {
@@ -388,8 +430,9 @@ export async function streamResponsesTurn({
               tokPerSec: (deltaChunkCount / elapsedMs) * 1000,
               promptTokens,
               completionTokens: completionTokens ?? deltaChunkCount,
-              cachedTokens: null,
+              cachedTokens,
               elapsedMs,
+              cacheStatus,
             }
           : undefined,
     });

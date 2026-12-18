@@ -17,6 +17,9 @@ services:
     volumes:
       # Replace ../../config/engine.docker.toml with ../../config/engine.toml in production deployments.
       - ../../config/engine.docker.toml:/etc/prism-infer/engine.toml:ro
+      # Host-preinstalled models are mounted read-only at /models for safety.
+      # For Studio Pull/Pack writes, target the writable persistent directory /var/cache/prism-infer/models
+      # inside `prism-cache` (already permitted by `studio_allowed_roots`), or change `:ro` to `:rw` to write directly into /models.
       - ../../models:/models:ro
       - prism-cache:/var/cache/prism-infer
     healthcheck:

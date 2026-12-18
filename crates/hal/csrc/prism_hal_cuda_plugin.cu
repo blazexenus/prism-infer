@@ -1388,3 +1388,10 @@ extern "C" PRISM_HAL_EXPORT int prism_cuda_graph_set_external_moe_provider(
 ) {
     return cg_set_external_moe_provider(model_handle, fetch_fn, release_fn, user_ctx);
 }
+
+extern "C" PRISM_HAL_EXPORT int prism_cuda_graph_attach_qsa_layer(
+    uint64_t model_handle,
+    const PrismQsaLayerDesc* desc
+) {
+    return cg_attach_qsa_layer(model_handle, desc);
+}

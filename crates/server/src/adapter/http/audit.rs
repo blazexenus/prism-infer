@@ -145,10 +145,21 @@ fn extract_usage_tokens_from_value(val: &serde_json::Value) -> Option<u64> {
     if let Some(total) = usage.get("total_tokens").and_then(serde_json::Value::as_u64) {
         return Some(total);
     }
+    let anthropic_input = usage.get("input_tokens").and_then(serde_json::Value::as_u64).map(|i| {
+        let cc = usage
+            .get("cache_creation_input_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let cr = usage
+            .get("cache_read_input_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        i.saturating_add(cc).saturating_add(cr)
+    });
     let prompt = usage
         .get("prompt_tokens")
         .and_then(serde_json::Value::as_u64)
-        .or_else(|| usage.get("input_tokens").and_then(serde_json::Value::as_u64));
+        .or(anthropic_input);
     let completion = usage
         .get("completion_tokens")
         .and_then(serde_json::Value::as_u64)

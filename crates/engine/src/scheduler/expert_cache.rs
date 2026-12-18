@@ -17,8 +17,8 @@ pub use crate::placement::solver::{
 };
 pub use tiered::{
     AdaptiveLookaheadConfig, ColdExpertDispatchLane, ColdExpertRouteQuery, ExpertTierHit,
-    NvmeExpertBacking, TieredExpertPool, TieredPoolStats, TieredResolveStep,
-    select_cold_expert_dispatch_lane,
+    NvmeExpertBacking, TieredExpertPool, TieredPoolStats, TieredPressureShrinkOutcome,
+    TieredResolveStep, select_cold_expert_dispatch_lane,
 };
 
 use super::telemetry::global_telemetry;

@@ -4,7 +4,7 @@
 
 ## Verification Checklist
 
-- [ ] `python3 scripts/check_arch.py` passes
+- [ ] `cargo xtask check-arch` passes
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes
 - [ ] `cargo test --workspace` passes
 - [ ] `pnpm openapi:sync` run and `packages/sdk` updated without drift (if HTTP endpoints or DTOs changed)

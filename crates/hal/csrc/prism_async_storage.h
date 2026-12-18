@@ -21,6 +21,8 @@ extern "C" {
 #define PRISM_STORAGE_ERR_UNSUPPORTED (-4)
 #define PRISM_STORAGE_ERR_NOMEM (-5)
 #define PRISM_STORAGE_ERR_NOT_FOUND (-6)
+#define PRISM_STORAGE_ERR_CANCELLED (-125)
+#define PRISM_IO_ERR_CANCELLED PRISM_STORAGE_ERR_CANCELLED
 
 typedef enum PrismStorageTierKind {
     PRISM_STORAGE_TIER_NVME_LOCAL = 0,
@@ -86,6 +88,7 @@ typedef struct PrismAsyncStorageVTable {
     );
     int (*close_direct)(uint64_t file_handle);
     int (*probe_storage_tier)(const char* path_utf8, PrismStorageProbeInfo* out_info);
+    int32_t (*cancel_batch)(const uint64_t* user_tags, uint32_t count);
 } PrismAsyncStorageVTable;
 
 const PrismAsyncStorageVTable* prism_hal_async_storage_vtable(void);

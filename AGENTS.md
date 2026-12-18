@@ -19,7 +19,7 @@
    - 新增算子、量化、配置与端点须接入真实端到端链路，严禁孤岛模块、静默吞错或 mock 假绿。
 6. **磁盘防爆与日常门禁**：
    - 禁用 `cargo clean`（使用 `pnpm clean:cache` / `cargo sweep --maxsize 15GB`）。
-   - 改动后必须通过 `pnpm lint`（Biome + `python3 scripts/check_arch.py` + `cargo clippy --workspace --all-targets -- -D warnings`）、`pnpm typecheck` 与 `pnpm test`。
+   - 改动后必须通过 `pnpm lint`（Biome + `cargo xtask check-arch` + `cargo clippy --workspace --all-targets -- -D warnings`）、`pnpm typecheck` 与 `pnpm test`（修改 HAL SPIR-V 着色器时额外运行 `cargo xtask check-spirv`）。
 
 ## 2. 唯一真源（SSOT）路由
 

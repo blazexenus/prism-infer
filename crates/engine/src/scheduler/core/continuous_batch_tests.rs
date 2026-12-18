@@ -130,3 +130,42 @@ fn continuous_batch_executes_pressure_yield_swap_pinned_and_recompute_transition
     assert!(planner.cancel_request(2, &mut kv));
     Ok(())
 }
+
+#[test]
+fn continuous_batch_per_request_step_planning_syncs_prefix_and_commits_multi_token_decode()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+    let layout = PagedKvLayout::new(1, 2, 16);
+    let mut kv = GranulePagedKvAllocator::with_total_blocks(32, layout, dev)?;
+    let cfg = ContinuousBatchConfig::new(4, ChunkedPrefillConfig::new(256, 10.0, 0.1));
+    let mut planner = ContinuousBatchPlanner::new(cfg)?;
+
+    planner.enqueue(make_req(10, RequestPriority::Low, 128, false), 8)?;
+    planner.enqueue(make_req(11, RequestPriority::High, 16, false), 4)?;
+    let admitted = planner.admit_ready_requests(&mut kv)?;
+    assert_eq!(admitted, vec![11, 10]);
+
+    // Prefix hit fast-forwards seq 11 directly into Decoding while seq 10 remains Prefilling.
+    planner.sync_prefilled_tokens(11, 16, &mut kv)?;
+    assert_eq!(planner.sequence_state(11).map(|s| s.phase), Some(SequenceExecPhase::Decoding));
+    assert_eq!(planner.sequence_state(10).map(|s| s.phase), Some(SequenceExecPhase::Prefilling));
+
+    // Planning step for seq 10 sees active decoder 11 and switches chunk sizing to Piggyback.
+    let plan_10 = planner.plan_step_for_request(10, &mut kv)?;
+    assert_eq!(plan_10.prefill_mode, PrefillMode::Piggyback);
+    assert_eq!(plan_10.prefill_steps.len(), 1);
+    assert_eq!(plan_10.prefill_steps[0].request_id, 10);
+    assert!(plan_10.decode_steps.is_empty());
+    planner.commit_step(&plan_10, &[], &mut kv);
+
+    // Multi-token speculative decode acceptance finishes seq 11 at max_new_tokens=4 cleanly.
+    assert!(!planner.commit_decoded_tokens(11, 3, false, &mut kv)?);
+    assert!(planner.sequence_state(11).is_some());
+    assert!(planner.commit_decoded_tokens(11, 1, false, &mut kv)?);
+    assert!(planner.sequence_state(11).is_none());
+
+    // Cancelling seq 10 frees remaining KV blocks.
+    assert!(planner.cancel_request(10, &mut kv));
+    assert_eq!(kv.used_blocks(), 0);
+    Ok(())
+}

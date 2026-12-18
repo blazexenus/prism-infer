@@ -1,19 +1,28 @@
 //! Interactive zero-disk-history `rustyline` REPL (`prism chat`).
 
+
+#[path = "repl_export.rs"]
+mod repl_export;
+#[cfg(test)]
+#[path = "repl_tests.rs"]
+mod tests;
+
+use std::path::Path;
+
 use prism_engine::facade::InProcessEngine;
-use prism_protocol::ModelTaskKind;
+use prism_protocol::{KvCacheDtype, ModelTaskKind, QuantizationMode};
 use rustyline::error::ReadlineError;
 use rustyline::history::MemHistory;
 
-use crate::app::config::{parse_backend, parse_quantization};
+use crate::app::config::{build_cli_model_spec, parse_backend, parse_quantization};
 
 use super::client::PrismHttpClient;
-use super::client_dto::ClientChatMessage;
+use super::client_dto::RichClientChatMessage;
 use super::format::MonoStyle;
 use super::run::{
     ChatArgs, MutableParams, TurnOutcome, run_http_turn, run_in_process_turn,
 };
-use super::{CliContext, CliError, ResolvedTarget};
+use super::{CliContext, CliError, ResolvedTarget, detect_local_model_path};
 
 const REPL_PROMPT: &str = "> ";
 const REPL_CONT_PROMPT: &str = "... ";
@@ -32,6 +41,9 @@ enum ChatBackend {
     InProcess {
         engine: InProcessEngine,
         model_id: String,
+        kv_cache_dtype: KvCacheDtype,
+        quantization: QuantizationMode,
+        max_model_len: Option<u32>,
     },
     Http {
         client: PrismHttpClient,
@@ -39,20 +51,38 @@ enum ChatBackend {
     },
 }
 
+impl ChatBackend {
+    fn model_id(&self) -> &str {
+        match self {
+            Self::InProcess { model_id, .. } | Self::Http { model_id, .. } => model_id,
+        }
+    }
+}
+
+use self::repl_export::{RecordedTurn, SaveFormat, apply_param_updates, export_chat_history};
+
 pub async fn execute_chat(ctx: &CliContext, args: ChatArgs) -> Result<(), CliError> {
     let style = ctx.style();
-    let backend = match ctx.resolve_target(&args.target) {
+    let mut backend = match ctx.resolve_target(&args.target) {
         ResolvedTarget::InProcess(local) => {
             let accel = parse_backend(&args.chat.backend)?;
             let quant = parse_quantization(&args.chat.quantization)?;
-            let (engine, model_id) = ctx.init_in_process(
+            let kv_dtype = KvCacheDtype::from(args.chat.kv_cache_dtype);
+            let (engine, model_id) = ctx.init_in_process_with_kv_dtype(
                 &local,
                 accel,
                 ModelTaskKind::Chat,
                 quant,
+                kv_dtype,
                 args.chat.max_model_len,
             )?;
-            ChatBackend::InProcess { engine, model_id }
+            ChatBackend::InProcess {
+                engine,
+                model_id,
+                kv_cache_dtype: kv_dtype,
+                quantization: quant,
+                max_model_len: args.chat.max_model_len,
+            }
         }
         ResolvedTarget::Http { model_id, .. } => {
             let client = ctx.http_client()?;
@@ -78,7 +108,7 @@ pub async fn execute_chat(ctx: &CliContext, args: ChatArgs) -> Result<(), CliErr
     let mut rl = rustyline::Editor::<(), MemHistory>::with_history(rl_cfg, mem_history)
         .map_err(|e| CliError::runtime(format!("failed to initialize REPL editor: {e}")))?;
 
-    let initial_params = MutableParams::from_args(&args.chat);
+    let initial_params = MutableParams::from_args(&args.chat)?;
     let mut params = initial_params.clone();
     let mut system_prompt = args
         .chat
@@ -87,7 +117,7 @@ pub async fn execute_chat(ctx: &CliContext, args: ChatArgs) -> Result<(), CliErr
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let mut history: Vec<ClientChatMessage> = Vec::new();
+    let mut history: Vec<RecordedTurn> = Vec::new();
     let mut stats = SessionStats::default();
 
     loop {
@@ -122,15 +152,15 @@ pub async fn execute_chat(ctx: &CliContext, args: ChatArgs) -> Result<(), CliErr
                 None => break,
             }
         } else if trimmed.starts_with('/') {
-            if !handle_slash_command(
-                trimmed,
-                &mut system_prompt,
-                &mut history,
-                &mut params,
-                &initial_params,
-                &stats,
-                style,
-            ) {
+            let mut session = ReplSessionState {
+                system_prompt: &mut system_prompt,
+                history: &mut history,
+                params: &mut params,
+                initial_params: &initial_params,
+                stats: &stats,
+            };
+            if !handle_slash_command(trimmed, &mut backend, &mut session, style).await
+            {
                 break;
             }
             continue;
@@ -142,23 +172,20 @@ pub async fn execute_chat(ctx: &CliContext, args: ChatArgs) -> Result<(), CliErr
             continue;
         }
 
-        history.push(ClientChatMessage {
-            role: "user".to_owned(),
-            content: input,
+        history.push(RecordedTurn {
+            message: RichClientChatMessage::text("user", input),
+            reasoning_content: None,
         });
         let mut req_msgs = Vec::with_capacity(history.len() + 1);
         if let Some(sys) = &system_prompt {
-            req_msgs.push(ClientChatMessage {
-                role: "system".to_owned(),
-                content: sys.clone(),
-            });
+            req_msgs.push(RichClientChatMessage::text("system", sys.clone()));
         }
-        req_msgs.extend(history.iter().cloned());
+        req_msgs.extend(history.iter().map(|t| t.message.clone()));
 
         let outcome = match &backend {
-            ChatBackend::InProcess { engine, model_id } => {
-                run_in_process_turn(engine, model_id, &req_msgs, &params, true, style).await?
-            }
+            ChatBackend::InProcess {
+                engine, model_id, ..
+            } => run_in_process_turn(engine, model_id, &req_msgs, &params, true, style).await?,
             ChatBackend::Http { client, model_id } => {
                 run_http_turn(client, model_id, &req_msgs, &params, true, style).await?
             }
@@ -170,22 +197,24 @@ pub async fn execute_chat(ctx: &CliContext, args: ChatArgs) -> Result<(), CliErr
                 if partial_content.trim().is_empty() {
                     let _ = history.pop();
                 } else {
-                    history.push(ClientChatMessage {
-                        role: "assistant".to_owned(),
-                        content: partial_content,
+                    history.push(RecordedTurn {
+                        message: RichClientChatMessage::text("assistant", partial_content),
+                        reasoning_content: None,
                     });
                 }
             }
             TurnOutcome::Completed {
                 content,
+                reasoning_content,
                 prompt_tokens,
                 completion_tokens,
                 ttft_ms,
                 elapsed_ms,
+                ..
             } => {
-                history.push(ClientChatMessage {
-                    role: "assistant".to_owned(),
-                    content,
+                history.push(RecordedTurn {
+                    message: RichClientChatMessage::text("assistant", content),
+                    reasoning_content,
                 });
                 stats.turns += 1;
                 stats.total_prompt_tokens += prompt_tokens;
@@ -251,15 +280,25 @@ async fn read_multiline(
     }
 }
 
-fn handle_slash_command(
+struct ReplSessionState<'a> {
+    system_prompt: &'a mut Option<String>,
+    history: &'a mut Vec<RecordedTurn>,
+    params: &'a mut MutableParams,
+    initial_params: &'a MutableParams,
+    stats: &'a SessionStats,
+}
+
+async fn handle_slash_command(
     cmd_line: &str,
-    system_prompt: &mut Option<String>,
-    history: &mut Vec<ClientChatMessage>,
-    params: &mut MutableParams,
-    initial_params: &MutableParams,
-    stats: &SessionStats,
+    backend: &mut ChatBackend,
+    session: &mut ReplSessionState<'_>,
     style: MonoStyle,
 ) -> bool {
+    let system_prompt = &mut *session.system_prompt;
+    let history = &mut *session.history;
+    let params = &mut *session.params;
+    let initial_params = session.initial_params;
+    let stats = session.stats;
     let mut parts = cmd_line.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
     let arg = parts.next().map(str::trim).unwrap_or("");
@@ -270,6 +309,8 @@ fn handle_slash_command(
             println!("{}", style.bold("REPL commands:"));
             println!("  /help                 Show this help");
             println!("  /clear                Clear conversation history");
+            println!("  /model [ID|PATH]      Show/list available models or switch target model");
+            println!("  /save <PATH>          Export session history (.md or .json)");
             println!("  /system [TEXT|clear]  Show, set, or clear system prompt");
             println!("  /think [on|off|auto]  Toggle or set thinking mode");
             println!("  /params [reset|k=v]   Show or update sampling parameters");
@@ -280,6 +321,33 @@ fn handle_slash_command(
         "/clear" => {
             history.clear();
             println!("{}", style.dim("conversation history cleared"));
+        }
+        "/model" => {
+            handle_model_command(arg, backend, style).await;
+        }
+        "/save" => {
+            if arg.is_empty() {
+                println!("usage: /save <path.md|path.json>");
+            } else {
+                match export_chat_history(
+                    Path::new(arg),
+                    backend.model_id(),
+                    system_prompt.as_deref(),
+                    history,
+                ) {
+                    Ok((fmt, count)) => {
+                        let label = match fmt {
+                            SaveFormat::Json => "JSON",
+                            SaveFormat::Markdown => "Markdown",
+                        };
+                        println!(
+                            "{}",
+                            style.dim(&format!("saved {count} message(s) as {label} to {arg}"))
+                        );
+                    }
+                    Err(err) => println!("failed to save session: {err}"),
+                }
+            }
         }
         "/system" => {
             if arg.is_empty() {
@@ -341,42 +409,89 @@ fn handle_slash_command(
     true
 }
 
-fn apply_param_updates(arg: &str, params: &mut MutableParams) {
-    for token in arg.split_whitespace() {
-        let Some((k, v)) = token.split_once('=') else {
-            println!("invalid param '{token}' (expected key=value)");
-            continue;
-        };
-        match k.trim() {
-            "temp" | "temperature" => match v.parse::<f32>() {
-                Ok(val) if val.is_finite() && val >= 0.0 => params.temperature = Some(val),
-                _ => println!("invalid temperature '{v}'"),
-            },
-            "top_p" => match v.parse::<f32>() {
-                Ok(val) if val.is_finite() && val > 0.0 && val <= 1.0 => params.top_p = Some(val),
-                _ => println!("invalid top_p '{v}'"),
-            },
-            "top_k" => match v.parse::<usize>() {
-                Ok(val) => params.top_k = Some(val),
-                _ => println!("invalid top_k '{v}'"),
-            },
-            "min_p" => match v.parse::<f32>() {
-                Ok(val) if val.is_finite() && (0.0..=1.0).contains(&val) => params.min_p = Some(val),
-                _ => println!("invalid min_p '{v}'"),
-            },
-            "repeat_penalty" | "repetition_penalty" => match v.parse::<f32>() {
-                Ok(val) if val.is_finite() && val > 0.0 => params.repeat_penalty = Some(val),
-                _ => println!("invalid repeat_penalty '{v}'"),
-            },
-            "max_tokens" => match v.parse::<usize>() {
-                Ok(val) if val > 0 => params.max_tokens = Some(val),
-                _ => println!("invalid max_tokens '{v}'"),
-            },
-            "seed" => match v.parse::<u64>() {
-                Ok(val) => params.seed = Some(val),
-                _ => println!("invalid seed '{v}'"),
-            },
-            other => println!("unknown param '{other}'"),
+async fn handle_model_command(arg: &str, backend: &mut ChatBackend, style: MonoStyle) {
+    match backend {
+        ChatBackend::Http { client, model_id } => {
+            let list = match client.list_models().await {
+                Ok(l) => l,
+                Err(err) => {
+                    println!("failed to query daemon models: {err}");
+                    return;
+                }
+            };
+            if arg.is_empty() {
+                println!("current model: {}", style.bold(model_id));
+                if list.data.is_empty() {
+                    println!("available models: <none>");
+                } else {
+                    for m in &list.data {
+                        let marker = if m.id == *model_id { "*" } else { " " };
+                        println!(
+                            "  {marker} {}  ({:?}, {})",
+                            m.id,
+                            m.runtime_status,
+                            m.active_backend.as_str()
+                        );
+                    }
+                }
+                return;
+            }
+            if list.data.iter().any(|m| m.id == arg) {
+                *model_id = arg.to_owned();
+                println!("{}", style.dim(&format!("switched model to {model_id}")));
+            } else {
+                let known: Vec<&str> = list.data.iter().map(|m| m.id.as_str()).collect();
+                println!(
+                    "model '{arg}' is not loaded on daemon (available: {})",
+                    if known.is_empty() {
+                        "<none>".to_owned()
+                    } else {
+                        known.join(", ")
+                    }
+                );
+            }
+        }
+        ChatBackend::InProcess {
+            engine,
+            model_id,
+            kv_cache_dtype,
+            quantization,
+            max_model_len,
+        } => {
+            let loaded = engine.list_models();
+            if arg.is_empty() {
+                println!("current model: {} (in-process)", style.bold(model_id));
+                for m in &loaded {
+                    let marker = if m.model_id == *model_id { "*" } else { " " };
+                    println!("  {marker} {}  ({:?})", m.model_id, m.runtime_status);
+                }
+                return;
+            }
+            if loaded.iter().any(|m| m.model_id == arg) {
+                *model_id = arg.to_owned();
+                println!("{}", style.dim(&format!("switched model to {model_id}")));
+                return;
+            }
+            if let Some(local) = detect_local_model_path(Path::new(arg)) {
+                let mut spec = build_cli_model_spec(
+                    &local.model_path,
+                    Some(local.model_id.clone()),
+                    ModelTaskKind::Chat,
+                    *quantization,
+                    max_model_len.unwrap_or(0),
+                );
+                spec.kv_cache_dtype = *kv_cache_dtype;
+                let state = engine.load_model(spec, local.prism_override.as_deref());
+                if state.runtime_status == prism_protocol::EngineRuntimeStatus::Failed {
+                    println!("failed to load model '{}': {}", arg, state.message);
+                } else {
+                    *model_id = state.model_id.clone();
+                    println!("{}", style.dim(&format!("switched model to {model_id}")));
+                }
+            } else {
+                println!("model '{arg}' not found in loaded pool or local filesystem");
+            }
         }
     }
 }
+

@@ -10,6 +10,17 @@ import {
   validateAndParseToolsJson,
 } from "../../features/chat-playground/chatProtocol.ts";
 import { buildEquivalentCurlCommand } from "../../features/chat-playground/curlBuilder.ts";
+import { parseResponsesStreamEvent } from "../../features/chat-playground/responsesProtocol.ts";
+import {
+  createSessionInStore,
+  deleteSessionInStore,
+  exportSessionToJson,
+  exportSessionToMarkdown,
+  loadChatSessionStore,
+  renameSessionInStore,
+  saveChatSessionStore,
+  switchSessionInStore,
+} from "../../features/chat-playground/sessionStore.ts";
 import { DEFAULT_CHAT_PARAMS } from "../../features/chat-playground/types.ts";
 import { streamSseEvents } from "./sse.ts";
 
@@ -264,7 +275,7 @@ test("parseAnthropicStreamEvent handles thinking, text, tool_use, usage, and mes
   assert.equal(sawStop, true);
 });
 
-test("buildEquivalentCurlCommand targets /v1/messages when apiMode is anthropic", () => {
+test("buildEquivalentCurlCommand targets /v1/messages when apiMode is anthropic and includes cache headers", () => {
   const curl = buildEquivalentCurlCommand({
     endpointBase: "http://127.0.0.1:18100",
     modelId: "qwen3-8b",
@@ -272,10 +283,275 @@ test("buildEquivalentCurlCommand targets /v1/messages when apiMode is anthropic"
       ...DEFAULT_CHAT_PARAMS,
       apiMode: "anthropic",
       toolsEnabled: true,
+      cacheSalt: "tenant-alpha",
+      noDiskCache: true,
     },
     samplePrompt: "Weather in Tokyo?",
   });
   assert.match(curl, /\/v1\/messages/);
   assert.match(curl, /anthropic-version: 2023-06-01/);
+  assert.match(curl, /X-Prism-Cache-Salt: tenant-alpha/);
+  assert.match(curl, /X-Prism-No-Disk-Cache: true/);
   assert.match(curl, /get_weather/);
+});
+
+test("buildOpenAiChatPayload and buildAnthropicMessagesPayload serialize multi-turn tool_calls and tool_result", () => {
+  const history = [
+    {
+      id: "u1",
+      role: "user",
+      text: "Check Tokyo weather and time",
+      reasoning: "",
+      attachments: [],
+    },
+    {
+      id: "a1",
+      role: "assistant",
+      text: "Calling tools now.",
+      reasoning: "Need both tools",
+      attachments: [],
+      toolCalls: [
+        { index: 0, id: "call_w", name: "get_weather", argumentsJson: '{"city":"Tokyo"}' },
+        { index: 1, id: "call_t", name: "get_time", argumentsJson: '{"tz":"Asia/Tokyo"}' },
+      ],
+    },
+    {
+      id: "t1",
+      role: "tool",
+      text: '{"temp":"22C"}',
+      reasoning: "",
+      attachments: [],
+      toolCallId: "call_w",
+      toolName: "get_weather",
+    },
+    {
+      id: "t2",
+      role: "tool",
+      text: '{"time":"14:00"}',
+      reasoning: "",
+      attachments: [],
+      toolCallId: "call_t",
+      toolName: "get_time",
+    },
+  ];
+
+  const openAi = buildOpenAiChatPayload({
+    modelId: "qwen3.5-4b",
+    history,
+    userText: "",
+    attachments: [],
+    params: { ...DEFAULT_CHAT_PARAMS, toolsEnabled: true },
+  });
+  assert.equal(openAi.ok, true);
+  if (openAi.ok) {
+    assert.equal(openAi.payload.messages.length, 4);
+    assert.equal(openAi.payload.messages[1]?.role, "assistant");
+    assert.deepEqual(openAi.payload.messages[1]?.tool_calls, [
+      {
+        id: "call_w",
+        type: "function",
+        function: { name: "get_weather", arguments: '{"city":"Tokyo"}' },
+      },
+      {
+        id: "call_t",
+        type: "function",
+        function: { name: "get_time", arguments: '{"tz":"Asia/Tokyo"}' },
+      },
+    ]);
+    assert.deepEqual(openAi.payload.messages[2], {
+      role: "tool",
+      tool_call_id: "call_w",
+      name: "get_weather",
+      content: '{"temp":"22C"}',
+    });
+    assert.deepEqual(openAi.payload.messages[3], {
+      role: "tool",
+      tool_call_id: "call_t",
+      name: "get_time",
+      content: '{"time":"14:00"}',
+    });
+  }
+
+  const anthropic = buildAnthropicMessagesPayload({
+    modelId: "qwen3.5-4b",
+    history,
+    userText: "",
+    attachments: [],
+    params: { ...DEFAULT_CHAT_PARAMS, apiMode: "anthropic", toolsEnabled: true },
+  });
+  assert.equal(anthropic.ok, true);
+  if (anthropic.ok) {
+    assert.equal(anthropic.payload.messages.length, 3);
+    assert.equal(anthropic.payload.messages[1]?.role, "assistant");
+    assert.deepEqual(anthropic.payload.messages[1]?.content, [
+      { type: "thinking", thinking: "Need both tools" },
+      { type: "text", text: "Calling tools now." },
+      { type: "tool_use", id: "call_w", name: "get_weather", input: { city: "Tokyo" } },
+      { type: "tool_use", id: "call_t", name: "get_time", input: { tz: "Asia/Tokyo" } },
+    ]);
+    assert.equal(anthropic.payload.messages[2]?.role, "user");
+    assert.deepEqual(anthropic.payload.messages[2]?.content, [
+      { type: "tool_result", tool_use_id: "call_w", content: '{"temp":"22C"}' },
+      { type: "tool_result", tool_use_id: "call_t", content: '{"time":"14:00"}' },
+    ]);
+  }
+});
+
+test("parseAnthropicStreamEvent and parseResponsesStreamEvent extract cached token metrics", () => {
+  const anthStart = parseAnthropicStreamEvent(
+    JSON.stringify({
+      type: "message_start",
+      message: {
+        id: "msg_cache",
+        usage: {
+          input_tokens: 10,
+          cache_creation_input_tokens: 4,
+          cache_read_input_tokens: 20,
+          output_tokens: 0,
+        },
+      },
+    }),
+    "message_start",
+  );
+  assert.deepEqual(anthStart?.usage, {
+    promptTokens: 34,
+    completionTokens: null,
+    cachedTokens: 20,
+  });
+
+  const anthDelta = parseAnthropicStreamEvent(
+    JSON.stringify({
+      type: "message_delta",
+      delta: { stop_reason: "end_turn" },
+      usage: {
+        input_tokens: 10,
+        cache_creation_input_tokens: 4,
+        cache_read_input_tokens: 20,
+        output_tokens: 12,
+      },
+    }),
+    "message_delta",
+  );
+  assert.deepEqual(anthDelta?.usage, {
+    promptTokens: 34,
+    completionTokens: 12,
+    cachedTokens: 20,
+  });
+
+  const respDone = parseResponsesStreamEvent(
+    JSON.stringify({
+      type: "response.completed",
+      response: {
+        id: "resp_1",
+        usage: {
+          input_tokens: 64,
+          output_tokens: 18,
+          total_tokens: 82,
+          input_tokens_details: { cached_tokens: 48 },
+        },
+      },
+    }),
+    "response.completed",
+  );
+  assert.equal(respDone?.isMessageStop, true);
+  assert.deepEqual(respDone?.usage, {
+    promptTokens: 64,
+    completionTokens: 18,
+    cachedTokens: 48,
+  });
+});
+
+test("sessionStore handles persistence, quota trimming, multi-session CRUD, and Markdown/JSON export", () => {
+  const backing = new Map();
+  const mockStorage = {
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+  };
+
+  let store = loadChatSessionStore(mockStorage);
+  assert.equal(store.sessions.length, 1);
+
+  const firstId = store.activeSessionId;
+  store = renameSessionInStore(store, firstId, "KV Cache Debug");
+  store = createSessionInStore(store, { title: "Tool Loop" });
+  assert.equal(store.sessions.length, 2);
+  const secondId = store.activeSessionId;
+  assert.notEqual(secondId, firstId);
+
+  store = switchSessionInStore(store, firstId);
+  assert.equal(store.activeSessionId, firstId);
+
+  const saveRes = saveChatSessionStore(store, mockStorage);
+  assert.equal(saveRes.persisted, true);
+  assert.equal(saveRes.quotaTrimmed, false);
+
+  const reloaded = loadChatSessionStore(mockStorage);
+  assert.equal(reloaded.activeSessionId, firstId);
+  assert.equal(reloaded.sessions.find((s) => s.id === firstId)?.title, "KV Cache Debug");
+
+  // Simulate quota failure on large inline attachments, verifying graceful fallback trim.
+  const quotaStorage = {
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      if (v.includes("data:image/png;base64,HUGE")) {
+        throw new Error("QuotaExceededError");
+      }
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+  };
+  const withMedia = {
+    ...reloaded,
+    sessions: reloaded.sessions.map((s) =>
+      s.id === firstId
+        ? {
+            ...s,
+            turns: [
+              {
+                id: "u1",
+                role: "user",
+                text: "Describe image",
+                reasoning: "",
+                attachments: [
+                  {
+                    id: "att1",
+                    kind: "image",
+                    name: "img.png",
+                    dataUrl: "data:image/png;base64,HUGE",
+                    sizeBytes: 1024,
+                  },
+                ],
+              },
+            ],
+          }
+        : s,
+    ),
+  };
+  const quotaRes = saveChatSessionStore(withMedia, quotaStorage);
+  assert.equal(quotaRes.persisted, true);
+  assert.equal(quotaRes.quotaTrimmed, true);
+
+  const active = withMedia.sessions.find((s) => s.id === firstId);
+  assert.ok(active);
+  const md = exportSessionToMarkdown(active);
+  assert.match(md, /# KV Cache Debug/);
+  assert.match(md, /Describe image/);
+  const jsonText = exportSessionToJson(active);
+  assert.equal(JSON.parse(jsonText).session.id, firstId);
+
+  const afterDelete = deleteSessionInStore(reloaded, firstId);
+  assert.equal(afterDelete.sessions.length, 1);
+  assert.equal(afterDelete.activeSessionId, secondId);
+
+  // Corrupted storage recovers cleanly.
+  mockStorage.setItem("prism.studio.chat.sessions.v1", "{corrupt");
+  const recovered = loadChatSessionStore(mockStorage);
+  assert.equal(recovered.sessions.length, 1);
 });

@@ -1,6 +1,29 @@
 import createClient, { type Client, type ClientOptions } from "openapi-fetch";
 import type { components, operations, paths } from "./generated/schema.js";
 
+export {
+  buildPrismHeaders,
+  type PrismAuthStyle,
+  type PrismHeaderOptions,
+  PrismHttpError,
+  type PrismHttpErrorOptions,
+  type PrismLane,
+} from "./headers.ts";
+export {
+  type AnthropicMessageStreamEvent,
+  type ChatCompletionChunk,
+  type ChatCompletionChunkChoice,
+  type ChatCompletionChunkDelta,
+  iterateSseEvents,
+  type PrismSseEvent,
+  type PrismSseJsonEvent,
+  type PrismSseOptions,
+  type PrismStreamRequestOptions,
+  streamAnthropicMessages,
+  streamChatCompletions,
+  streamSseJson,
+} from "./sse.ts";
+
 export type PrismClient = Client<paths>;
 export type PrismFetch = NonNullable<ClientOptions["fetch"]>;
 

@@ -30,6 +30,7 @@
 #endif
 
 #include "prism_async_storage.h"
+#include "prism_io_cancel_table.h"
 
 #ifndef SMB2_MAGIC_NUMBER
 #define SMB2_MAGIC_NUMBER 0xFE534D42u
@@ -56,6 +57,7 @@
 #define PRISM_IO_PRIO_COUNT 3u
 #define PRISM_URING_ENTRIES 1024u
 #define PRISM_LINUX_MAX_READ_CHUNK 0x7ffff000u
+#define PRISM_LINUX_CQ_OVERFLOW_CAP 1024u
 
 #if defined(__GNUC__) || defined(__clang__)
 #define PRISM_ATOMIC_LOAD_ACQ_U32(ptr) __atomic_load_n((ptr), __ATOMIC_ACQUIRE)
@@ -102,6 +104,7 @@ typedef struct PrismLinuxReadJob {
     uint64_t bytes_done;
     uint64_t user_tag;
     uint32_t priority;
+    PrismIoCancelEntry* cancel_entry;
     struct PrismLinuxReadJob* next;
 } PrismLinuxReadJob;
 
@@ -129,11 +132,16 @@ static uint64_t g_linux_next_handle = 1u;
 
 static PrismLinuxReadJob* g_job_head[PRISM_IO_PRIO_COUNT] = { NULL, NULL, NULL };
 static PrismLinuxReadJob* g_job_tail[PRISM_IO_PRIO_COUNT] = { NULL, NULL, NULL };
+static PrismIoCancelTable g_linux_cancel_table = PRISM_IO_CANCEL_TABLE_INIT;
 
 static PrismDirectReadCompletion* g_cq_ring = NULL;
 static uint32_t g_cq_cap = 0;
 static uint32_t g_cq_head = 0;
 static uint32_t g_cq_count = 0;
+static uint32_t g_cq_inflight_reserved = 0;
+static PrismDirectReadCompletion g_cq_overflow[PRISM_LINUX_CQ_OVERFLOW_CAP];
+static uint32_t g_cq_overflow_head = 0;
+static uint32_t g_cq_overflow_count = 0;
 
 #if defined(__linux__) && defined(PRISM_HAVE_LINUX_IO_URING)
 #ifndef __NR_io_uring_setup
@@ -153,7 +161,10 @@ typedef struct PrismUringReqCtx {
     uint64_t byte_len;
     uint64_t bytes_done;
     uint64_t user_tag;
+    uint64_t uring_user_data;
     uint32_t priority;
+    PrismIoCancelEntry* cancel_entry;
+    struct PrismUringReqCtx* active_next;
 } PrismUringReqCtx;
 
 typedef struct PrismUringState {
@@ -180,9 +191,48 @@ typedef struct PrismUringState {
 
 static pthread_mutex_t g_uring_sq_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_uring_cq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_uring_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
+static PrismUringReqCtx* g_uring_active_buckets[PRISM_IO_CANCEL_BUCKETS];
+static uint64_t g_next_uring_user_data = 1u;
 static PrismUringState g_uring = {
     0, 0, -1, -1, NULL, 0, NULL, 0, NULL, 0, NULL, NULL, 0, 0, NULL, NULL, NULL, 0, NULL
 };
+
+static uint64_t uring_alloc_user_data(void) {
+    pthread_mutex_lock(&g_uring_ctx_lock);
+    uint64_t val = g_next_uring_user_data++;
+    if (val == 0u) {
+        val = g_next_uring_user_data++;
+    }
+    pthread_mutex_unlock(&g_uring_ctx_lock);
+    return val;
+}
+
+static void uring_register_active_ctx(PrismUringReqCtx* ctx) {
+    uint32_t b = prism_io_cancel_hash(ctx->uring_user_data);
+    pthread_mutex_lock(&g_uring_ctx_lock);
+    ctx->active_next = g_uring_active_buckets[b];
+    g_uring_active_buckets[b] = ctx;
+    pthread_mutex_unlock(&g_uring_ctx_lock);
+}
+
+static PrismUringReqCtx* uring_take_active_ctx(uint64_t uring_user_data) {
+    uint32_t b = prism_io_cancel_hash(uring_user_data);
+    pthread_mutex_lock(&g_uring_ctx_lock);
+    PrismUringReqCtx** link = &g_uring_active_buckets[b];
+    while (*link != NULL) {
+        PrismUringReqCtx* cur = *link;
+        if (cur->uring_user_data == uring_user_data) {
+            *link = cur->active_next;
+            cur->active_next = NULL;
+            pthread_mutex_unlock(&g_uring_ctx_lock);
+            return cur;
+        }
+        link = &cur->active_next;
+    }
+    pthread_mutex_unlock(&g_uring_ctx_lock);
+    return NULL;
+}
 
 static int sys_io_uring_setup(uint32_t entries, struct io_uring_params* params) {
     return (int)syscall(__NR_io_uring_setup, entries, params);
@@ -372,61 +422,80 @@ static void drain_wake_eventfd(void) {
 #endif
 }
 
-static void push_completion_locked(uint64_t user_tag, uint64_t bytes_read, int32_t status) {
-    if (g_cq_count == g_cq_cap) {
-        uint32_t new_cap = (g_cq_cap == 0) ? 256u : (g_cq_cap * 2u);
-        PrismDirectReadCompletion* new_ring =
-            (PrismDirectReadCompletion*)calloc(new_cap, sizeof(PrismDirectReadCompletion));
-        if (new_ring == NULL) {
-            return;
-        }
-        for (uint32_t i = 0; i < g_cq_count; ++i) {
-            uint32_t idx = (g_cq_head + i) % g_cq_cap;
-            new_ring[i] = g_cq_ring[idx];
-        }
-        free(g_cq_ring);
-        g_cq_ring = new_ring;
-        g_cq_cap = new_cap;
-        g_cq_head = 0;
+static int ensure_cq_capacity_locked(uint32_t min_cap) {
+    if (min_cap <= g_cq_cap) {
+        return PRISM_STORAGE_OK;
     }
-    uint32_t tail = (g_cq_head + g_cq_count) % g_cq_cap;
-    g_cq_ring[tail].user_tag = user_tag;
-    g_cq_ring[tail].bytes_read = bytes_read;
-    g_cq_ring[tail].status = status;
-    g_cq_ring[tail].reserved = 0;
-    g_cq_count += 1;
+    uint32_t new_cap = (g_cq_cap == 0u) ? 256u : g_cq_cap;
+    while (new_cap < min_cap) {
+        if (new_cap > (UINT32_MAX / 2u)) {
+            new_cap = min_cap;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    PrismDirectReadCompletion* new_ring =
+        (PrismDirectReadCompletion*)calloc(new_cap, sizeof(PrismDirectReadCompletion));
+    if (new_ring == NULL && new_cap > min_cap) {
+        new_cap = min_cap;
+        new_ring =
+            (PrismDirectReadCompletion*)calloc(new_cap, sizeof(PrismDirectReadCompletion));
+    }
+    if (new_ring == NULL) {
+        return PRISM_STORAGE_ERR_NOMEM;
+    }
+    for (uint32_t i = 0; i < g_cq_count; ++i) {
+        uint32_t idx = (g_cq_head + i) % g_cq_cap;
+        new_ring[i] = g_cq_ring[idx];
+    }
+    free(g_cq_ring);
+    g_cq_ring = new_ring;
+    g_cq_cap = new_cap;
+    g_cq_head = 0u;
+    return PRISM_STORAGE_OK;
+}
+
+static void push_completion_locked(uint64_t user_tag, uint64_t bytes_read, int32_t status) {
+    if (g_cq_inflight_reserved > 0u) {
+        g_cq_inflight_reserved -= 1u;
+    }
+    if (g_cq_count == g_cq_cap) {
+        uint32_t try_cap = (g_cq_cap == 0u)
+            ? 256u
+            : ((g_cq_cap <= (UINT32_MAX / 2u)) ? (g_cq_cap * 2u) : (g_cq_cap + 1u));
+        if (ensure_cq_capacity_locked(try_cap) != PRISM_STORAGE_OK) {
+            (void)ensure_cq_capacity_locked(g_cq_cap + 1u);
+        }
+    }
+    if (g_cq_count < g_cq_cap) {
+        uint32_t tail = (g_cq_head + g_cq_count) % g_cq_cap;
+        g_cq_ring[tail].user_tag = user_tag;
+        g_cq_ring[tail].bytes_read = bytes_read;
+        g_cq_ring[tail].status = status;
+        g_cq_ring[tail].reserved = 0u;
+        g_cq_count += 1u;
+    } else if (g_cq_overflow_count < PRISM_LINUX_CQ_OVERFLOW_CAP) {
+        uint32_t otail = (g_cq_overflow_head + g_cq_overflow_count) % PRISM_LINUX_CQ_OVERFLOW_CAP;
+        g_cq_overflow[otail].user_tag = user_tag;
+        g_cq_overflow[otail].bytes_read = bytes_read;
+        g_cq_overflow[otail].status = status;
+        g_cq_overflow[otail].reserved = 0u;
+        g_cq_overflow_count += 1u;
+    }
     pthread_cond_broadcast(&g_linux_cq_cond);
     signal_wake_eventfd();
 }
 
-static int pread_exact(
-    int fd,
-    void* dst_ptr,
-    uint64_t byte_len,
-    uint64_t file_offset,
-    uint64_t* out_bytes_read
+static void linux_emit_completion(
+    uint64_t user_tag,
+    uint64_t bytes_read,
+    int32_t status,
+    void* ctx
 ) {
-    uint8_t* dst = (uint8_t*)dst_ptr;
-    uint64_t total = 0;
-    while (total < byte_len) {
-        uint64_t rem = byte_len - total;
-        size_t chunk = (rem > (uint64_t)PRISM_LINUX_MAX_READ_CHUNK)
-            ? (size_t)PRISM_LINUX_MAX_READ_CHUNK
-            : (size_t)rem;
-        ssize_t n = pread(fd, dst + total, chunk, (off_t)(file_offset + total));
-        if (n > 0) {
-            total += (uint64_t)n;
-        } else if (n == 0) {
-            break;
-        } else if (errno == EINTR) {
-            continue;
-        } else {
-            *out_bytes_read = total;
-            return PRISM_STORAGE_ERR_IO;
-        }
-    }
-    *out_bytes_read = total;
-    return PRISM_STORAGE_OK;
+    (void)ctx;
+    pthread_mutex_lock(&g_linux_lock);
+    push_completion_locked(user_tag, bytes_read, status);
+    pthread_mutex_unlock(&g_linux_lock);
 }
 
 static PrismLinuxReadJob* pop_next_priority_job_locked(void) {
@@ -466,17 +535,23 @@ static void* linux_io_worker_main(void* arg) {
         int fd = job->entry->fd;
         pthread_mutex_unlock(&g_linux_lock);
 
-        uint64_t chunk_bytes = 0;
-        uint8_t* dst = (uint8_t*)job->dst_ptr + job->bytes_done;
-        uint64_t remain = job->byte_len - job->bytes_done;
-        int rc = pread_exact(fd, dst, remain, job->file_offset + job->bytes_done, &chunk_bytes);
-        uint64_t total_read = job->bytes_done + chunk_bytes;
+        int rc = PRISM_STORAGE_ERR_CANCELLED;
+        uint64_t total_read = 0u;
+        if (prism_io_cancel_try_start(job->cancel_entry)) {
+            uint64_t chunk_bytes = 0u;
+            uint8_t* dst = (uint8_t*)job->dst_ptr + job->bytes_done;
+            uint64_t remain = job->byte_len - job->bytes_done;
+            rc = prism_io_pread_exact_cancellable(
+                fd, dst, remain, job->file_offset + job->bytes_done, job->cancel_entry, &chunk_bytes);
+            total_read = job->bytes_done + chunk_bytes;
+        }
 
         pthread_mutex_lock(&g_linux_lock);
-        push_completion_locked(job->user_tag, total_read, rc);
         release_linux_file_entry_locked(job->entry);
         pthread_mutex_unlock(&g_linux_lock);
-
+        prism_io_cancel_finish(
+            &g_linux_cancel_table, job->cancel_entry, total_read, rc, linux_emit_completion, NULL);
+        prism_io_cancel_release(job->cancel_entry);
         free(job);
     }
     return NULL;
@@ -492,6 +567,7 @@ static void start_linux_workers_once(void) {
     }
 }
 
+#if defined(__linux__) && defined(PRISM_HAVE_LINUX_IO_URING)
 static void enqueue_fallback_job(
     PrismLinuxFileEntry* entry,
     uint64_t file_offset,
@@ -499,15 +575,29 @@ static void enqueue_fallback_job(
     uint64_t byte_len,
     uint64_t bytes_done,
     uint64_t user_tag,
-    uint32_t priority
+    uint32_t priority,
+    PrismIoCancelEntry* cancel_entry
 ) {
+    if (!prism_io_cancel_transition_to_worker(&g_linux_cancel_table, cancel_entry)) {
+        pthread_mutex_lock(&g_linux_lock);
+        release_linux_file_entry_locked(entry);
+        pthread_mutex_unlock(&g_linux_lock);
+        prism_io_cancel_finish(
+            &g_linux_cancel_table, cancel_entry, 0u, PRISM_STORAGE_ERR_CANCELLED,
+            linux_emit_completion, NULL);
+        prism_io_cancel_release(cancel_entry);
+        return;
+    }
     pthread_once(&g_linux_workers_once, start_linux_workers_once);
     PrismLinuxReadJob* job = (PrismLinuxReadJob*)calloc(1, sizeof(PrismLinuxReadJob));
     if (job == NULL) {
         pthread_mutex_lock(&g_linux_lock);
-        push_completion_locked(user_tag, bytes_done, PRISM_STORAGE_ERR_NOMEM);
         release_linux_file_entry_locked(entry);
         pthread_mutex_unlock(&g_linux_lock);
+        prism_io_cancel_finish(
+            &g_linux_cancel_table, cancel_entry, bytes_done, PRISM_STORAGE_ERR_NOMEM,
+            linux_emit_completion, NULL);
+        prism_io_cancel_release(cancel_entry);
         return;
     }
     job->entry = entry;
@@ -517,6 +607,7 @@ static void enqueue_fallback_job(
     job->bytes_done = bytes_done;
     job->user_tag = user_tag;
     job->priority = priority;
+    job->cancel_entry = cancel_entry;
 
     pthread_mutex_lock(&g_linux_lock);
     push_priority_job_locked(job);
@@ -524,7 +615,62 @@ static void enqueue_fallback_job(
     pthread_mutex_unlock(&g_linux_lock);
 }
 
-#if defined(__linux__) && defined(PRISM_HAVE_LINUX_IO_URING)
+static void uring_complete_ctx(PrismUringReqCtx* ctx, uint64_t bytes, int32_t status) {
+    pthread_mutex_lock(&g_linux_lock);
+    release_linux_file_entry_locked(ctx->entry);
+    pthread_mutex_unlock(&g_linux_lock);
+    prism_io_cancel_finish(
+        &g_linux_cancel_table, ctx->cancel_entry, bytes, status, linux_emit_completion, NULL);
+    prism_io_cancel_release(ctx->cancel_entry);
+    free(ctx);
+}
+
+static void uring_fallback_ctx(PrismUringReqCtx* ctx) {
+    enqueue_fallback_job(
+        ctx->entry, ctx->file_offset, ctx->dst_ptr, ctx->byte_len,
+        ctx->bytes_done, ctx->user_tag, ctx->priority, ctx->cancel_entry);
+    free(ctx);
+}
+
+static int uring_submit_cancel_locked(uint64_t target_uring_user_data) {
+    if (target_uring_user_data == 0u ||
+        !PRISM_ATOMIC_LOAD_ACQ_I32(&g_uring.enabled) ||
+        PRISM_ATOMIC_LOAD_ACQ_I32(&g_uring.sq_degraded)) {
+        return -1;
+    }
+    pthread_mutex_lock(&g_uring_sq_lock);
+    if (!PRISM_ATOMIC_LOAD_ACQ_I32(&g_uring.enabled) ||
+        PRISM_ATOMIC_LOAD_ACQ_I32(&g_uring.sq_degraded)) {
+        pthread_mutex_unlock(&g_uring_sq_lock);
+        return -1;
+    }
+    uint32_t head = PRISM_ATOMIC_LOAD_ACQ_U32(g_uring.sq_head);
+    uint32_t tail = *g_uring.sq_tail;
+    if ((tail - head) >= g_uring.sq_ring_entries) {
+        pthread_mutex_unlock(&g_uring_sq_lock);
+        return -1;
+    }
+    uint32_t idx = tail & g_uring.sq_ring_mask;
+    struct io_uring_sqe* sqe = &g_uring.sqes[idx];
+    memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = IORING_OP_ASYNC_CANCEL;
+    sqe->addr = target_uring_user_data;
+    sqe->user_data = 0u;
+    g_uring.sq_array[idx] = idx;
+    PRISM_ATOMIC_STORE_REL_U32(g_uring.sq_tail, tail + 1u);
+
+    int rc = 0;
+    do {
+        rc = sys_io_uring_enter(g_uring.ring_fd, 1u, 0u, 0u, NULL);
+    } while (rc < 0 && errno == EINTR);
+    pthread_mutex_unlock(&g_uring_sq_lock);
+
+    if (rc < 0) {
+        PRISM_ATOMIC_STORE_REL_I32(&g_uring.sq_degraded, 1);
+    }
+    return 0;
+}
+
 static void uring_fill_read_sqe(struct io_uring_sqe* sqe, PrismUringReqCtx* ctx) {
     memset(sqe, 0, sizeof(*sqe));
     sqe->opcode = IORING_OP_READ;
@@ -537,10 +683,14 @@ static void uring_fill_read_sqe(struct io_uring_sqe* sqe, PrismUringReqCtx* ctx)
     sqe->len = (remain > (uint64_t)PRISM_LINUX_MAX_READ_CHUNK)
         ? PRISM_LINUX_MAX_READ_CHUNK
         : (uint32_t)remain;
-    sqe->user_data = (uint64_t)(uintptr_t)ctx;
+    sqe->user_data = ctx->uring_user_data;
 }
 
 static int uring_submit_one_or_fallback(PrismUringReqCtx* ctx) {
+    if (prism_io_cancel_is_requested(ctx->cancel_entry)) {
+        uring_complete_ctx(ctx, 0u, PRISM_STORAGE_ERR_CANCELLED);
+        return -2;
+    }
     if (!PRISM_ATOMIC_LOAD_ACQ_I32(&g_uring.enabled) ||
         PRISM_ATOMIC_LOAD_ACQ_I32(&g_uring.sq_degraded)) {
         return -1;
@@ -559,6 +709,7 @@ static int uring_submit_one_or_fallback(PrismUringReqCtx* ctx) {
         return -1;
     }
 
+    uring_register_active_ctx(ctx);
     uint32_t idx = tail & g_uring.sq_ring_mask;
     uring_fill_read_sqe(&g_uring.sqes[idx], ctx);
     g_uring.sq_array[idx] = idx;
@@ -569,19 +720,37 @@ static int uring_submit_one_or_fallback(PrismUringReqCtx* ctx) {
         rc = sys_io_uring_enter(g_uring.ring_fd, 1u, 0u, 0u, NULL);
     } while (rc < 0 && errno == EINTR);
 
-    pthread_mutex_unlock(&g_uring_sq_lock);
-
-    if (rc < 0) {
-        /* sq_tail was already published to the kernel ring; mark SQ degraded and do not free/double-complete ctx. */
-        PRISM_ATOMIC_STORE_REL_I32(&g_uring.sq_degraded, 1);
+    if (rc <= 0) {
+        uint32_t sq_head_now = PRISM_ATOMIC_LOAD_ACQ_U32(g_uring.sq_head);
+        if ((uint32_t)(sq_head_now - tail) == 0u) {
+            PRISM_ATOMIC_STORE_REL_I32(&g_uring.sq_degraded, 1);
+            pthread_mutex_unlock(&g_uring_sq_lock);
+            PrismUringReqCtx* taken = uring_take_active_ctx(ctx->uring_user_data);
+            if (taken != NULL) {
+                uring_complete_ctx(taken, taken->bytes_done, PRISM_STORAGE_ERR_IO);
+            }
+            return -2;
+        }
+        if (rc < 0) {
+            PRISM_ATOMIC_STORE_REL_I32(&g_uring.sq_degraded, 1);
+        }
     }
+
+    pthread_mutex_unlock(&g_uring_sq_lock);
     return 0;
 }
 
 typedef struct PrismReapedCqeItem {
-    PrismUringReqCtx* ctx;
+    uint64_t uring_user_data;
     int32_t res;
 } PrismReapedCqeItem;
+
+static void linux_uring_cancel_external(void* aux) {
+    const PrismUringReqCtx* target_ctx = (const PrismUringReqCtx*)aux;
+    if (target_ctx != NULL) {
+        (void)uring_submit_cancel_locked(target_ctx->uring_user_data);
+    }
+}
 
 static void uring_reap_cqes(void) {
     if (!PRISM_ATOMIC_LOAD_ACQ_I32(&g_uring.enabled)) {
@@ -601,7 +770,7 @@ static void uring_reap_cqes(void) {
         uint32_t tail = PRISM_ATOMIC_LOAD_ACQ_U32(g_uring.cq_tail);
         while (head != tail && batch_len < 64u) {
             struct io_uring_cqe* cqe = &g_uring.cqes[head & g_uring.cq_ring_mask];
-            batch[batch_len].ctx = (PrismUringReqCtx*)(uintptr_t)cqe->user_data;
+            batch[batch_len].uring_user_data = cqe->user_data;
             batch[batch_len].res = cqe->res;
             batch_len += 1u;
             head += 1u;
@@ -616,82 +785,45 @@ static void uring_reap_cqes(void) {
         }
 
         for (uint32_t i = 0; i < batch_len; ++i) {
-            PrismUringReqCtx* ctx = batch[i].ctx;
+            uint64_t key = batch[i].uring_user_data;
             int32_t res = batch[i].res;
+            if (key == 0u) {
+                continue;
+            }
+            PrismUringReqCtx* ctx = uring_take_active_ctx(key);
             if (ctx == NULL) {
                 continue;
             }
-
+            if (res == -ECANCELED || prism_io_cancel_is_requested(ctx->cancel_entry)) {
+                uring_complete_ctx(ctx, 0u, PRISM_STORAGE_ERR_CANCELLED);
+                continue;
+            }
             if (res == -EINTR || res == -EAGAIN) {
-                if (uring_submit_one_or_fallback(ctx) != 0) {
-                    enqueue_fallback_job(
-                        ctx->entry,
-                        ctx->file_offset,
-                        ctx->dst_ptr,
-                        ctx->byte_len,
-                        ctx->bytes_done,
-                        ctx->user_tag,
-                        ctx->priority
-                    );
-                    free(ctx);
+                if (uring_submit_one_or_fallback(ctx) == -1) {
+                    uring_fallback_ctx(ctx);
                 }
                 continue;
             }
-
             if (res == -EINVAL || res == -ENOSYS || res == -EOPNOTSUPP || res == -EPERM) {
-                enqueue_fallback_job(
-                    ctx->entry,
-                    ctx->file_offset,
-                    ctx->dst_ptr,
-                    ctx->byte_len,
-                    ctx->bytes_done,
-                    ctx->user_tag,
-                    ctx->priority
-                );
-                free(ctx);
+                uring_fallback_ctx(ctx);
                 continue;
             }
-
             if (res < 0) {
-                pthread_mutex_lock(&g_linux_lock);
-                push_completion_locked(ctx->user_tag, ctx->bytes_done, PRISM_STORAGE_ERR_IO);
-                release_linux_file_entry_locked(ctx->entry);
-                pthread_mutex_unlock(&g_linux_lock);
-                free(ctx);
+                uring_complete_ctx(ctx, ctx->bytes_done, PRISM_STORAGE_ERR_IO);
                 continue;
             }
-
             if (res == 0) {
-                pthread_mutex_lock(&g_linux_lock);
-                push_completion_locked(ctx->user_tag, ctx->bytes_done, PRISM_STORAGE_OK);
-                release_linux_file_entry_locked(ctx->entry);
-                pthread_mutex_unlock(&g_linux_lock);
-                free(ctx);
+                uring_complete_ctx(ctx, ctx->bytes_done, PRISM_STORAGE_OK);
                 continue;
             }
-
             ctx->bytes_done += (uint64_t)res;
             if (ctx->bytes_done < ctx->byte_len) {
-                if (uring_submit_one_or_fallback(ctx) != 0) {
-                    enqueue_fallback_job(
-                        ctx->entry,
-                        ctx->file_offset,
-                        ctx->dst_ptr,
-                        ctx->byte_len,
-                        ctx->bytes_done,
-                        ctx->user_tag,
-                        ctx->priority
-                    );
-                    free(ctx);
+                if (uring_submit_one_or_fallback(ctx) == -1) {
+                    uring_fallback_ctx(ctx);
                 }
                 continue;
             }
-
-            pthread_mutex_lock(&g_linux_lock);
-            push_completion_locked(ctx->user_tag, ctx->bytes_done, PRISM_STORAGE_OK);
-            release_linux_file_entry_locked(ctx->entry);
-            pthread_mutex_unlock(&g_linux_lock);
-            free(ctx);
+            uring_complete_ctx(ctx, ctx->bytes_done, PRISM_STORAGE_OK);
         }
     }
 }
@@ -807,6 +939,18 @@ static int linux_submit_batch_read(const PrismDirectReadReq* reqs, uint32_t coun
             return PRISM_STORAGE_ERR_INVALID;
         }
     }
+    uint64_t cq_needed64 =
+        (uint64_t)g_cq_count + (uint64_t)g_cq_inflight_reserved + (uint64_t)count;
+    if (cq_needed64 > (uint64_t)UINT32_MAX ||
+        ensure_cq_capacity_locked((uint32_t)cq_needed64) != PRISM_STORAGE_OK) {
+        for (uint32_t i = 0; i < count; ++i) {
+            release_linux_file_entry_locked(entries[i]);
+        }
+        free(entries);
+        pthread_mutex_unlock(&g_linux_lock);
+        return PRISM_STORAGE_ERR_NOMEM;
+    }
+    g_cq_inflight_reserved += count;
     pthread_mutex_unlock(&g_linux_lock);
 
 #if defined(__linux__) && defined(PRISM_HAVE_LINUX_IO_URING)
@@ -814,8 +958,14 @@ static int linux_submit_batch_read(const PrismDirectReadReq* reqs, uint32_t coun
         !PRISM_ATOMIC_LOAD_ACQ_I32(&g_uring.sq_degraded)) {
         PrismUringReqCtx** ctxs =
             (PrismUringReqCtx**)calloc(count, sizeof(PrismUringReqCtx*));
-        if (ctxs == NULL) {
+        PrismUringReqCtx** staged_ctxs =
+            (PrismUringReqCtx**)calloc(count, sizeof(PrismUringReqCtx*));
+        if (ctxs == NULL || staged_ctxs == NULL) {
+            free(staged_ctxs);
+            free(ctxs);
             pthread_mutex_lock(&g_linux_lock);
+            g_cq_inflight_reserved =
+                (g_cq_inflight_reserved >= count) ? (g_cq_inflight_reserved - count) : 0u;
             for (uint32_t i = 0; i < count; ++i) {
                 release_linux_file_entry_locked(entries[i]);
             }
@@ -826,15 +976,27 @@ static int linux_submit_batch_read(const PrismDirectReadReq* reqs, uint32_t coun
 
         for (uint32_t i = 0; i < count; ++i) {
             ctxs[i] = (PrismUringReqCtx*)calloc(1, sizeof(PrismUringReqCtx));
-            if (ctxs[i] == NULL) {
-                pthread_mutex_lock(&g_linux_lock);
+            if (ctxs[i] != NULL) {
+                ctxs[i]->uring_user_data = uring_alloc_user_data();
+            }
+            PrismIoCancelEntry* ce = (ctxs[i] != NULL)
+                ? prism_io_cancel_register(&g_linux_cancel_table, reqs[i].user_tag, 1u, ctxs[i])
+                : NULL;
+            if (ctxs[i] == NULL || ce == NULL) {
+                free(ctxs[i]);
                 for (uint32_t j = 0; j < i; ++j) {
+                    prism_io_cancel_unregister(&g_linux_cancel_table, ctxs[j]->cancel_entry);
+                    prism_io_cancel_release(ctxs[j]->cancel_entry);
                     free(ctxs[j]);
                 }
+                pthread_mutex_lock(&g_linux_lock);
+                g_cq_inflight_reserved =
+                    (g_cq_inflight_reserved >= count) ? (g_cq_inflight_reserved - count) : 0u;
                 for (uint32_t j = 0; j < count; ++j) {
                     release_linux_file_entry_locked(entries[j]);
                 }
                 pthread_mutex_unlock(&g_linux_lock);
+                free(staged_ctxs);
                 free(ctxs);
                 free(entries);
                 return PRISM_STORAGE_ERR_NOMEM;
@@ -846,9 +1008,11 @@ static int linux_submit_batch_read(const PrismDirectReadReq* reqs, uint32_t coun
             ctxs[i]->bytes_done = 0;
             ctxs[i]->user_tag = reqs[i].user_tag;
             ctxs[i]->priority = reqs[i].priority;
+            ctxs[i]->cancel_entry = ce;
         }
 
         uint32_t staged_count = 0;
+        uint32_t first_unsubmitted = 0;
 
         pthread_mutex_lock(&g_uring_sq_lock);
         if (PRISM_ATOMIC_LOAD_ACQ_I32(&g_uring.enabled) &&
@@ -866,14 +1030,16 @@ static int linux_submit_batch_read(const PrismDirectReadReq* reqs, uint32_t coun
                     if (ctxs[i] == NULL || ctxs[i]->priority != tier) {
                         continue;
                     }
+                    uring_register_active_ctx(ctxs[i]);
                     uint32_t idx = (tail + staged_count) & g_uring.sq_ring_mask;
                     uring_fill_read_sqe(&g_uring.sqes[idx], ctxs[i]);
                     g_uring.sq_array[idx] = idx;
-                    staged_count += 1u;
+                    staged_ctxs[staged_count++] = ctxs[i];
                     ctxs[i] = NULL;
                 }
             }
 
+            first_unsubmitted = staged_count;
             if (staged_count > 0u) {
                 PRISM_ATOMIC_STORE_REL_U32(g_uring.sq_tail, tail + staged_count);
                 uint32_t remaining = staged_count;
@@ -883,34 +1049,42 @@ static int linux_submit_batch_read(const PrismDirectReadReq* reqs, uint32_t coun
                         if (errno == EINTR) {
                             continue;
                         }
-                        /* sq_tail is already published: mark ring degraded and never free/double-complete active SQEs. */
                         PRISM_ATOMIC_STORE_REL_I32(&g_uring.sq_degraded, 1);
                         break;
                     }
                     if (enter_rc == 0) {
+                        PRISM_ATOMIC_STORE_REL_I32(&g_uring.sq_degraded, 1);
                         break;
                     }
                     uint32_t consumed = (uint32_t)enter_rc;
                     remaining = (consumed >= remaining) ? 0u : (remaining - consumed);
                 }
+                if (remaining > 0u) {
+                    uint32_t submitted_by_enter = staged_count - remaining;
+                    uint32_t sq_head_now = PRISM_ATOMIC_LOAD_ACQ_U32(g_uring.sq_head);
+                    uint32_t k_consumed = (uint32_t)(sq_head_now - tail);
+                    first_unsubmitted =
+                        (k_consumed > submitted_by_enter && k_consumed <= staged_count)
+                            ? k_consumed
+                            : submitted_by_enter;
+                }
             }
         }
         pthread_mutex_unlock(&g_uring_sq_lock);
+
+        for (uint32_t k = first_unsubmitted; k < staged_count; ++k) {
+            PrismUringReqCtx* unsub = uring_take_active_ctx(staged_ctxs[k]->uring_user_data);
+            if (unsub != NULL) {
+                uring_complete_ctx(unsub, unsub->bytes_done, PRISM_STORAGE_ERR_IO);
+            }
+        }
+        free(staged_ctxs);
 
         for (uint32_t tier = PRISM_IO_PRIO_DUE_PARKED; tier <= PRISM_IO_PRIO_READ_AHEAD; ++tier) {
             for (uint32_t i = 0; i < count; ++i) {
                 PrismUringReqCtx* rem = ctxs[i];
                 if (rem != NULL && rem->priority == tier) {
-                    enqueue_fallback_job(
-                        rem->entry,
-                        rem->file_offset,
-                        rem->dst_ptr,
-                        rem->byte_len,
-                        rem->bytes_done,
-                        rem->user_tag,
-                        rem->priority
-                    );
-                    free(rem);
+                    uring_fallback_ctx(rem);
                     ctxs[i] = NULL;
                 }
             }
@@ -926,6 +1100,8 @@ static int linux_submit_batch_read(const PrismDirectReadReq* reqs, uint32_t coun
     PrismLinuxReadJob** jobs = (PrismLinuxReadJob**)calloc(count, sizeof(PrismLinuxReadJob*));
     if (jobs == NULL) {
         pthread_mutex_lock(&g_linux_lock);
+        g_cq_inflight_reserved =
+            (g_cq_inflight_reserved >= count) ? (g_cq_inflight_reserved - count) : 0u;
         for (uint32_t i = 0; i < count; ++i) {
             release_linux_file_entry_locked(entries[i]);
         }
@@ -935,11 +1111,19 @@ static int linux_submit_batch_read(const PrismDirectReadReq* reqs, uint32_t coun
     }
     for (uint32_t i = 0; i < count; ++i) {
         jobs[i] = (PrismLinuxReadJob*)calloc(1, sizeof(PrismLinuxReadJob));
-        if (jobs[i] == NULL) {
-            pthread_mutex_lock(&g_linux_lock);
+        PrismIoCancelEntry* ce = (jobs[i] != NULL)
+            ? prism_io_cancel_register(&g_linux_cancel_table, reqs[i].user_tag, 0u, NULL)
+            : NULL;
+        if (jobs[i] == NULL || ce == NULL) {
+            free(jobs[i]);
             for (uint32_t j = 0; j < i; ++j) {
+                prism_io_cancel_unregister(&g_linux_cancel_table, jobs[j]->cancel_entry);
+                prism_io_cancel_release(jobs[j]->cancel_entry);
                 free(jobs[j]);
             }
+            pthread_mutex_lock(&g_linux_lock);
+            g_cq_inflight_reserved =
+                (g_cq_inflight_reserved >= count) ? (g_cq_inflight_reserved - count) : 0u;
             for (uint32_t j = 0; j < count; ++j) {
                 release_linux_file_entry_locked(entries[j]);
             }
@@ -955,6 +1139,7 @@ static int linux_submit_batch_read(const PrismDirectReadReq* reqs, uint32_t coun
         jobs[i]->bytes_done = 0;
         jobs[i]->user_tag = reqs[i].user_tag;
         jobs[i]->priority = reqs[i].priority;
+        jobs[i]->cancel_entry = ce;
     }
 
     pthread_mutex_lock(&g_linux_lock);
@@ -1014,7 +1199,7 @@ static int linux_poll_completions(
         uring_reap_cqes();
 
         pthread_mutex_lock(&g_linux_lock);
-        if (g_cq_count >= target_wait || timeout_ms == 0 ||
+        if ((g_cq_count + g_cq_overflow_count) >= target_wait || timeout_ms == 0 ||
             compute_remaining_ms(&mono_deadline) <= 0) {
             break;
         }
@@ -1022,7 +1207,7 @@ static int linux_poll_completions(
         int uring_on = PRISM_ATOMIC_LOAD_ACQ_I32(&g_uring.enabled);
         if (!uring_on || efd < 0) {
             int wait_rc = pthread_cond_timedwait(&g_linux_cq_cond, &g_linux_lock, &mono_deadline);
-            if (g_cq_count >= target_wait || wait_rc == ETIMEDOUT) {
+            if ((g_cq_count + g_cq_overflow_count) >= target_wait || wait_rc == ETIMEDOUT) {
                 break;
             }
             pthread_mutex_unlock(&g_linux_lock);
@@ -1034,7 +1219,7 @@ static int linux_poll_completions(
         uring_reap_cqes();
 
         pthread_mutex_lock(&g_linux_lock);
-        if (g_cq_count >= target_wait) {
+        if ((g_cq_count + g_cq_overflow_count) >= target_wait) {
             break;
         }
         int rem_ms = compute_remaining_ms(&mono_deadline);
@@ -1060,7 +1245,7 @@ static int linux_poll_completions(
 #else
 #ifdef __linux__
     pthread_mutex_lock(&g_linux_lock);
-    while (g_cq_count < target_wait) {
+    while ((g_cq_count + g_cq_overflow_count) < target_wait) {
         if (timeout_ms == 0) {
             break;
         }
@@ -1079,7 +1264,7 @@ static int linux_poll_completions(
         real_deadline.tv_nsec -= 1000000000L;
     }
     pthread_mutex_lock(&g_linux_lock);
-    while (g_cq_count < target_wait) {
+    while ((g_cq_count + g_cq_overflow_count) < target_wait) {
         if (timeout_ms == 0) {
             break;
         }
@@ -1099,6 +1284,17 @@ static int linux_poll_completions(
     if (drain > 0) {
         g_cq_head = (g_cq_head + drain) % g_cq_cap;
         g_cq_count -= drain;
+    }
+    uint32_t rem_cap = max_count - drain;
+    uint32_t od = (g_cq_overflow_count < rem_cap) ? g_cq_overflow_count : rem_cap;
+    for (uint32_t i = 0; i < od; ++i) {
+        uint32_t idx = (g_cq_overflow_head + i) % PRISM_LINUX_CQ_OVERFLOW_CAP;
+        out_completions[drain + i] = g_cq_overflow[idx];
+    }
+    if (od > 0) {
+        g_cq_overflow_head = (g_cq_overflow_head + od) % PRISM_LINUX_CQ_OVERFLOW_CAP;
+        g_cq_overflow_count -= od;
+        drain += od;
     }
     pthread_mutex_unlock(&g_linux_lock);
 
@@ -1281,6 +1477,17 @@ static int linux_probe_storage_tier(const char* path_utf8, PrismStorageProbeInfo
     return PRISM_STORAGE_OK;
 }
 
+static int32_t linux_cancel_batch(const uint64_t* user_tags, uint32_t count) {
+    pthread_once(&g_linux_cq_cond_once, init_linux_cq_cond_once);
+#if defined(__linux__) && defined(PRISM_HAVE_LINUX_IO_URING)
+    PrismIoCancelActiveCb ext_cb = linux_uring_cancel_external;
+#else
+    PrismIoCancelActiveCb ext_cb = NULL;
+#endif
+    return prism_io_cancel_batch(
+        &g_linux_cancel_table, user_tags, count, ext_cb, linux_emit_completion, NULL);
+}
+
 static const PrismAsyncStorageVTable g_linux_storage_vtable = {
     PRISM_STORAGE_ABI_VERSION,
     0u,
@@ -1289,7 +1496,8 @@ static const PrismAsyncStorageVTable g_linux_storage_vtable = {
     linux_submit_batch_read,
     linux_poll_completions,
     linux_close_direct,
-    linux_probe_storage_tier
+    linux_probe_storage_tier,
+    linux_cancel_batch
 };
 
 const PrismAsyncStorageVTable* prism_hal_async_storage_vtable(void) {

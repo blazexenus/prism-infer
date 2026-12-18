@@ -5,7 +5,9 @@ pub mod client;
 pub mod client_dto;
 pub mod doctor;
 pub mod format;
+pub mod local_models;
 pub mod manage;
+pub mod pull_cli;
 pub mod repl;
 pub mod retrieval;
 pub mod run;
@@ -14,10 +16,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 use prism_engine::facade::InProcessEngine;
 use prism_protocol::{
-    AccelBackend, DEFAULT_HAL_PLUGIN_DIR, EngineRuntimeStatus, HardwareConfig, ModelTaskKind,
+    AccelBackend, DEFAULT_HAL_PLUGIN_DIR, EngineRuntimeStatus, HardwareConfig, KvCacheDtype, ModelTaskKind,
     QuantizationMode, ServerConfig,
 };
 
@@ -213,13 +215,14 @@ impl CliContext {
         }
     }
 
-    /// Initializes an [`InProcessEngine`] and loads a single local model artifact.
-    pub fn init_in_process(
+    /// Initializes an [`InProcessEngine`] and loads a single local model artifact with explicit KV dtype.
+    pub fn init_in_process_with_kv_dtype(
         &self,
         local: &LocalModelTarget,
         backend: AccelBackend,
         task: ModelTaskKind,
         quantization: QuantizationMode,
+        kv_cache_dtype: KvCacheDtype,
         max_model_len: Option<u32>,
     ) -> Result<(InProcessEngine, String), CliError> {
         let hal_dir = self.effective_hal_dir(backend);
@@ -231,13 +234,14 @@ impl CliContext {
             hardware.hal_plugin_dir = dir.to_string_lossy().into_owned();
         }
         let engine = InProcessEngine::initialize(hardware)?;
-        let spec = build_cli_model_spec(
+        let mut spec = build_cli_model_spec(
             &local.model_path,
             Some(local.model_id.clone()),
             task,
             quantization,
             max_model_len.unwrap_or(0),
         );
+        spec.kv_cache_dtype = kv_cache_dtype;
         let state = engine.load_model(spec, local.prism_override.as_deref());
         if state.runtime_status == EngineRuntimeStatus::Failed {
             return Err(CliError::runtime(format!(
@@ -247,6 +251,25 @@ impl CliContext {
             )));
         }
         Ok((engine, state.model_id))
+    }
+
+    /// Initializes an [`InProcessEngine`] and loads a single local model artifact.
+    pub fn init_in_process(
+        &self,
+        local: &LocalModelTarget,
+        backend: AccelBackend,
+        task: ModelTaskKind,
+        quantization: QuantizationMode,
+        max_model_len: Option<u32>,
+    ) -> Result<(InProcessEngine, String), CliError> {
+        self.init_in_process_with_kv_dtype(
+            local,
+            backend,
+            task,
+            quantization,
+            KvCacheDtype::Fp16,
+            max_model_len,
+        )
     }
 }
 
@@ -345,6 +368,25 @@ fn dir_looks_like_model(dir: &Path) -> bool {
     })
 }
 
+/// KV cache dtype CLI selector shared across `run`, `chat`, and `bench`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum KvCacheDtypeArg {
+    #[default]
+    Fp16,
+    Fp8,
+    Int8,
+}
+
+impl From<KvCacheDtypeArg> for KvCacheDtype {
+    fn from(value: KvCacheDtypeArg) -> Self {
+        match value {
+            KvCacheDtypeArg::Fp16 => Self::Fp16,
+            KvCacheDtypeArg::Fp8 => Self::Fp8,
+            KvCacheDtypeArg::Int8 => Self::Int8,
+        }
+    }
+}
+
 /// Shared sampling and execution parameters for `run` and `chat`.
 #[derive(Debug, Clone, Args)]
 pub struct ChatParamsArgs {
@@ -396,6 +438,18 @@ pub struct ChatParamsArgs {
     /// Disable L3 NVMe persistence and force volatile zeroization.
     #[arg(long, default_value_t = false)]
     pub no_disk_cache: bool,
+    /// Attach one or more local image files (encoded as base64 data URIs).
+    #[arg(long = "image", value_name = "PATH")]
+    pub images: Vec<PathBuf>,
+    /// Attach one or more local audio files (encoded as base64 data URIs).
+    #[arg(long = "audio", value_name = "PATH")]
+    pub audio: Vec<PathBuf>,
+    /// Enforce JSON Schema structured output (file path or inline JSON schema object).
+    #[arg(long = "json-schema", value_name = "PATH_OR_JSON")]
+    pub json_schema: Option<String>,
+    /// KV cache storage dtype for local in-process execution (`fp16`, `fp8`, `int8`).
+    #[arg(long = "kv-cache-dtype", value_enum, default_value_t = KvCacheDtypeArg::Fp16)]
+    pub kv_cache_dtype: KvCacheDtypeArg,
 }
 
 impl ChatParamsArgs {

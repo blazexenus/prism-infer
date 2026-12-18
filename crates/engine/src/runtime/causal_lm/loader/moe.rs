@@ -57,26 +57,47 @@ fn load_dense_mlp(
     p: &str,
     quant: QuantizationMode,
 ) -> Result<MlpBlock, InferError> {
-    if !store.contains(&format!("{p}.mlp.gate_proj.weight"))
-        && store.contains(&format!("{p}.mlp.gate_up_proj.weight"))
-    {
-        let (gu_shape, gu_w) = store.read_f32(&format!("{p}.mlp.gate_up_proj.weight"))?;
+    let gu_weight_name = format!("{p}.mlp.gate_up_proj.weight");
+    if !store.contains(&format!("{p}.mlp.gate_proj.weight")) && store.contains(&gu_weight_name) {
+        let gu_shape = store.tensor_shape(&gu_weight_name)?;
         if gu_shape.len() != 2 || !gu_shape[0].is_multiple_of(2) {
             return Err(InferError::InvalidArtifact(format!(
-                "expected even 2D weight for {p}.mlp.gate_up_proj.weight, got {gu_shape:?}"
+                "expected even 2D weight for {gu_weight_name}, got {gu_shape:?}"
             )));
         }
         let inter = gu_shape[0] / 2;
         let in_dim = gu_shape[1];
-        let gu_b = opt_read_f32(store, &format!("{p}.mlp.gate_up_proj.bias"))?;
-        let gate_w = gu_w[..inter * in_dim].to_vec();
-        let up_w = gu_w[inter * in_dim..].to_vec();
-        let gate_b = gu_b.as_ref().map(|b| b[..inter].to_vec());
-        let up_b = gu_b.as_ref().map(|b| b[inter..].to_vec());
+        let half_elems = inter.checked_mul(in_dim).ok_or_else(|| {
+            InferError::InvalidArtifact(format!(
+                "gate_up_proj slice size overflow on '{gu_weight_name}'"
+            ))
+        })?;
+        let (gate_b, up_b) = match opt_read_f32(store, &format!("{p}.mlp.gate_up_proj.bias"))? {
+            Some(b) => {
+                if b.len() != gu_shape[0] {
+                    return Err(InferError::InvalidArtifact(format!(
+                        "fused gate_up_proj bias len {} != expected {}",
+                        b.len(),
+                        gu_shape[0]
+                    )));
+                }
+                (Some(b[..inter].to_vec()), Some(b[inter..].to_vec()))
+            }
+            None => (None, None),
+        };
+        let gate_proj = {
+            let gate_w = store.read_f32_slice(&gu_weight_name, 0, half_elems)?;
+            LinearLayer::from_f32(device, inter, in_dim, gate_w, gate_b, quant)?
+        };
+        let up_proj = {
+            let up_w = store.read_f32_slice(&gu_weight_name, half_elems, half_elems)?;
+            LinearLayer::from_f32(device, inter, in_dim, up_w, up_b, quant)?
+        };
+        let down_proj = load_linear(store, device, &format!("{p}.mlp.down_proj"), quant)?;
         return Ok(MlpBlock::Dense(DenseMlp {
-            gate_proj: LinearLayer::from_f32(device, inter, in_dim, gate_w, gate_b, quant)?,
-            up_proj: LinearLayer::from_f32(device, inter, in_dim, up_w, up_b, quant)?,
-            down_proj: load_linear(store, device, &format!("{p}.mlp.down_proj"), quant)?,
+            gate_proj,
+            up_proj,
+            down_proj,
         }));
     }
     Ok(MlpBlock::Dense(DenseMlp {
@@ -1036,6 +1057,151 @@ mod tests {
         let cpu_out = cpu_model.generate_chat(&cpu_dev, &radix, &req, |_| {})?;
         let auto_out = auto_model.generate_chat(&auto_dev, &radix, &req, |_| {})?;
         assert_eq!(cpu_out.text, auto_out.text);
+        Ok(())
+    }
+
+    #[test]
+    fn fused_dense_gate_up_proj_streaming_matches_full_tensor_slice_bit_exact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let st_path = tmp.path().join("dense_gu.safetensors");
+        let inter = 32usize;
+        let in_dim = 32usize;
+        let gu_vals: Vec<f32> = (0..(2 * inter) * in_dim)
+            .map(|i| (((i * 19 + 7) % 37) as f32 - 18.0) * 0.03125)
+            .collect();
+        let gu_bias: Vec<f32> = (0..2 * inter)
+            .map(|i| ((i % 11) as f32 - 5.0) * 0.0625)
+            .collect();
+        let down_vals: Vec<f32> = (0..in_dim * inter)
+            .map(|i| (((i * 13 + 3) % 29) as f32 - 14.0) * 0.015625)
+            .collect();
+
+        let write_map = |path: &std::path::Path,
+                         tensors: &[(&str, &[usize], &[f32])]|
+         -> Result<(), Box<dyn std::error::Error>> {
+            let mut payload = Vec::new();
+            let mut entries = Vec::new();
+            for &(name, shape, vals) in tensors {
+                let start = payload.len();
+                for &v in vals {
+                    payload.extend_from_slice(&v.to_le_bytes());
+                }
+                let end = payload.len();
+                let shape_str = shape
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                entries.push(format!(
+                    r#""{name}":{{"dtype":"F32","shape":[{shape_str}],"data_offsets":[{start},{end}]}}"#
+                ));
+            }
+            let header = format!("{{{}}}", entries.join(","));
+            let mut f = File::create(path)?;
+            f.write_all(&(header.len() as u64).to_le_bytes())?;
+            f.write_all(header.as_bytes())?;
+            f.write_all(&payload)?;
+            Ok(())
+        };
+
+        write_map(
+            &st_path,
+            &[
+                ("model.layers.0.mlp.gate_up_proj.weight", &[2 * inter, in_dim], &gu_vals),
+                ("model.layers.0.mlp.gate_up_proj.bias", &[2 * inter], &gu_bias),
+                ("model.layers.0.mlp.down_proj.weight", &[in_dim, inter], &down_vals),
+            ],
+        )?;
+
+        let store = crate::loader::safetensors::SafeTensorsStore::open_file(&st_path)?;
+        let device = HalDevice::initialize(AccelBackend::Cpu, None)?;
+        let (_, full_w) = store.read_f32("model.layers.0.mlp.gate_up_proj.weight")?;
+        let (_, full_b) = store.read_f32("model.layers.0.mlp.gate_up_proj.bias")?;
+
+        for quant in [QuantizationMode::Float, QuantizationMode::W8HadamardAuto] {
+            let MlpBlock::Dense(mlp) =
+                super::load_dense_mlp(&store, &device, "model.layers.0", quant)?
+            else {
+                return Err("expected Dense MlpBlock".into());
+            };
+            let exp_gate = crate::runtime::linear::LinearLayer::from_f32(
+                &device,
+                inter,
+                in_dim,
+                full_w[..inter * in_dim].to_vec(),
+                Some(full_b[..inter].to_vec()),
+                quant,
+            )?;
+            let exp_up = crate::runtime::linear::LinearLayer::from_f32(
+                &device,
+                inter,
+                in_dim,
+                full_w[inter * in_dim..].to_vec(),
+                Some(full_b[inter..].to_vec()),
+                quant,
+            )?;
+
+            assert_eq!(
+                mlp.gate_proj.bias.as_ref().map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
+                exp_gate.bias.as_ref().map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
+            );
+            assert_eq!(
+                mlp.up_proj.bias.as_ref().map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
+                exp_up.bias.as_ref().map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
+            );
+
+            match (&mlp.gate_proj.storage, &exp_gate.storage) {
+                (LinearStorage::F32 { weights: aw, .. }, LinearStorage::F32 { weights: ew, .. }) => {
+                    assert_eq!(
+                        aw.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        ew.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                    );
+                }
+                (
+                    LinearStorage::W8Hadamard { mat: am, .. },
+                    LinearStorage::W8Hadamard { mat: em, .. },
+                ) => {
+                    assert_eq!(am.weights_q8, em.weights_q8);
+                    assert_eq!(
+                        am.scales.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        em.scales.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                    );
+                }
+                other => return Err(format!("unexpected gate_proj storage pair: {other:?}").into()),
+            }
+            match (&mlp.up_proj.storage, &exp_up.storage) {
+                (LinearStorage::F32 { weights: aw, .. }, LinearStorage::F32 { weights: ew, .. }) => {
+                    assert_eq!(
+                        aw.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        ew.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                    );
+                }
+                (
+                    LinearStorage::W8Hadamard { mat: am, .. },
+                    LinearStorage::W8Hadamard { mat: em, .. },
+                ) => {
+                    assert_eq!(am.weights_q8, em.weights_q8);
+                    assert_eq!(
+                        am.scales.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        em.scales.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                    );
+                }
+                other => return Err(format!("unexpected up_proj storage pair: {other:?}").into()),
+            }
+        }
+
+        // Validation guard: odd out_dim fails cleanly
+        let bad_path = tmp.path().join("bad_gu.safetensors");
+        let odd_vals = vec![0.0f32; 3 * in_dim];
+        write_map(
+            &bad_path,
+            &[("model.layers.0.mlp.gate_up_proj.weight", &[3, in_dim], &odd_vals)],
+        )?;
+        let bad_store = crate::loader::safetensors::SafeTensorsStore::open_file(&bad_path)?;
+        let err = super::load_dense_mlp(&bad_store, &device, "model.layers.0", QuantizationMode::Float);
+        assert!(matches!(err, Err(crate::error::InferError::InvalidArtifact(_))));
+
         Ok(())
     }
 }

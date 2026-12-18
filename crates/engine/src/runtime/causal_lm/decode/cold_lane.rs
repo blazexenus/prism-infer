@@ -1,15 +1,15 @@
 //! Cold MoE expert dispatch lane selection (`HostStageZeroCopy`, `CpuSimdNumaInPlace`,
 //! `CeDmaLayerMajorBatch`) and per-step `PlacementDecision` telemetry calibration.
 
-use prism_hal::{GgmlQuantKind, HalDevice, gemv_ggml_raw};
+use prism_hal::{HalDevice, gemv_ggml_raw};
 
 use crate::error::InferError;
 use crate::scheduler::expert_cache::ExpertKey;
-use crate::scheduler::expert_cache::tiered::{CachedGgufExpert, ColdExpertDispatchLane};
+use crate::scheduler::expert_cache::tiered::{CachedGgufExpert, ColdExpertDispatchLane, TieredExpertPool};
 use crate::scheduler::telemetry::global_telemetry;
 
 use super::super::CausalLmModel;
-use super::super::types::NvmeExpertPager;
+use super::super::types::{NvmeExpertPager, NvmeMmapFallback};
 
 pub(super) struct ResolvedPagedStep {
     pub(super) experts: Vec<CachedGgufExpert>,
@@ -21,6 +21,93 @@ pub(super) struct GgmlProjArgs<'a> {
     pub(super) out_dim: usize,
     pub(super) in_dim: usize,
     pub(super) raw_weights: &'a [u8],
+}
+
+use prism_hal::GgmlQuantKind;
+
+fn resolve_layer_experts_locked(
+    pool: &mut TieredExpertPool,
+    mmap_fallback: Option<&NvmeMmapFallback>,
+    layer_idx: u16,
+    expert_ids: &[u16],
+) -> Result<Vec<CachedGgufExpert>, InferError> {
+    if let Some(fallback) = mmap_fallback {
+        let mut out = Vec::with_capacity(expert_ids.len());
+        for &eid in expert_ids {
+            let key = ExpertKey {
+                layer_idx,
+                expert_id: eid,
+            };
+            if let Some(hit) = pool.get_cached_gguf_expert(key) {
+                out.push(hit);
+                continue;
+            }
+            let meta = fallback.entries.get(&key).ok_or_else(|| {
+                InferError::InvalidArtifact(format!(
+                    "missing mmap fallback GGUF expert ({layer_idx}, {eid})"
+                ))
+            })?;
+            let gate_view = fallback
+                .gguf
+                .raw_3d_expert_view(&meta.gate_tensor, usize::from(eid))
+                .ok_or_else(|| {
+                    InferError::InvalidArtifact(format!(
+                        "missing GGUF 3D view '{}' for expert {eid}",
+                        meta.gate_tensor
+                    ))
+                })?;
+            let up_view = match &meta.up_tensor {
+                Some(up_t) => Some(
+                    fallback
+                        .gguf
+                        .raw_3d_expert_view(up_t, usize::from(eid))
+                        .ok_or_else(|| {
+                            InferError::InvalidArtifact(format!(
+                                "missing GGUF 3D view '{up_t}' for expert {eid}"
+                            ))
+                        })?,
+                ),
+                None => None,
+            };
+            let down_view = fallback
+                .gguf
+                .raw_3d_expert_view(&meta.down_tensor, usize::from(eid))
+                .ok_or_else(|| {
+                    InferError::InvalidArtifact(format!(
+                        "missing GGUF 3D view '{}' for expert {eid}",
+                        meta.down_tensor
+                    ))
+                })?;
+            let up_bytes = up_view.as_ref().map_or(&[][..], |v| v.as_bytes());
+            let cached = pool.insert_gguf_expert_cached(
+                key,
+                &meta.entry,
+                gate_view.as_bytes(),
+                up_bytes,
+                down_view.as_bytes(),
+            )?;
+            fallback.gguf.advise_dontneed_tensor(&meta.gate_tensor);
+            if let Some(up_t) = &meta.up_tensor {
+                fallback.gguf.advise_dontneed_tensor(up_t);
+            }
+            fallback.gguf.advise_dontneed_tensor(&meta.down_tensor);
+            out.push(cached);
+        }
+        return Ok(out);
+    }
+
+    let resolved = pool.resolve_gguf_experts_step(layer_idx, expert_ids)?;
+    resolved
+        .into_iter()
+        .zip(expert_ids.iter())
+        .map(|(opt, &eid)| {
+            opt.ok_or_else(|| {
+                InferError::InvalidArtifact(format!(
+                    "failed to resolve Direct-IO GGUF expert ({layer_idx}, {eid})"
+                ))
+            })
+        })
+        .collect()
 }
 
 pub(super) fn resolve_paged_experts_with_lane(
@@ -42,11 +129,13 @@ pub(super) fn resolve_paged_experts_with_lane(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let (stats_before, cold_lane) = {
-        let pool = pager.pool.lock().map_err(|_| {
+    // Acquire `pager.pool` once so lane routing, expert resolution, and delta telemetry
+    // observe a single consistent pool state without cross-thread stat skew or 3x lock round-trips.
+    let (experts, cold_lane, delta_hits, delta_misses, delta_cold_bytes) = {
+        let mut pool = pager.pool.lock().map_err(|_| {
             InferError::InvalidRequest("nvme expert pool lock poisoned".to_owned())
         })?;
-        let stats = pool.snapshot_stats();
+        let stats_before = pool.snapshot_stats();
         let all_in_ram = !expert_ids.is_empty()
             && expert_ids.iter().all(|&eid| {
                 pool.ram_contains(ExpertKey {
@@ -64,12 +153,12 @@ pub(super) fn resolve_paged_experts_with_lane(
             })
             .count();
         let lane = pool.route_cold_lane(vram_miss_count, 1, all_in_ram, false);
-        (stats, lane)
-    };
-
-    let experts = pager.resolve_layer_experts(layer_idx, &expert_ids)?;
-
-    if let Ok(pool) = pager.pool.lock() {
+        let experts = resolve_layer_experts_locked(
+            &mut pool,
+            pager.mmap_fallback.as_ref(),
+            layer_idx,
+            &expert_ids,
+        )?;
         let stats_after = pool.snapshot_stats();
         let hits_before = stats_before.tier1_hits.saturating_add(stats_before.tier2_hits);
         let hits_after = stats_after.tier1_hits.saturating_add(stats_after.tier2_hits);
@@ -80,13 +169,15 @@ pub(super) fn resolve_paged_experts_with_lane(
         let delta_cold_bytes = stats_after
             .nvme_bytes_read
             .saturating_sub(stats_before.nvme_bytes_read);
-        if delta_hits > 0 || delta_misses > 0 || delta_cold_bytes > 0 {
-            global_telemetry().record_expert_cache_with_cold_bytes(
-                delta_hits,
-                delta_misses,
-                delta_cold_bytes,
-            );
-        }
+        (experts, lane, delta_hits, delta_misses, delta_cold_bytes)
+    };
+
+    if delta_hits > 0 || delta_misses > 0 || delta_cold_bytes > 0 {
+        global_telemetry().record_expert_cache_with_cold_bytes(
+            delta_hits,
+            delta_misses,
+            delta_cold_bytes,
+        );
     }
 
     Ok(ResolvedPagedStep { experts, cold_lane })
@@ -100,24 +191,21 @@ pub(super) fn forward_ggml_proj_on_lane(
     y: &mut [f32],
 ) -> Result<(), InferError> {
     match lane {
-        ColdExpertDispatchLane::CpuSimdNumaInPlace => {
-            device.gemv_ggml_cpu_simd(
-                proj.kind,
-                proj.out_dim,
-                proj.in_dim,
-                proj.raw_weights,
-                x,
-                y,
-            )?;
-            Ok(())
-        }
-        ColdExpertDispatchLane::HostStageZeroCopy
+        ColdExpertDispatchLane::CpuSimdNumaInPlace
+        | ColdExpertDispatchLane::HostStageZeroCopy
         | ColdExpertDispatchLane::CeDmaLayerMajorBatch => {
-            if device.supports_ggml_resident()
-                && let Some(buf) = device.register_u8_buffer(proj.raw_weights)
-                && device
-                    .gemv_ggml_resident(proj.kind, proj.out_dim, proj.in_dim, x, &buf, y)
-                    .is_ok()
+            // Execute directly via C11 SIMD / raw scalar GEMV without per-step transient
+            // `register_u8_buffer` GPU buffer allocation/teardown in concurrent decode hot loops.
+            if device
+                .gemv_ggml_cpu_simd(
+                    proj.kind,
+                    proj.out_dim,
+                    proj.in_dim,
+                    proj.raw_weights,
+                    x,
+                    y,
+                )
+                .is_ok()
             {
                 return Ok(());
             }

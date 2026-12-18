@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use prism_protocol::{AccelBackend, HardwareConfig};
+use prism_protocol::{AccelBackend, HardwareConfig, ServerConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::DesktopError;
@@ -146,6 +146,40 @@ impl HardwarePreferences {
     }
 }
 
+/// Returns the primary HAL plugin filename for `backend` on the current platform.
+#[must_use]
+pub fn hal_plugin_filename(backend: AccelBackend) -> Option<&'static str> {
+    let suffix = match backend {
+        AccelBackend::Cuda => "cuda",
+        AccelBackend::Rocm => "rocm",
+        AccelBackend::Cann => "cann",
+        AccelBackend::Vulkan => "vulkan",
+        AccelBackend::Auto | AccelBackend::Metal | AccelBackend::Cpu => return None,
+    };
+    Some(if cfg!(target_os = "windows") {
+        match suffix {
+            "cuda" => "prism_hal_cuda.dll",
+            "rocm" => "prism_hal_rocm.dll",
+            "cann" => "prism_hal_cann.dll",
+            _ => "prism_hal_vulkan.dll",
+        }
+    } else if cfg!(target_os = "macos") {
+        match suffix {
+            "cuda" => "libprism_hal_cuda.dylib",
+            "rocm" => "libprism_hal_rocm.dylib",
+            "cann" => "libprism_hal_cann.dylib",
+            _ => "libprism_hal_vulkan.dylib",
+        }
+    } else {
+        match suffix {
+            "cuda" => "libprism_hal_cuda.so",
+            "rocm" => "libprism_hal_rocm.so",
+            "cann" => "libprism_hal_cann.so",
+            _ => "libprism_hal_vulkan.so",
+        }
+    })
+}
+
 fn extra_hal_plugin_filenames(backend: AccelBackend) -> &'static [&'static str] {
     match backend {
         AccelBackend::Cuda => {
@@ -169,9 +203,6 @@ fn extra_hal_plugin_filenames(backend: AccelBackend) -> &'static [&'static str] 
 }
 
 fn dir_has_any_hal_plugin(dir: &Path, backend: AccelBackend) -> bool {
-    if prism_server::app::config::dir_contains_hal_plugin(dir, backend) {
-        return true;
-    }
     if !dir.is_dir() {
         return false;
     }
@@ -185,9 +216,10 @@ fn dir_has_any_hal_plugin(dir: &Path, backend: AccelBackend) -> bool {
         _ => std::slice::from_ref(&backend),
     };
     backends.iter().any(|&b| {
-        extra_hal_plugin_filenames(b)
-            .iter()
-            .any(|fname| dir.join(fname).is_file())
+        hal_plugin_filename(b).is_some_and(|fname| dir.join(fname).is_file())
+            || extra_hal_plugin_filenames(b)
+                .iter()
+                .any(|fname| dir.join(fname).is_file())
     })
 }
 
@@ -225,6 +257,46 @@ impl Default for DesktopPreferences {
             hardware: HardwarePreferences::default(),
         }
     }
+}
+
+#[derive(Serialize)]
+struct SidecarEngineToml<'a> {
+    server: &'a ServerConfig,
+    hardware: &'a HardwareConfig,
+}
+
+/// Builds a secret-free `engine.toml` document for the managed `prism serve` sidecar.
+pub fn build_sidecar_engine_toml(
+    hardware: &HardwareConfig,
+    listen_addr: &str,
+    uds_path: Option<&str>,
+    cors_allowed_origins: &[String],
+) -> Result<String, DesktopError> {
+    let server = ServerConfig {
+        listen: listen_addr.trim().to_owned(),
+        uds_path: uds_path.unwrap_or("").trim().to_owned(),
+        cors_allowed_origins: cors_allowed_origins.to_vec(),
+        ..ServerConfig::default()
+    };
+    let doc = SidecarEngineToml {
+        server: &server,
+        hardware,
+    };
+    toml::to_string_pretty(&doc)
+        .map_err(|err| DesktopError::Config(format!("failed to serialize sidecar engine.toml: {err}")))
+}
+
+/// Atomically writes the generated secret-free sidecar `engine.toml` to `path`.
+pub fn write_sidecar_engine_toml(
+    path: &Path,
+    hardware: &HardwareConfig,
+    listen_addr: &str,
+    uds_path: Option<&str>,
+    cors_allowed_origins: &[String],
+) -> Result<(), DesktopError> {
+    let serialized =
+        build_sidecar_engine_toml(hardware, listen_addr, uds_path, cors_allowed_origins)?;
+    atomic_write_string(path, "sidecar.engine.toml", &serialized)
 }
 
 #[must_use]
@@ -374,25 +446,33 @@ pub fn save_preferences(path: &Path, prefs: &DesktopPreferences) -> Result<(), D
         let valid = validate_remote_base_url(remote)?;
         normalized.remote_base_url = Some(valid);
     }
+    let serialized = toml::to_string_pretty(&normalized)
+        .map_err(|err| DesktopError::Config(format!("failed to serialize studio.toml: {err}")))?;
+    atomic_write_string(path, STUDIO_CONFIG_FILENAME, &serialized)
+}
+
+fn atomic_write_string(
+    path: &Path,
+    default_filename: &str,
+    content: &str,
+) -> Result<(), DesktopError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let serialized = toml::to_string_pretty(&normalized)
-        .map_err(|err| DesktopError::Config(format!("failed to serialize studio.toml: {err}")))?;
     let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or(STUDIO_CONFIG_FILENAME);
+        .unwrap_or(default_filename);
     let tmp_name = format!("{file_name}.tmp.{pid}.{seq}");
     let tmp_path = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
         _ => PathBuf::from(tmp_name),
     };
-    if let Err(err) = std::fs::write(&tmp_path, serialized) {
+    if let Err(err) = std::fs::write(&tmp_path, content) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err.into());
     }
@@ -518,10 +598,9 @@ mod tests {
         std::fs::create_dir_all(&env_dir)?;
         std::fs::create_dir_all(&explicit_dir)?;
 
-        let plugin_name = prism_server::app::config::hal_plugin_filename(AccelBackend::Vulkan)
+        let plugin_name = hal_plugin_filename(AccelBackend::Vulkan)
             .ok_or("expected platform HAL plugin filename for Vulkan")?;
 
-        // 1. Empty hal_plugin_dir with plugin present in PRISM_HAL_DIR falls back from exe_dir -> env_dir.
         std::fs::write(env_dir.join(plugin_name), b"hal")?;
         let prefs = HardwarePreferences {
             accel_backend: AccelBackend::Vulkan,
@@ -530,12 +609,10 @@ mod tests {
         let resolved_env = prefs.to_hardware_config_with_discovery(Some(&exe_dir), Some(&env_dir));
         assert_eq!(resolved_env.hal_plugin_dir, env_dir.to_string_lossy());
 
-        // 2. Plugin colocated next to executable takes precedence over PRISM_HAL_DIR.
         std::fs::write(exe_dir.join(plugin_name), b"hal")?;
         let resolved_exe = prefs.to_hardware_config_with_discovery(Some(&exe_dir), Some(&env_dir));
         assert_eq!(resolved_exe.hal_plugin_dir, exe_dir.to_string_lossy());
 
-        // 3. Explicit studio.toml hal_plugin_dir overrides both exe_dir and PRISM_HAL_DIR.
         let override_prefs = HardwarePreferences {
             accel_backend: AccelBackend::Vulkan,
             hal_plugin_dir: explicit_dir.to_string_lossy().into_owned(),

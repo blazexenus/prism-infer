@@ -24,7 +24,7 @@ use prism_engine::policy::exact_cache::{CachedPayload, ExactCacheKey};
 use prism_engine::policy::pii::RedactSession;
 use prism_engine::runtime::pool::ModelPool;
 use prism_engine::scheduler::{LpmDispatchQueue, RequestLane};
-use prism_protocol::{ExactCacheStatus, ServerConfig};
+use prism_protocol::{DefaultSaltPolicy, ExactCacheStatus, ServerConfig};
 use tokio::sync::Semaphore;
 
 use crate::app::studio::{ModelDirectoryScanner, StudioJobStore};
@@ -68,6 +68,7 @@ pub struct AppState {
     pub is_non_loopback_listener: bool,
     pub max_body_bytes: usize,
     pub max_file_upload_bytes: usize,
+    pub default_salt_policy: DefaultSaltPolicy,
     pub local_hardware_probe: Arc<prism_hal::LocalHardwareProbeReport>,
 }
 
@@ -163,6 +164,7 @@ impl AppState {
             is_non_loopback_listener: false,
             max_body_bytes: server_defaults.max_body_bytes,
             max_file_upload_bytes: server_defaults.max_file_upload_bytes,
+            default_salt_policy: DefaultSaltPolicy::LoopbackShared,
             local_hardware_probe: Arc::new(prism_hal::probe_local_hardware_availability(None)),
         }
     }
@@ -197,6 +199,12 @@ impl AppState {
         self.max_file_upload_bytes = max_file_upload_bytes;
         self
     }
+
+    #[must_use]
+    pub const fn with_default_salt_policy(mut self, policy: DefaultSaltPolicy) -> Self {
+        self.default_salt_policy = policy;
+        self
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -227,14 +235,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/rerank", post(chat::handle_rerank))
         .route(
             "/v1/files",
-            post(batches::handle_upload_file).layer(DefaultBodyLimit::max(max_file_upload_bytes)),
+            get(batches::handle_list_files)
+                .post(batches::handle_upload_file)
+                .layer(DefaultBodyLimit::max(max_file_upload_bytes)),
         )
-        .route("/v1/files/{id}", get(batches::handle_get_file))
+        .route(
+            "/v1/files/{id}",
+            get(batches::handle_get_file).delete(batches::handle_delete_file),
+        )
         .route(
             "/v1/files/{id}/content",
             get(batches::handle_get_file_content),
         )
-        .route("/v1/batches", post(batches::handle_create_batch))
+        .route("/v1/batches", get(batches::handle_list_batches).post(batches::handle_create_batch))
         .route("/v1/batches/{id}", get(batches::handle_get_batch))
         .route("/v1/batches/{id}/cancel", post(batches::handle_cancel_batch))
         .route("/admin/v1/topology", get(chat::handle_topology))
@@ -301,8 +314,29 @@ pub(crate) fn build_error_response(
     resp
 }
 
+pub(crate) fn build_error_response_for(
+    is_anthropic: bool,
+    status: StatusCode,
+    kind: &str,
+    code: Option<&'static str>,
+    retry_after: Option<&str>,
+    message: String,
+) -> Response {
+    if is_anthropic {
+        anthropic::build_anthropic_error_response(status, retry_after, message)
+    } else {
+        build_error_response(status, kind, code, retry_after, message)
+    }
+}
+
 pub(crate) fn error_response(err: InferError) -> Response {
-    let (status, kind, code, retry_after) = match &err {
+    error_response_for(false, err)
+}
+
+pub(crate) fn classify_infer_error(
+    err: &InferError,
+) -> (StatusCode, &'static str, Option<&'static str>, Option<&'static str>) {
+    match err {
         InferError::ModelNotFound(_) => (StatusCode::NOT_FOUND, "model_not_found", None, None),
         InferError::ContextLengthExceeded { .. } => (
             StatusCode::BAD_REQUEST,
@@ -335,17 +369,22 @@ pub(crate) fn error_response(err: InferError) -> Response {
             None,
             None,
         ),
-    };
-    build_error_response(status, kind, code, retry_after, err.to_string())
+    }
 }
 
-pub(crate) fn supervisor_error_response(err: SupervisorError) -> Response {
+pub(crate) fn error_response_for(is_anthropic: bool, err: InferError) -> Response {
+    let (status, kind, code, retry_after) = classify_infer_error(&err);
+    build_error_response_for(is_anthropic, status, kind, code, retry_after, err.to_string())
+}
+
+pub(crate) fn supervisor_error_response_for(is_anthropic: bool, err: SupervisorError) -> Response {
     let code = match &err {
         SupervisorError::WorkerUnavailable { .. } => Some("worker_recovering"),
         SupervisorError::DeviceQuarantined { .. } => Some("device_unhealthy"),
         SupervisorError::Shm(_) | SupervisorError::Internal(_) => Some("supervisor_unavailable"),
     };
-    build_error_response(
+    build_error_response_for(
+        is_anthropic,
         StatusCode::SERVICE_UNAVAILABLE,
         "service_unavailable",
         code,
@@ -375,11 +414,32 @@ pub(crate) fn api_key_rejection_response(rej: ApiKeyRejection) -> Response {
     resp
 }
 
+pub(crate) fn api_key_rejection_response_for(is_anthropic: bool, rej: ApiKeyRejection) -> Response {
+    if !is_anthropic {
+        return api_key_rejection_response(rej);
+    }
+    let status = StatusCode::from_u16(rej.status_code).unwrap_or(StatusCode::UNAUTHORIZED);
+    let mut resp = anthropic::build_anthropic_error_response(
+        status,
+        rej.retry_after.as_deref(),
+        rej.message,
+    );
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    }
+    resp
+}
+
 pub(crate) fn server_error_response(err: ServerError) -> Response {
+    server_error_response_for(false, err)
+}
+
+pub(crate) fn server_error_response_for(is_anthropic: bool, err: ServerError) -> Response {
     match err {
-        ServerError::Infer(e) => error_response(e),
-        ServerError::Supervisor(e) => supervisor_error_response(e),
-        ServerError::ApiKeyRejected(rej) => api_key_rejection_response(rej),
+        ServerError::Infer(e) => error_response_for(is_anthropic, e),
+        ServerError::Supervisor(e) => supervisor_error_response_for(is_anthropic, e),
+        ServerError::ApiKeyRejected(rej) => api_key_rejection_response_for(is_anthropic, rej),
         ServerError::SpilloverBlocked {
             status_code,
             kind,
@@ -387,51 +447,64 @@ pub(crate) fn server_error_response(err: ServerError) -> Response {
             message,
         } => {
             let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
-            build_error_response(status, kind, Some(code), None, message)
+            build_error_response_for(is_anthropic, status, kind, Some(code), None, message)
         }
-        ServerError::BatchNotConfigured(msg) => build_error_response(
+        ServerError::BatchNotConfigured(msg) => build_error_response_for(
+            is_anthropic,
             StatusCode::NOT_IMPLEMENTED,
             "not_implemented",
             Some("batch_dir_not_configured"),
             None,
             msg,
         ),
-        ServerError::NotFound { code, message } => build_error_response(
+        ServerError::NotFound { code, message } => build_error_response_for(
+            is_anthropic,
             StatusCode::NOT_FOUND,
             "invalid_request_error",
             Some(code),
             None,
             message,
         ),
-        ServerError::BadRequest { code, message } => build_error_response(
+        ServerError::BadRequest { code, message } => build_error_response_for(
+            is_anthropic,
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             Some(code),
             None,
             message,
         ),
-        ServerError::ConfidentialBlocked { code, message } => build_error_response(
+        ServerError::ConfidentialBlocked { code, message } => build_error_response_for(
+            is_anthropic,
             StatusCode::FORBIDDEN,
             "confidential_policy_error",
             Some(code),
             None,
             message,
         ),
-        ServerError::Config(msg) => build_error_response(
+        ServerError::Config(msg) => build_error_response_for(
+            is_anthropic,
             StatusCode::BAD_REQUEST,
             "invalid_config_error",
             None,
             None,
             msg,
         ),
-        ServerError::Io(e) => error_response(InferError::Io(e)),
-        ServerError::Json(e) => error_response(InferError::Json(e)),
+        ServerError::Io(e) => error_response_for(is_anthropic, InferError::Io(e)),
+        ServerError::Json(e) => error_response_for(is_anthropic, InferError::Json(e)),
     }
 }
 
 pub(crate) fn authorize_headers(
     state: &AppState,
     headers: &HeaderMap,
+) -> Result<Option<ApiKeyLease>, Response> {
+    authorize_headers_for(state, headers, false)
+}
+
+pub(crate) fn authorize_headers_for(
+    state: &AppState,
+    headers: &HeaderMap,
+    is_anthropic: bool,
 ) -> Result<Option<ApiKeyLease>, Response> {
     if !state.enterprise.api_keys.is_enabled() {
         return Ok(None);
@@ -441,7 +514,7 @@ pub(crate) fn authorize_headers(
         .enterprise
         .api_keys
         .authorize(token.as_deref())
-        .map_err(api_key_rejection_response)
+        .map_err(|rej| api_key_rejection_response_for(is_anthropic, rej))
 }
 
 #[cfg(test)]
@@ -488,7 +561,7 @@ pub(crate) async fn spillover_or_err_with_pii(
         }
         Ok(None) => Ok(None),
         Err(err) => {
-            let mut blocked_resp = server_error_response(err);
+            let mut blocked_resp = server_error_response_for(is_anthropic, err);
             attach_inference_headers(
                 &mut blocked_resp,
                 state.enterprise.config.audit_headers,
@@ -586,9 +659,10 @@ pub(crate) fn extract_bearer_or_api_key(headers: &HeaderMap) -> Option<String> {
 #[must_use]
 pub(crate) fn has_no_disk_cache_header(headers: &HeaderMap) -> bool {
     headers
-        .get("x-prism-no-disk-cache")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
+        .get_all("x-prism-no-disk-cache")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
             let trimmed = v.trim();
             trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
         })
@@ -677,5 +751,19 @@ mod tests {
         let file_reject_resp = custom_router.oneshot(too_large_file).await?;
         assert_eq!(file_reject_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
         Ok(())
+    }
+
+    #[test]
+    fn has_no_disk_cache_header_honors_any_true_value_across_duplicate_headers() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.append("x-prism-no-disk-cache", HeaderValue::from_static("false"));
+        assert!(!has_no_disk_cache_header(&hdrs));
+        hdrs.append("x-prism-no-disk-cache", HeaderValue::from_static("true"));
+        assert!(has_no_disk_cache_header(&hdrs));
+
+        let mut hdrs_one = HeaderMap::new();
+        hdrs_one.append("x-prism-no-disk-cache", HeaderValue::from_static("0"));
+        hdrs_one.append("x-prism-no-disk-cache", HeaderValue::from_static("1"));
+        assert!(has_no_disk_cache_header(&hdrs_one));
     }
 }

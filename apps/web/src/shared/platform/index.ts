@@ -18,16 +18,27 @@ export {
   useStudio,
 } from "./studioContext.tsx";
 export {
+  createDesktopSidecarFetch,
   createTauriIpcFetch,
   exportDiagnostics,
   getDesktopState,
+  getSidecarConnection,
+  getSidecarStatus,
+  invalidateSidecarConnectionCache,
   isTauriRuntime,
+  openDialog,
   pickDirectory,
   pickFile,
+  restartSidecar,
+  type SidecarConnectionInfo,
+  type SidecarStatusKind,
+  type SidecarStatusSnapshot,
+  saveDialog,
   setAutoStartHttp,
   setConnectionMode,
   setDesktopTheme,
   setHardwareConfig,
+  type TauriSidecarFetchOptions,
   toggleLocalHttp,
 } from "./tauriIpc.ts";
 export type {

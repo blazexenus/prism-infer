@@ -3,10 +3,15 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use prism_hal::{HalDevice, OsMemoryPressureSnapshot, StorageTierKind};
+use prism_hal::memory_pressure::OsMemoryBudgetSnapshot;
+use prism_hal::{
+    HalDevice, OsMemoryPressureLevel, OsMemoryPressureMonitor, OsMemoryPressureSnapshot,
+    StorageTierKind,
+};
 use prism_protocol::{
     EngineRuntimeStatus, HardwareConfig, ModelSpec, PlacementTier, PrismArtifactMetaJson,
     QuantizationMode, ReconcileModelState, ReconcileModelTarget, ResidencyMode, RunMode,
@@ -25,7 +30,7 @@ use crate::placement::solver::{
     solve_placement_with_env,
 };
 use crate::loader::prism_pack::{PrismReader, ensure_or_pack_prism_cache, evict_prism_cache_lru};
-use crate::scheduler::expert_cache::ExpertCachePool;
+use crate::scheduler::expert_cache::{ExpertCachePool, TieredExpertPool};
 use crate::scheduler::radix::RadixPrefixCache;
 use crate::scheduler::telemetry::global_telemetry;
 use crate::runtime::causal_lm::CausalLmModel;
@@ -34,6 +39,10 @@ use crate::runtime::exec_plan::ExecPlan;
 
 const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
+const STEP_BOUNDARY_YIELD_POLL_INTERVAL: u64 = 16;
+const RECOVERY_MIN_FREE_RAM_PCT: u64 = 20;
+const RECOVERY_MAX_GPU_USED_PCT: u64 = 75;
+const RECOVERY_MIN_STABLE_NORMAL_POLLS: u64 = 2;
 
 #[derive(Clone)]
 pub enum LoadedEngine {
@@ -62,6 +71,31 @@ pub struct MemoryPressureYieldOutcome {
     pub radix_freed_bytes: usize,
     pub expert_cache_freed_bytes: usize,
     pub nvme_pager_freed_bytes: usize,
+    pub ram_experts_freed_bytes: usize,
+    pub logical_evicted_bytes: usize,
+    pub physical_reclaimed_bytes: usize,
+    pub background_work_paused: bool,
+    pub read_ahead_paused: bool,
+}
+
+impl MemoryPressureYieldOutcome {
+    const fn hold(
+        decision: YieldDecision,
+        background_work_paused: bool,
+        read_ahead_paused: bool,
+    ) -> Self {
+        Self {
+            decision,
+            radix_freed_bytes: 0,
+            expert_cache_freed_bytes: 0,
+            nvme_pager_freed_bytes: 0,
+            ram_experts_freed_bytes: 0,
+            logical_evicted_bytes: 0,
+            physical_reclaimed_bytes: 0,
+            background_work_paused,
+            read_ahead_paused,
+        }
+    }
 }
 
 pub struct ManagedModelEntry {
@@ -79,139 +113,34 @@ pub struct ManagedModelEntry {
     pub last_reload_error: Option<String>,
     pub engine: Option<LoadedEngine>,
     expert_cache: Option<Arc<Mutex<ExpertCachePool>>>,
+    tiered_expert_pool: Option<Arc<Mutex<TieredExpertPool>>>,
     _vram_lease: Option<MemoryLeaseGuard>,
     _ram_lease: Option<MemoryLeaseGuard>,
 }
 
-pub struct ModelPool {
-    device: HalDevice,
-    hardware: HardwareConfig,
-    run_mode: RunMode,
-    arbitrator: Arc<GlobalMemoryArbitrator>,
-    _kv_pinned_lease: Option<MemoryLeaseGuard>,
+struct StepYieldGuard<'a>(&'a AtomicBool);
+
+impl Drop for StepYieldGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct PoolPressureState {
     radix: Arc<RadixPrefixCache>,
     granule_pool: Arc<Mutex<GranulePool>>,
     pressure_controller: Arc<Mutex<MemoryPressureYieldController>>,
-    models: RwLock<BTreeMap<String, ManagedModelEntry>>,
+    os_budget_monitor: Mutex<Option<OsMemoryPressureMonitor>>,
+    last_budget_snapshot: Mutex<Option<OsMemoryBudgetSnapshot>>,
+    background_work_paused: AtomicBool,
+    read_ahead_paused: AtomicBool,
+    normal_stable_polls: AtomicU64,
+    watermark_stable_since_ms: AtomicU64,
+    yield_in_progress: AtomicBool,
+    models: Weak<RwLock<BTreeMap<String, ManagedModelEntry>>>,
 }
 
-impl ModelPool {
-    pub fn new(device: HalDevice, hardware: HardwareConfig) -> Self {
-        Self::with_run_mode(device, hardware, RunMode::OnlineServe)
-    }
-
-    pub fn with_run_mode(device: HalDevice, hardware: HardwareConfig, run_mode: RunMode) -> Self {
-        let arbitrator = Arc::new(GlobalMemoryArbitrator::from_hal_device(&device, &hardware));
-        let topo = device.topology_info();
-        let l3_dir = if hardware.radix_l3_nvme_dir.trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(&hardware.radix_l3_nvme_dir))
-        };
-        let kv_configured_bytes = hardware
-            .effective_l2_kv_pinned_gb()
-            .saturating_mul(BYTES_PER_GIB);
-        let kv_capped_bytes = kv_configured_bytes.min(arbitrator.available_pinned_bytes());
-        let kv_pinned_lease = if kv_capped_bytes > 0 {
-            arbitrator
-                .try_acquire_pinned_host_lease(topo.numa_node, kv_capped_bytes, "radix_l2_kv")
-                .ok()
-        } else {
-            None
-        };
-        let actual_kv_bytes = kv_pinned_lease.as_ref().map_or(0, MemoryLeaseGuard::bytes);
-        let ram_mb = (actual_kv_bytes / BYTES_PER_MIB) as usize;
-        let l3_max_bytes = hardware.radix_l3_max_gb.saturating_mul(BYTES_PER_GIB);
-        let radix = Arc::new(RadixPrefixCache::with_nvme_limit(
-            device.clone(),
-            ram_mb,
-            l3_dir,
-            l3_max_bytes,
-        ));
-        let moe_configured_bytes = hardware.effective_moe_pinned_gb().saturating_mul(BYTES_PER_GIB);
-        let unified_budget_bytes = actual_kv_bytes.saturating_add(moe_configured_bytes);
-        let mut gp = GranulePool::from_budget_bytes(unified_budget_bytes, 64 * BYTES_PER_MIB);
-        let init_kv_granules = gp.granules_for_bytes_ceil(actual_kv_bytes).min(gp.free_granules());
-        let _ = gp.acquire_granules(GranuleKind::KvSlab, init_kv_granules);
-        let granule_pool = Arc::new(Mutex::new(gp));
-        let pressure_ctrl = MemoryPressureYieldController::with_monitor(
-            unified_budget_bytes,
-            MemoryPressureYieldConfig::default(),
-        )
-        .unwrap_or_else(|_| {
-            MemoryPressureYieldController::new(
-                unified_budget_bytes,
-                MemoryPressureYieldConfig::default(),
-            )
-        });
-        let pressure_controller = Arc::new(Mutex::new(pressure_ctrl));
-        let pool = Self {
-            device,
-            hardware,
-            run_mode,
-            arbitrator,
-            _kv_pinned_lease: kv_pinned_lease,
-            radix,
-            granule_pool,
-            pressure_controller,
-            models: RwLock::new(BTreeMap::new()),
-        };
-        pool.sync_state_pool_telemetry();
-        pool
-    }
-
-    pub const fn run_mode(&self) -> RunMode {
-        self.run_mode
-    }
-
-    pub fn hardware(&self) -> &HardwareConfig {
-        &self.hardware
-    }
-
-    pub fn device(&self) -> &HalDevice {
-        &self.device
-    }
-
-    pub fn arbitrator(&self) -> &Arc<GlobalMemoryArbitrator> {
-        &self.arbitrator
-    }
-
-    pub fn radix(&self) -> &Arc<RadixPrefixCache> {
-        &self.radix
-    }
-
-    pub fn granule_pool(&self) -> &Arc<Mutex<GranulePool>> {
-        &self.granule_pool
-    }
-
-    pub fn pressure_controller(&self) -> &Arc<Mutex<MemoryPressureYieldController>> {
-        &self.pressure_controller
-    }
-
-    /// Returns cumulative memory pressure yield/recovery metrics from the pool controller.
-    #[must_use]
-    pub fn memory_pressure_yield_stats(&self) -> Option<MemoryPressureYieldStats> {
-        self.pressure_controller.lock().ok().map(|c| c.stats())
-    }
-
-    /// Returns a handle to the managed [`ExpertCachePool`] for `model_id`, if attached.
-    #[must_use]
-    pub fn expert_cache(&self, model_id: &str) -> Option<Arc<Mutex<ExpertCachePool>>> {
-        let resolved = self.resolve_model_key(model_id).ok()?;
-        let guard = self.models.read().ok()?;
-        guard.get(&resolved)?.expert_cache.as_ref().map(Arc::clone)
-    }
-
-    /// Computes unified expert cache metrics for `model_id`, reconciling `ManagedModelEntry.expert_cache`
-    /// with live `CausalLmModel` (`NvmeExpertPager` / `MetalCausalGraph`) statistics.
-    #[must_use]
-    pub fn model_expert_cache_metrics(&self, model_id: &str) -> Option<ModelExpertCacheMetrics> {
-        let resolved = self.resolve_model_key(model_id).ok()?;
-        let guard = self.models.read().ok()?;
-        let entry = guard.get(&resolved)?;
-        Self::entry_expert_cache_metrics(entry)
-    }
-
+impl PoolPressureState {
     fn entry_expert_cache_metrics(entry: &ManagedModelEntry) -> Option<ModelExpertCacheMetrics> {
         let mut metrics = ModelExpertCacheMetrics::default();
         let mut has_any = false;
@@ -227,6 +156,25 @@ impl ModelPool {
             metrics.budget_bytes = ec.active_budget_bytes();
             metrics.cold_read_bytes = ec.cold_read_bytes_total();
             ema_fallback = ec.hit_rate_ema();
+        }
+
+        if let Some(tiered) = &entry.tiered_expert_pool
+            && let Ok(tp) = tiered.lock()
+        {
+            has_any = true;
+            let st = tp.snapshot_stats();
+            let hits = st.tier1_hits.saturating_add(st.tier2_hits);
+            metrics.hits = metrics.hits.saturating_add(hits);
+            metrics.misses = metrics.misses.saturating_add(st.tier3_nvme_reads);
+            metrics.cold_read_bytes = metrics.cold_read_bytes.max(st.nvme_bytes_read);
+            if metrics.resident_slots == 0 {
+                metrics.resident_slots = st.vram_resident.saturating_add(st.ram_resident);
+                metrics.capacity_slots = st.vram_capacity.saturating_add(st.ram_capacity);
+            }
+            metrics.resident_bytes = metrics.resident_bytes.max(tp.ram_resident_bytes() as u64);
+            if let Some(b) = tp.ram_byte_budget() {
+                metrics.budget_bytes = metrics.budget_bytes.max(b as u64);
+            }
         }
 
         if let Some(LoadedEngine::Causal(causal)) = &entry.engine {
@@ -285,11 +233,12 @@ impl ModelPool {
         }
     }
 
-    /// Synchronizes all loaded models' `ManagedModelEntry.expert_cache` and `NvmeExpertPager`
-    /// hit ratios and state-pool block counts to [`global_telemetry`].
-    pub fn sync_expert_cache_telemetry(&self) {
+    fn sync_expert_cache_telemetry(&self) {
         self.sync_state_pool_telemetry();
-        let Ok(guard) = self.models.read() else {
+        let Some(models) = self.models.upgrade() else {
+            return;
+        };
+        let Ok(guard) = models.read() else {
             return;
         };
         let tc = global_telemetry();
@@ -298,6 +247,434 @@ impl ModelPool {
                 tc.record_model_expert_cache_hit_ratio(model_id, m.hit_ratio);
             }
         }
+    }
+
+    fn poll_live_budget(&self, non_blocking: bool) -> Option<OsMemoryBudgetSnapshot> {
+        let mut guard = if non_blocking {
+            self.os_budget_monitor.try_lock().ok()?
+        } else {
+            self.os_budget_monitor.lock().ok()?
+        };
+        if guard.is_none() {
+            *guard = OsMemoryPressureMonitor::new().ok();
+        }
+        let budget = guard.as_ref()?.poll_with_budget().ok()?;
+        drop(guard);
+        let cache_guard = if non_blocking {
+            self.last_budget_snapshot.try_lock().ok()
+        } else {
+            self.last_budget_snapshot.lock().ok()
+        };
+        if let Some(mut g) = cache_guard {
+            *g = Some(budget.clone());
+        }
+        Some(budget)
+    }
+
+    fn passes_recovery_watermark(
+        pressure: &OsMemoryPressureSnapshot,
+        budget: Option<&OsMemoryBudgetSnapshot>,
+    ) -> bool {
+        if pressure.level != OsMemoryPressureLevel::Normal || pressure.low_memory_signaled {
+            return false;
+        }
+        if pressure.total_bytes > 0
+            && pressure.available_bytes.saturating_mul(100)
+                < pressure.total_bytes.saturating_mul(RECOVERY_MIN_FREE_RAM_PCT)
+        {
+            return false;
+        }
+        if let Some(b) = budget
+            && b.gpu_budget_bytes > 0
+            && b.gpu_current_usage_bytes.saturating_mul(100)
+                >= b.gpu_budget_bytes.saturating_mul(RECOVERY_MAX_GPU_USED_PCT)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn poll_step_boundary_yield(&self, step_idx: u64) -> YieldDecision {
+        if !step_idx.is_multiple_of(STEP_BOUNDARY_YIELD_POLL_INTERVAL) {
+            return YieldDecision::Hold;
+        }
+        if self
+            .yield_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return YieldDecision::Hold;
+        }
+        let _guard = StepYieldGuard(&self.yield_in_progress);
+        let Some(budget) = self.poll_live_budget(true) else {
+            return YieldDecision::Hold;
+        };
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        self.evaluate_snapshot_core(&budget.pressure, Some(&budget), now_ms, true)
+            .decision
+    }
+
+    fn evaluate_snapshot_core(
+        &self,
+        snapshot: &OsMemoryPressureSnapshot,
+        budget: Option<&OsMemoryBudgetSnapshot>,
+        now_ms: u64,
+        non_blocking: bool,
+    ) -> MemoryPressureYieldOutcome {
+        let mut effective = snapshot.clone();
+        if let Some(b) = budget {
+            let gpu_level = prism_hal::memory_pressure::classify_gpu_budget_pressure(
+                effective.level,
+                b.gpu_budget_bytes,
+                b.gpu_current_usage_bytes,
+            );
+            if gpu_level > effective.level {
+                effective.level = gpu_level;
+            }
+            if gpu_level == OsMemoryPressureLevel::Critical {
+                effective.low_memory_signaled = true;
+            }
+        }
+
+        let decision = {
+            let ctrl_res = if non_blocking {
+                self.pressure_controller.try_lock().ok()
+            } else {
+                self.pressure_controller.lock().ok()
+            };
+            let Some(mut ctrl) = ctrl_res else {
+                return MemoryPressureYieldOutcome::hold(
+                    YieldDecision::Hold,
+                    self.background_work_paused.load(Ordering::Acquire),
+                    self.read_ahead_paused.load(Ordering::Acquire),
+                );
+            };
+            let under_pressure =
+                effective.level != OsMemoryPressureLevel::Normal || effective.low_memory_signaled;
+            if under_pressure {
+                self.normal_stable_polls.store(0, Ordering::Release);
+                self.watermark_stable_since_ms.store(u64::MAX, Ordering::Release);
+                ctrl.evaluate_snapshot(&effective, now_ms)
+            } else {
+                let stats = ctrl.stats();
+                let cfg = ctrl.config();
+                let already_shrunk = stats.current_ratio < cfg.normal_ratio - 1e-9
+                    || self.background_work_paused.load(Ordering::Acquire)
+                    || self.read_ahead_paused.load(Ordering::Acquire);
+                if !already_shrunk {
+                    self.normal_stable_polls.store(0, Ordering::Release);
+                    self.watermark_stable_since_ms.store(u64::MAX, Ordering::Release);
+                    ctrl.evaluate_snapshot(&effective, now_ms)
+                } else if !Self::passes_recovery_watermark(&effective, budget) {
+                    self.normal_stable_polls.store(0, Ordering::Release);
+                    self.watermark_stable_since_ms.store(u64::MAX, Ordering::Release);
+                    if stats.current_ratio <= cfg.warning_ratio + 1e-9 {
+                        let mut hold_snap = effective;
+                        hold_snap.level = OsMemoryPressureLevel::Warning;
+                        hold_snap.low_memory_signaled = false;
+                        ctrl.evaluate_snapshot(&hold_snap, now_ms)
+                    } else {
+                        YieldDecision::Hold
+                    }
+                } else {
+                    let prev_since = self.watermark_stable_since_ms.load(Ordering::Acquire);
+                    let since = if prev_since == u64::MAX || now_ms < prev_since {
+                        self.watermark_stable_since_ms.store(now_ms, Ordering::Release);
+                        now_ms
+                    } else {
+                        prev_since
+                    };
+                    let stable = self.normal_stable_polls.fetch_add(1, Ordering::AcqRel) + 1;
+                    // Gate BEFORE calling `ctrl.evaluate_snapshot`: calling it while suppressed
+                    // advances `ctrl.current_ratio` without applying `Recover`, causing permanent livelock.
+                    if stable >= RECOVERY_MIN_STABLE_NORMAL_POLLS
+                        && now_ms.saturating_sub(since) >= cfg.cooldown_ms
+                    {
+                        ctrl.evaluate_snapshot(&effective, now_ms)
+                    } else {
+                        YieldDecision::Hold
+                    }
+                }
+            }
+        };
+        self.apply_pressure_decision_with_mode(decision, non_blocking)
+    }
+
+    fn apply_pressure_decision_with_mode(
+        &self,
+        decision: YieldDecision,
+        non_blocking: bool,
+    ) -> MemoryPressureYieldOutcome {
+        let ratio = match decision {
+            YieldDecision::Shrink { target_ratio, .. } => {
+                self.background_work_paused.store(true, Ordering::Release);
+                self.read_ahead_paused.store(true, Ordering::Release);
+                target_ratio
+            }
+            YieldDecision::Recover { target_ratio } => {
+                if target_ratio >= 1.0 - 1e-9 {
+                    self.background_work_paused.store(false, Ordering::Release);
+                    self.read_ahead_paused.store(false, Ordering::Release);
+                    self.normal_stable_polls.store(0, Ordering::Release);
+                    self.watermark_stable_since_ms.store(u64::MAX, Ordering::Release);
+                } else if target_ratio >= 0.70 {
+                    self.read_ahead_paused.store(false, Ordering::Release);
+                }
+                target_ratio
+            }
+            YieldDecision::Hold => {
+                if !non_blocking {
+                    self.sync_expert_cache_telemetry();
+                }
+                return MemoryPressureYieldOutcome::hold(
+                    decision,
+                    self.background_work_paused.load(Ordering::Acquire),
+                    self.read_ahead_paused.load(Ordering::Acquire),
+                );
+            }
+        };
+
+        let gp_res = if non_blocking {
+            self.granule_pool.try_lock().ok()
+        } else {
+            self.granule_pool.lock().ok()
+        };
+        if let Some(mut gp) = gp_res {
+            let (kv_reclaim, moe_reclaim) = gp.apply_pressure_ceiling(ratio);
+            if moe_reclaim > 0 {
+                let _ = gp.release_granules(GranuleKind::MoeExpertSlot, moe_reclaim);
+            }
+            if kv_reclaim > 0 {
+                let _ = gp.release_granules(GranuleKind::KvSlab, kv_reclaim);
+            }
+        }
+
+        let radix_freed_bytes = self.radix.apply_memory_pressure_ratio(ratio);
+        let mut expert_cache_freed_bytes = 0usize;
+        let mut nvme_pager_freed_bytes = 0usize;
+        let mut tiered_ram_freed_bytes = 0usize;
+        let mut tiered_logical_vram_bytes = 0usize;
+
+        let models_arc = self.models.upgrade();
+        let models_res = models_arc.as_ref().and_then(|m| {
+            if non_blocking {
+                m.try_read().ok()
+            } else {
+                m.read().ok()
+            }
+        });
+        if let Some(guard) = models_res {
+            let ra_paused = self.read_ahead_paused.load(Ordering::Acquire);
+            for entry in guard.values() {
+                // Metadata-only W-TinyLFU ExpertCachePool: accounted strictly in
+                // `logical_evicted_bytes`, NEVER in `physical_reclaimed_bytes`.
+                if let Some(cache) = &entry.expert_cache {
+                    let ec_res = if non_blocking {
+                        cache.try_lock().ok()
+                    } else {
+                        cache.lock().ok()
+                    };
+                    if let Some(mut ec) = ec_res {
+                        expert_cache_freed_bytes = expert_cache_freed_bytes
+                            .saturating_add(ec.apply_memory_pressure_ratio(ratio));
+                    }
+                }
+                if let Some(tiered) = &entry.tiered_expert_pool {
+                    let tp_res = if non_blocking {
+                        tiered.try_lock().ok()
+                    } else {
+                        tiered.lock().ok()
+                    };
+                    if let Some(mut tp) = tp_res {
+                        let out = tp.apply_memory_pressure_ratio_detailed(ratio);
+                        if !ra_paused {
+                            tp.resume_read_ahead();
+                        }
+                        tiered_ram_freed_bytes = tiered_ram_freed_bytes
+                            .saturating_add(out.physical_ram_freed_bytes);
+                        tiered_logical_vram_bytes = tiered_logical_vram_bytes
+                            .saturating_add(out.logical_vram_evicted_bytes);
+                    }
+                }
+                if let Some(LoadedEngine::Causal(causal)) = &entry.engine {
+                    nvme_pager_freed_bytes = nvme_pager_freed_bytes
+                        .saturating_add(causal.apply_memory_pressure_ratio_with_mode(ratio, non_blocking));
+                }
+            }
+        }
+        if !non_blocking {
+            self.sync_expert_cache_telemetry();
+        }
+        let ram_experts_freed_bytes = tiered_ram_freed_bytes.saturating_add(nvme_pager_freed_bytes);
+        let logical_evicted_bytes = expert_cache_freed_bytes.saturating_add(tiered_logical_vram_bytes);
+        let physical_reclaimed_bytes = radix_freed_bytes.saturating_add(ram_experts_freed_bytes);
+        MemoryPressureYieldOutcome {
+            decision,
+            radix_freed_bytes,
+            expert_cache_freed_bytes,
+            nvme_pager_freed_bytes,
+            ram_experts_freed_bytes,
+            logical_evicted_bytes,
+            physical_reclaimed_bytes,
+            background_work_paused: self.background_work_paused.load(Ordering::Acquire),
+            read_ahead_paused: self.read_ahead_paused.load(Ordering::Acquire),
+        }
+    }
+}
+
+pub struct ModelPool {
+    device: HalDevice,
+    hardware: HardwareConfig,
+    run_mode: RunMode,
+    arbitrator: Arc<GlobalMemoryArbitrator>,
+    _kv_pinned_lease: Option<MemoryLeaseGuard>,
+    radix: Arc<RadixPrefixCache>,
+    granule_pool: Arc<Mutex<GranulePool>>,
+    pressure_controller: Arc<Mutex<MemoryPressureYieldController>>,
+    pressure: Arc<PoolPressureState>,
+    models: Arc<RwLock<BTreeMap<String, ManagedModelEntry>>>,
+}
+
+impl ModelPool {
+    pub fn new(device: HalDevice, hardware: HardwareConfig) -> Self {
+        Self::with_run_mode(device, hardware, RunMode::OnlineServe)
+    }
+
+    pub fn with_run_mode(device: HalDevice, hardware: HardwareConfig, run_mode: RunMode) -> Self {
+        let arbitrator = Arc::new(GlobalMemoryArbitrator::from_hal_device(&device, &hardware));
+        let topo = device.topology_info();
+        let l3_dir = if hardware.radix_l3_nvme_dir.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(&hardware.radix_l3_nvme_dir))
+        };
+        let kv_configured_bytes = hardware
+            .effective_l2_kv_pinned_gb()
+            .saturating_mul(BYTES_PER_GIB);
+        let kv_capped_bytes = kv_configured_bytes.min(arbitrator.available_pinned_bytes());
+        let kv_pinned_lease = if kv_capped_bytes > 0 {
+            arbitrator
+                .try_acquire_pinned_host_lease(topo.numa_node, kv_capped_bytes, "radix_l2_kv")
+                .ok()
+        } else {
+            None
+        };
+        let actual_kv_bytes = kv_pinned_lease.as_ref().map_or(0, MemoryLeaseGuard::bytes);
+        let ram_mb = (actual_kv_bytes / BYTES_PER_MIB) as usize;
+        let l3_max_bytes = hardware.radix_l3_max_gb.saturating_mul(BYTES_PER_GIB);
+        let radix = Arc::new(RadixPrefixCache::with_nvme_limit(
+            device.clone(),
+            ram_mb,
+            l3_dir,
+            l3_max_bytes,
+        ));
+        let moe_configured_bytes = hardware.effective_moe_pinned_gb().saturating_mul(BYTES_PER_GIB);
+        let unified_budget_bytes = actual_kv_bytes.saturating_add(moe_configured_bytes);
+        let mut gp = GranulePool::from_budget_bytes(unified_budget_bytes, 64 * BYTES_PER_MIB);
+        let init_kv_granules = gp.granules_for_bytes_ceil(actual_kv_bytes).min(gp.free_granules());
+        let _ = gp.acquire_granules(GranuleKind::KvSlab, init_kv_granules);
+        let granule_pool = Arc::new(Mutex::new(gp));
+        let pressure_ctrl = MemoryPressureYieldController::new(
+            unified_budget_bytes,
+            MemoryPressureYieldConfig::default(),
+        );
+        let pressure_controller = Arc::new(Mutex::new(pressure_ctrl));
+        let models = Arc::new(RwLock::new(BTreeMap::new()));
+        let pressure = Arc::new(PoolPressureState {
+            radix: Arc::clone(&radix),
+            granule_pool: Arc::clone(&granule_pool),
+            pressure_controller: Arc::clone(&pressure_controller),
+            os_budget_monitor: Mutex::new(None),
+            last_budget_snapshot: Mutex::new(None),
+            background_work_paused: AtomicBool::new(false),
+            read_ahead_paused: AtomicBool::new(false),
+            normal_stable_polls: AtomicU64::new(0),
+            watermark_stable_since_ms: AtomicU64::new(u64::MAX),
+            yield_in_progress: AtomicBool::new(false),
+            models: Arc::downgrade(&models),
+        });
+        let pool = Self {
+            device,
+            hardware,
+            run_mode,
+            arbitrator,
+            _kv_pinned_lease: kv_pinned_lease,
+            radix,
+            granule_pool,
+            pressure_controller,
+            pressure,
+            models,
+        };
+        pool.sync_state_pool_telemetry();
+        pool
+    }
+
+    pub const fn run_mode(&self) -> RunMode {
+        self.run_mode
+    }
+
+    pub fn hardware(&self) -> &HardwareConfig {
+        &self.hardware
+    }
+
+    pub fn device(&self) -> &HalDevice {
+        &self.device
+    }
+
+    pub fn arbitrator(&self) -> &Arc<GlobalMemoryArbitrator> {
+        &self.arbitrator
+    }
+
+    pub fn radix(&self) -> &Arc<RadixPrefixCache> {
+        &self.radix
+    }
+
+    pub fn granule_pool(&self) -> &Arc<Mutex<GranulePool>> {
+        &self.granule_pool
+    }
+
+    pub fn pressure_controller(&self) -> &Arc<Mutex<MemoryPressureYieldController>> {
+        &self.pressure_controller
+    }
+
+    /// Returns cumulative memory pressure yield/recovery metrics from the pool controller.
+    #[must_use]
+    pub fn memory_pressure_yield_stats(&self) -> Option<MemoryPressureYieldStats> {
+        self.pressure_controller.lock().ok().map(|c| c.stats())
+    }
+
+    /// Returns a handle to the managed [`ExpertCachePool`] for `model_id`, if attached.
+    #[must_use]
+    pub fn expert_cache(&self, model_id: &str) -> Option<Arc<Mutex<ExpertCachePool>>> {
+        let resolved = self.resolve_model_key(model_id).ok()?;
+        let guard = self.models.read().ok()?;
+        guard.get(&resolved)?.expert_cache.as_ref().map(Arc::clone)
+    }
+
+    /// Computes unified expert cache metrics for `model_id`, reconciling `ManagedModelEntry.expert_cache`
+    /// with live `CausalLmModel` (`NvmeExpertPager` / `MetalCausalGraph`) statistics.
+    #[must_use]
+    pub fn model_expert_cache_metrics(&self, model_id: &str) -> Option<ModelExpertCacheMetrics> {
+        let resolved = self.resolve_model_key(model_id).ok()?;
+        let guard = self.models.read().ok()?;
+        let entry = guard.get(&resolved)?;
+        Self::entry_expert_cache_metrics(entry)
+    }
+
+    fn entry_expert_cache_metrics(entry: &ManagedModelEntry) -> Option<ModelExpertCacheMetrics> {
+        PoolPressureState::entry_expert_cache_metrics(entry)
+    }
+
+    fn sync_state_pool_telemetry(&self) {
+        self.pressure.sync_state_pool_telemetry();
+    }
+
+    /// Synchronizes all loaded models' `ManagedModelEntry.expert_cache` and `NvmeExpertPager`
+    /// hit ratios and state-pool block counts to [`global_telemetry`].
+    pub fn sync_expert_cache_telemetry(&self) {
+        self.pressure.sync_expert_cache_telemetry();
     }
 
     /// Returns the live count of sequences actively decoding across all loaded causal models.
@@ -326,27 +703,71 @@ impl ModelPool {
         }
     }
 
-    /// Polls live OS memory pressure and executes coordinated `GranulePool` + `RadixPrefixCache`
-    /// + `ExpertCachePool` + `NvmeExpertPager` shedding/recovery at safe boundaries.
+    /// Attaches a 3-tier [`TieredExpertPool`] for `model_id` so OS memory pressure pauses
+    /// its lookahead prefetcher and drops Tier-2 RAM [`AlignedIoBuffer`] allocations physically.
+    pub fn register_tiered_expert_pool(&self, model_id: &str, pool: Arc<Mutex<TieredExpertPool>>) {
+        if let Ok(resolved) = self.resolve_model_key(model_id)
+            && let Ok(mut guard) = self.models.write()
+            && let Some(entry) = guard.get_mut(&resolved)
+        {
+            entry.tiered_expert_pool = Some(pool);
+        }
+    }
+
+    /// Returns a handle to the managed [`TieredExpertPool`] for `model_id`, if attached.
+    #[must_use]
+    pub fn tiered_expert_pool(&self, model_id: &str) -> Option<Arc<Mutex<TieredExpertPool>>> {
+        let resolved = self.resolve_model_key(model_id).ok()?;
+        let guard = self.models.read().ok()?;
+        guard.get(&resolved)?.tiered_expert_pool.as_ref().map(Arc::clone)
+    }
+
+    /// Gate flag for gateway / background batch & embedding admission under Tier-1 yield.
+    #[must_use]
+    pub fn is_background_work_paused(&self) -> bool {
+        self.pressure.background_work_paused.load(Ordering::Acquire)
+    }
+
+    /// Gate flag indicating speculative `ReadAhead` prefetching is suppressed under pressure.
+    #[must_use]
+    pub fn is_read_ahead_paused(&self) -> bool {
+        self.pressure.read_ahead_paused.load(Ordering::Acquire)
+    }
+
+    /// Returns the most recent OS memory + Metal/DXGI GPU budget snapshot captured on live poll.
+    #[must_use]
+    pub fn last_memory_budget_snapshot(&self) -> Option<OsMemoryBudgetSnapshot> {
+        self.pressure
+            .last_budget_snapshot
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Lightweight non-blocking hook intended for decode safe step boundaries.
+    ///
+    /// Samples live OS memory + GPU working-set pressure every 16 steps without allocating
+    /// or blocking hot decode threads on contended mutexes.
+    pub fn poll_step_boundary_yield(&self, step_idx: u64) -> YieldDecision {
+        self.pressure.poll_step_boundary_yield(step_idx)
+    }
+
+    /// Polls live OS memory + Metal/DXGI GPU budget pressure and executes coordinated
+    /// 3-tier yield / hysteresis recovery across Radix, Tier-2 RAM experts, and background gates.
     pub fn poll_memory_pressure_and_yield(&self) -> YieldDecision {
+        let Some(budget) = self.pressure.poll_live_budget(false) else {
+            return YieldDecision::Hold;
+        };
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        let decision = {
-            let Ok(mut ctrl) = self.pressure_controller.lock() else {
-                return YieldDecision::Hold;
-            };
-            match ctrl.poll_and_evaluate(now_ms) {
-                Ok((_, decision)) => decision,
-                Err(_) => return YieldDecision::Hold,
-            }
-        };
-        let _ = self.apply_pressure_decision(decision);
-        decision
+        self.pressure
+            .evaluate_snapshot_core(&budget.pressure, Some(&budget), now_ms, false)
+            .decision
     }
 
     /// Evaluates a deterministic OS memory pressure snapshot (for step-boundary hooks & tests)
-    /// and invokes `GranulePool` + `RadixPrefixCache` + `ExpertCachePool` + `NvmeExpertPager` shedding/recovery.
+    /// and invokes coordinated shedding/recovery.
     pub fn evaluate_memory_pressure_snapshot(
         &self,
         snapshot: &OsMemoryPressureSnapshot,
@@ -356,74 +777,25 @@ impl ModelPool {
             .decision
     }
 
-    /// Evaluates a deterministic OS memory pressure snapshot and returns reclaimed byte counts
-    /// across Radix prefix cache, `ManagedModelEntry.expert_cache`, and `CausalLmModel` cold pagers.
+    /// Evaluates a deterministic OS memory pressure snapshot and returns physical vs logical
+    /// reclaimed byte counts across Radix prefix cache, `TieredExpertPool`, and `ExpertCachePool`.
     pub fn evaluate_memory_pressure_snapshot_with_outcome(
         &self,
         snapshot: &OsMemoryPressureSnapshot,
         now_ms: u64,
     ) -> MemoryPressureYieldOutcome {
-        let decision = {
-            let Ok(mut ctrl) = self.pressure_controller.lock() else {
-                return MemoryPressureYieldOutcome {
-                    decision: YieldDecision::Hold,
-                    radix_freed_bytes: 0,
-                    expert_cache_freed_bytes: 0,
-                    nvme_pager_freed_bytes: 0,
-                };
-            };
-            ctrl.evaluate_snapshot(snapshot, now_ms)
-        };
-        self.apply_pressure_decision(decision)
+        self.pressure.evaluate_snapshot_core(snapshot, None, now_ms, false)
     }
 
-    fn apply_pressure_decision(&self, decision: YieldDecision) -> MemoryPressureYieldOutcome {
-        let ratio = match decision {
-            YieldDecision::Shrink { target_ratio, .. }
-            | YieldDecision::Recover { target_ratio } => target_ratio,
-            YieldDecision::Hold => {
-                self.sync_expert_cache_telemetry();
-                return MemoryPressureYieldOutcome {
-                    decision,
-                    radix_freed_bytes: 0,
-                    expert_cache_freed_bytes: 0,
-                    nvme_pager_freed_bytes: 0,
-                };
-            }
-        };
-        if let Ok(mut gp) = self.granule_pool.lock() {
-            let (kv_reclaim, moe_reclaim) = gp.apply_pressure_ceiling(ratio);
-            if moe_reclaim > 0 {
-                let _ = gp.release_granules(GranuleKind::MoeExpertSlot, moe_reclaim);
-            }
-            if kv_reclaim > 0 {
-                let _ = gp.release_granules(GranuleKind::KvSlab, kv_reclaim);
-            }
-        }
-        let radix_freed_bytes = self.radix.apply_memory_pressure_ratio(ratio);
-        let mut expert_cache_freed_bytes = 0usize;
-        let mut nvme_pager_freed_bytes = 0usize;
-        if let Ok(guard) = self.models.read() {
-            for entry in guard.values() {
-                if let Some(cache) = &entry.expert_cache
-                    && let Ok(mut ec) = cache.lock()
-                {
-                    expert_cache_freed_bytes = expert_cache_freed_bytes
-                        .saturating_add(ec.apply_memory_pressure_ratio(ratio));
-                }
-                if let Some(LoadedEngine::Causal(causal)) = &entry.engine {
-                    nvme_pager_freed_bytes = nvme_pager_freed_bytes
-                        .saturating_add(causal.apply_memory_pressure_ratio(ratio));
-                }
-            }
-        }
-        self.sync_expert_cache_telemetry();
-        MemoryPressureYieldOutcome {
-            decision,
-            radix_freed_bytes,
-            expert_cache_freed_bytes,
-            nvme_pager_freed_bytes,
-        }
+    /// Evaluates a combined OS memory + GPU working-set budget snapshot and returns physical vs
+    /// logical reclaimed byte counts alongside Tier-1 gate states.
+    pub fn evaluate_memory_budget_snapshot_with_outcome(
+        &self,
+        budget: &OsMemoryBudgetSnapshot,
+        now_ms: u64,
+    ) -> MemoryPressureYieldOutcome {
+        self.pressure
+            .evaluate_snapshot_core(&budget.pressure, Some(budget), now_ms, false)
     }
 
     /// Loads or replaces a single model in the pool.
@@ -448,6 +820,7 @@ impl ModelPool {
                     last_reload_error: None,
                     engine: None,
                     expert_cache: None,
+                    tiered_expert_pool: None,
                     _vram_lease: None,
                     _ram_lease: None,
                 };
@@ -513,6 +886,7 @@ impl ModelPool {
                         last_reload_error: Some(err_msg.clone()),
                         engine: None,
                         expert_cache: None,
+                        tiered_expert_pool: None,
                         _vram_lease: None,
                         _ram_lease: None,
                     };
@@ -581,6 +955,7 @@ impl ModelPool {
     fn sleep(entry: &mut ManagedModelEntry) {
         entry.engine = None;
         entry.expert_cache = None;
+        entry.tiered_expert_pool = None;
         entry._vram_lease = None;
         entry._ram_lease = None;
         entry.runtime_status = EngineRuntimeStatus::Sleeping;
@@ -1148,6 +1523,12 @@ impl ModelPool {
                     decision,
                     req_ctx,
                 )?);
+                let weak_pressure = Arc::downgrade(&self.pressure);
+                causal.set_step_boundary_yield_hook(Arc::new(move |step_idx| {
+                    if let Some(pressure) = weak_pressure.upgrade() {
+                        let _ = pressure.poll_step_boundary_yield(step_idx);
+                    }
+                }));
                 let live_decision = causal.effective_placement_decision();
                 let fp = causal.weight_fingerprint().to_owned();
                 (LoadedEngine::Causal(causal), live_decision, Some(fp))
@@ -1221,6 +1602,7 @@ impl ModelPool {
             last_reload_error: None,
             engine: Some(engine),
             expert_cache,
+            tiered_expert_pool: None,
             _vram_lease: vram_lease,
             _ram_lease: ram_lease,
         })
@@ -1239,744 +1621,4 @@ impl ModelPool {
 }
 
 #[cfg(test)]
-mod tests {
-    use prism_protocol::{AccelBackend, KvCacheDtype, ModelTaskKind, QuantizationMode};
-
-    use super::*;
-
-    fn write_safetensors(
-        path: &Path,
-        tensors: &[(&str, Vec<usize>, Vec<f32>)],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut header = serde_json::Map::new();
-        let mut payload = Vec::new();
-        for (name, shape, data) in tensors {
-            let start = payload.len() as u64;
-            for &v in data {
-                payload.extend_from_slice(&v.to_le_bytes());
-            }
-            let end = payload.len() as u64;
-            let mut entry = serde_json::Map::new();
-            entry.insert("dtype".to_owned(), serde_json::Value::String("F32".to_owned()));
-            entry.insert(
-                "shape".to_owned(),
-                serde_json::Value::Array(
-                    shape.iter().map(|&d| serde_json::Value::from(d)).collect(),
-                ),
-            );
-            entry.insert(
-                "data_offsets".to_owned(),
-                serde_json::Value::Array(vec![start.into(), end.into()]),
-            );
-            header.insert((*name).to_owned(), serde_json::Value::Object(entry));
-        }
-        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header))?;
-        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + payload.len());
-        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
-        file_bytes.extend_from_slice(&header_bytes);
-        file_bytes.extend_from_slice(&payload);
-        std::fs::write(path, file_bytes)?;
-        Ok(())
-    }
-
-    #[test]
-    fn pool_embed_text_and_rerank_document_support_causal_models_and_residency()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let tmp = tempfile::tempdir()?;
-        let dir = tmp.path();
-        let cfg = r#"{
-            "model_type": "qwen3",
-            "architectures": ["Qwen3ForCausalLM"],
-            "vocab_size": 16,
-            "hidden_size": 16,
-            "intermediate_size": 32,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 1,
-            "head_dim": 8,
-            "max_position_embeddings": 512,
-            "tie_word_embeddings": true,
-            "eos_token_id": 15
-        }"#;
-        std::fs::write(dir.join("config.json"), cfg)?;
-        let tok = r#"{
-            "added_tokens": [
-                {"id": 14, "content": "<|im_start|>", "special": true},
-                {"id": 15, "content": "<|im_end|>", "special": true}
-            ],
-            "model": {
-                "type": "BPE",
-                "vocab": {
-                    "h": 0, "e": 1, "l": 2, "o": 3, "w": 4, "r": 5, "d": 6,
-                    "a": 7, "s": 8, "i": 9, "t": 10, "yes": 11, "no": 12, "\n": 13,
-                    "<|im_start|>": 14, "<|im_end|>": 15
-                },
-                "merges": []
-            }
-        }"#;
-        std::fs::write(dir.join("tokenizer.json"), tok)?;
-
-        let ones_16 = vec![1.0f32; 16];
-        let ones_8 = vec![1.0f32; 8];
-        let eye_16: Vec<f32> = (0..16 * 16)
-            .map(|i| if i / 16 == i % 16 { 0.1 } else { 0.01 })
-            .collect();
-        let kv_w = vec![0.02f32; 8 * 16];
-        let mlp_up = vec![0.02f32; 32 * 16];
-        let mlp_down = vec![0.02f32; 16 * 32];
-        let embed: Vec<f32> = (0..16 * 16).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect();
-        write_safetensors(
-            &dir.join("model.safetensors"),
-            &[
-                ("model.embed_tokens.weight", vec![16, 16], embed),
-                ("model.norm.weight", vec![16], ones_16.clone()),
-                ("model.layers.0.input_layernorm.weight", vec![16], ones_16.clone()),
-                ("model.layers.0.self_attn.q_proj.weight", vec![16, 16], eye_16.clone()),
-                ("model.layers.0.self_attn.k_proj.weight", vec![8, 16], kv_w.clone()),
-                ("model.layers.0.self_attn.v_proj.weight", vec![8, 16], kv_w),
-                ("model.layers.0.self_attn.o_proj.weight", vec![16, 16], eye_16),
-                ("model.layers.0.self_attn.q_norm.weight", vec![8], ones_8.clone()),
-                ("model.layers.0.self_attn.k_norm.weight", vec![8], ones_8),
-                ("model.layers.0.post_attention_layernorm.weight", vec![16], ones_16),
-                ("model.layers.0.mlp.gate_proj.weight", vec![32, 16], mlp_up.clone()),
-                ("model.layers.0.mlp.up_proj.weight", vec![32, 16], mlp_up),
-                ("model.layers.0.mlp.down_proj.weight", vec![16, 32], mlp_down),
-            ],
-        )?;
-
-        let dev = HalDevice::initialize(AccelBackend::Auto, None)?;
-        let pool = ModelPool::new(dev, HardwareConfig::default());
-        let spec = ModelSpec {
-            id: "qwen3-causal-pool".to_owned(),
-            aliases: vec!["embed-alias".to_owned()],
-            path: dir.to_string_lossy().into_owned(),
-            task: ModelTaskKind::Embedding,
-            quantization: QuantizationMode::W4Hadamard,
-            kv_cache_dtype: KvCacheDtype::Fp16,
-            residency: ResidencyMode::Always,
-            max_context_len: 512,
-            sla_min_kv_tokens: 512,
-            sla_target_tpot_ms: 50,
-            hard_fuse_tpot_ms: 500,
-            mtp_steps: "auto".to_owned(),
-            default_dimensions: None,
-            idle_unload_secs: None,
-            mm_max_images_per_req: None,
-            mm_max_pixels: None,
-            defaults: Default::default(),
-        };
-        let mut cold = spec.clone();
-        cold.id = "on-demand".to_owned();
-        cold.aliases.clear();
-        cold.residency = ResidencyMode::OnDemand;
-        cold.idle_unload_secs = Some(2);
-        let initial = pool.load_model(cold, None);
-        assert_eq!(initial.runtime_status, EngineRuntimeStatus::Sleeping);
-        assert!(pool.weight_fingerprint("on-demand").is_none());
-        let first = pool.get_causal("on-demand")?;
-        let other = pool.get_causal("on-demand")?;
-        assert!(Arc::ptr_eq(&first, &other));
-        let now = std::time::Instant::now();
-        pool.unload_idle_at(now + std::time::Duration::from_secs(10));
-        assert_eq!(pool.list_states()[0].runtime_status, EngineRuntimeStatus::Ready);
-        drop((first, other));
-        pool.unload_idle_at(now + std::time::Duration::from_secs(11));
-        pool.unload_idle_at(now + std::time::Duration::from_secs(12));
-        assert_eq!(pool.list_states()[0].runtime_status, EngineRuntimeStatus::Ready);
-        pool.unload_idle_at(now + std::time::Duration::from_secs(13));
-        assert_eq!(pool.list_states()[0].runtime_status, EngineRuntimeStatus::Sleeping);
-        let _awake = pool.get_causal("on-demand")?;
-        pool.unload_model("on-demand")?;
-
-        let state = pool.load_model(spec, None);
-        assert_eq!(state.runtime_status, EngineRuntimeStatus::Ready);
-
-        let (vec, tok_cnt) = pool.embed_text("embed-alias", "hello world")?;
-        assert_eq!(vec.len(), 16);
-        assert!(tok_cnt >= 2);
-        let norm: f32 = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!((norm - 1.0).abs() < 1e-5);
-
-        let score = pool.rerank_document("qwen3-causal-pool", "hello", "world")?;
-        assert!((0.0..=1.0).contains(&score) && score.is_finite());
-
-        // Unknown model IDs must return 404 ModelNotFound even when pool has 1 model (no silent wildcard routing)
-        assert!(matches!(
-            pool.embed_text("wrong-model-id", "hello"),
-            Err(InferError::ModelNotFound(_))
-        ));
-
-        // Sleep and verify wake-on-demand via embed_text
-        pool.set_residency("qwen3-causal-pool", ResidencyMode::OnDemand)?;
-        let (vec2, _) = pool.embed_text("qwen3-causal-pool", "hello")?;
-        assert_eq!(vec2.len(), 16);
-        Ok(())
-    }
-
-    #[test]
-    fn reconcile_preserves_ready_model_on_failed_hot_reload_and_tracks_real_placement()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let tmp = tempfile::tempdir()?;
-        let dir_v1 = tmp.path().join("v1");
-        std::fs::create_dir_all(&dir_v1)?;
-        let cfg = r#"{
-            "model_type": "qwen3",
-            "architectures": ["Qwen3ForCausalLM"],
-            "vocab_size": 16,
-            "hidden_size": 16,
-            "intermediate_size": 32,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 1,
-            "head_dim": 8,
-            "max_position_embeddings": 512,
-            "tie_word_embeddings": true,
-            "eos_token_id": 15
-        }"#;
-        std::fs::write(dir_v1.join("config.json"), cfg)?;
-        let tok = r#"{
-            "added_tokens": [
-                {"id": 14, "content": "<|im_start|>", "special": true},
-                {"id": 15, "content": "<|im_end|>", "special": true}
-            ],
-            "model": {
-                "type": "BPE",
-                "vocab": {
-                    "h": 0, "e": 1, "l": 2, "o": 3, "w": 4, "r": 5, "d": 6,
-                    "a": 7, "s": 8, "i": 9, "t": 10, "yes": 11, "no": 12, "\n": 13,
-                    "<|im_start|>": 14, "<|im_end|>": 15
-                },
-                "merges": []
-            }
-        }"#;
-        std::fs::write(dir_v1.join("tokenizer.json"), tok)?;
-
-        let ones_16 = vec![1.0f32; 16];
-        let ones_8 = vec![1.0f32; 8];
-        let eye_16: Vec<f32> = (0..16 * 16)
-            .map(|i| if i / 16 == i % 16 { 0.1 } else { 0.01 })
-            .collect();
-        let kv_w = vec![0.02f32; 8 * 16];
-        let mlp_up = vec![0.02f32; 32 * 16];
-        let mlp_down = vec![0.02f32; 16 * 32];
-        let embed: Vec<f32> = (0..16 * 16).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect();
-        write_safetensors(
-            &dir_v1.join("model.safetensors"),
-            &[
-                ("model.embed_tokens.weight", vec![16, 16], embed),
-                ("model.norm.weight", vec![16], ones_16.clone()),
-                ("model.layers.0.input_layernorm.weight", vec![16], ones_16.clone()),
-                ("model.layers.0.self_attn.q_proj.weight", vec![16, 16], eye_16.clone()),
-                ("model.layers.0.self_attn.k_proj.weight", vec![8, 16], kv_w.clone()),
-                ("model.layers.0.self_attn.v_proj.weight", vec![8, 16], kv_w),
-                ("model.layers.0.self_attn.o_proj.weight", vec![16, 16], eye_16),
-                ("model.layers.0.self_attn.q_norm.weight", vec![8], ones_8.clone()),
-                ("model.layers.0.self_attn.k_norm.weight", vec![8], ones_8),
-                ("model.layers.0.post_attention_layernorm.weight", vec![16], ones_16),
-                ("model.layers.0.mlp.gate_proj.weight", vec![32, 16], mlp_up.clone()),
-                ("model.layers.0.mlp.up_proj.weight", vec![32, 16], mlp_up),
-                ("model.layers.0.mlp.down_proj.weight", vec![16, 32], mlp_down),
-            ],
-        )?;
-
-        let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
-        let pool = ModelPool::new(
-            dev,
-            HardwareConfig {
-                accel_backend: AccelBackend::Cpu,
-                l2_kv_pinned_gb: Some(1),
-                moe_pinned_gb: Some(2),
-                prism_cache_dir: String::new(),
-                prism_max_disk_gb: 0,
-                ..HardwareConfig::default()
-            },
-        );
-        assert!(pool.arbitrator().pinned_leased_bytes() <= 1024 * 1024 * 1024);
-
-        let spec_v1 = ModelSpec {
-            id: "hot-model".to_owned(),
-            aliases: Vec::new(),
-            path: dir_v1.to_string_lossy().into_owned(),
-            task: ModelTaskKind::Embedding,
-            quantization: QuantizationMode::Float,
-            kv_cache_dtype: KvCacheDtype::Fp8,
-            residency: ResidencyMode::Always,
-            max_context_len: 256,
-            sla_min_kv_tokens: 256,
-            sla_target_tpot_ms: 50,
-            hard_fuse_tpot_ms: 500,
-            mtp_steps: "auto".to_owned(),
-            default_dimensions: None,
-            idle_unload_secs: None,
-            mm_max_images_per_req: None,
-            mm_max_pixels: None,
-            defaults: Default::default(),
-        };
-        let initial = pool.reconcile(vec![ReconcileModelTarget {
-            model_id: "hot-model".to_owned(),
-            spec: spec_v1.clone(),
-        }]);
-        assert_eq!(initial.len(), 1);
-        assert_eq!(initial[0].runtime_status, EngineRuntimeStatus::Ready);
-        let fp_v1 = pool
-            .weight_fingerprint("hot-model")
-            .ok_or("missing weight_fingerprint for v1")?;
-        let live_dec = pool
-            .placement_decision("hot-model")
-            .ok_or("missing placement_decision for v1")?;
-        // On CPU SequenceKvState, actual_kv_bytes_per_elem is 4 and scale_bytes_per_head is 0 even when Fp8 was configured.
-        assert_eq!(live_dec.actual_kv_bytes_per_elem, 4);
-        assert_eq!(live_dec.kv_scale_bytes_per_head, 0);
-
-        // Attempt broken hot-reload pointing to non-existent directory
-        let mut spec_broken = spec_v1;
-        spec_broken.path = tmp.path().join("missing-v2").to_string_lossy().into_owned();
-        let reload_res = pool.reconcile(vec![ReconcileModelTarget {
-            model_id: "hot-model".to_owned(),
-            spec: spec_broken,
-        }]);
-        assert_eq!(reload_res.len(), 1);
-        assert_eq!(reload_res[0].runtime_status, EngineRuntimeStatus::Ready);
-        assert!(reload_res[0].message.contains("hot-reload failed"));
-        assert!(pool.last_reload_error("hot-model").is_some());
-
-        // Pool MUST keep serving traffic with the original Ready v1 model!
-        let states = pool.list_states();
-        assert_eq!(states.len(), 1);
-        assert_eq!(states[0].runtime_status, EngineRuntimeStatus::Ready);
-        assert_eq!(pool.weight_fingerprint("hot-model"), Some(fp_v1));
-        let (vec, _) = pool.embed_text("hot-model", "hello world")?;
-        assert_eq!(vec.len(), 16);
-        Ok(())
-    }
-
-    #[test]
-    fn offline_batch_mode_allows_sequential_layer_major_scan_over_hdd_and_network_share()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let moe_110b_json = r#"{
-            "model_type": "qwen3_moe",
-            "architectures": ["Qwen3MoeForCausalLM"],
-            "vocab_size": 151936,
-            "hidden_size": 4096,
-            "intermediate_size": 8192,
-            "moe_intermediate_size": 1536,
-            "num_experts": 128,
-            "num_experts_per_tok": 4,
-            "num_hidden_layers": 48,
-            "num_attention_heads": 32,
-            "num_key_value_heads": 8,
-            "head_dim": 128,
-            "max_position_embeddings": 32768
-        }"#;
-        let arch = ModelArchConfig::from_json_str(moe_110b_json)?;
-        let spec = ModelSpec {
-            id: "moe-110b".to_owned(),
-            aliases: Vec::new(),
-            path: "smb://nas.local/models/moe-110b".to_owned(),
-            task: ModelTaskKind::Chat,
-            quantization: QuantizationMode::W4Hadamard,
-            kv_cache_dtype: KvCacheDtype::Fp8,
-            residency: ResidencyMode::Always,
-            max_context_len: 8192,
-            sla_min_kv_tokens: 8192,
-            sla_target_tpot_ms: 35,
-            hard_fuse_tpot_ms: 250,
-            mtp_steps: "auto".to_owned(),
-            default_dimensions: None,
-            idle_unload_secs: None,
-            mm_max_images_per_req: None,
-            mm_max_pixels: None,
-            defaults: Default::default(),
-        };
-        let hw = HardwareConfig {
-            accel_backend: AccelBackend::Cpu,
-            l2_kv_pinned_gb: Some(1),
-            moe_pinned_gb: Some(2),
-            radix_l3_max_gb: 256,
-            nvme_expert_staging_slots: 4,
-            prism_cache_dir: String::new(),
-            prism_max_disk_gb: 0,
-            ..HardwareConfig::default()
-        };
-
-        let dev_online = HalDevice::initialize(AccelBackend::Cpu, None)?;
-        let online_pool = ModelPool::with_run_mode(dev_online, hw.clone(), RunMode::OnlineServe);
-        assert_eq!(online_pool.run_mode(), RunMode::OnlineServe);
-        let err_hdd = online_pool
-            .resolve_placement_decision(&spec, &arch, Some(StorageTierKind::HddRotational))
-            .err()
-            .ok_or("OnlineServe must reject HddRotational DegradedNvme")?;
-        assert!(matches!(err_hdd, InferError::PlacementFused(_)));
-
-        let dev_batch = HalDevice::initialize(AccelBackend::Cpu, None)?;
-        let batch_pool = ModelPool::with_run_mode(dev_batch, hw, RunMode::OfflineBatch);
-        assert_eq!(batch_pool.run_mode(), RunMode::OfflineBatch);
-        for tier in [StorageTierKind::HddRotational, StorageTierKind::NetworkShare] {
-            let dec = batch_pool.resolve_placement_decision(&spec, &arch, Some(tier))?;
-            assert_eq!(dec.tier, PlacementTier::DegradedNvme);
-            assert_eq!(dec.prefetch_depth, 0);
-            assert_eq!(dec.cold_expert_prefill_policy, ColdExpertExecutionMode::GpuBatchDma);
-            assert_eq!(dec.cold_expert_decode_policy, ColdExpertExecutionMode::GpuBatchDma);
-            assert!(dec.reason.contains("offline-batch sequential layer-major scan"));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn model_pool_pressure_yield_sheds_radix_and_expert_cache_and_recovers()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use prism_hal::{OsMemoryPressureLevel, OsMemoryPressureSnapshot};
-
-        let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
-        let hw = HardwareConfig {
-            accel_backend: AccelBackend::Cpu,
-            l2_kv_pinned_gb: Some(1),
-            moe_pinned_gb: Some(1),
-            prism_cache_dir: String::new(),
-            prism_max_disk_gb: 0,
-            ..HardwareConfig::default()
-        };
-        let pool = ModelPool::new(dev, hw);
-        pool.radix().insert_prefix("s", "m", vec![1, 2, 3], vec![1.0; 1024], true);
-        assert!(pool.radix().usage_ratio() > 0.0);
-
-        let expert_cache = Arc::new(Mutex::new(ExpertCachePool::with_expert_bytes(10, 4096)));
-        if let Ok(mut ec) = expert_cache.lock() {
-            for e in 0..10u16 {
-                let (_, handle) = ec.resolve_topk_pinned(0, &[e]);
-                ec.release_step_pins(handle);
-            }
-            assert_eq!(ec.resident_count(), 10);
-        }
-        if let Ok(mut guard) = pool.models.write() {
-            guard.insert(
-                "dummy".to_owned(),
-                ManagedModelEntry {
-                    wake: Arc::new(Mutex::new(())),
-                    prism_override: None,
-                    idle_since: Mutex::new(None),
-                    spec: ModelSpec {
-                        id: "dummy".to_owned(),
-                        aliases: Vec::new(),
-                        path: String::new(),
-                        task: ModelTaskKind::Chat,
-                        quantization: QuantizationMode::Auto,
-                        kv_cache_dtype: KvCacheDtype::Fp8,
-                        residency: ResidencyMode::Always,
-                        max_context_len: 4096,
-                        sla_min_kv_tokens: 0,
-                        sla_target_tpot_ms: 35,
-                        hard_fuse_tpot_ms: 250,
-                        mtp_steps: "auto".to_owned(),
-                        default_dimensions: None,
-                        idle_unload_secs: None,
-                        mm_max_images_per_req: None,
-                        mm_max_pixels: None,
-                        defaults: Default::default(),
-                    },
-                    runtime_status: EngineRuntimeStatus::Ready,
-                    placement_tier: PlacementTier::Optimal,
-                    est_tpot_ms: 1.0,
-                    message: String::new(),
-                    artifact_meta: None,
-                    placement_decision: None,
-                    weight_fingerprint: None,
-                    last_reload_error: None,
-                    engine: None,
-                    expert_cache: Some(Arc::clone(&expert_cache)),
-                    _vram_lease: None,
-                    _ram_lease: None,
-                },
-            );
-        }
-
-        let crit = OsMemoryPressureSnapshot {
-            level: OsMemoryPressureLevel::Critical,
-            available_bytes: 0,
-            total_bytes: 1024 * 1024 * 1024,
-            psi_some_avg10: 0.0,
-            psi_full_avg10: 0.0,
-            low_memory_signaled: true,
-            source_tag: "test_crit".to_owned(),
-        };
-        let dec = pool.evaluate_memory_pressure_snapshot(&crit, 1_000);
-        assert!(matches!(dec, YieldDecision::Shrink { .. }));
-        if let Ok(ec) = expert_cache.lock() {
-            assert!(ec.resident_count() <= 4);
-        }
-        if let Ok(gp) = pool.granule_pool().lock() {
-            assert!(gp.effective_ceiling_granules() < gp.max_total_granules());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn model_pool_rejects_explicit_requantization_on_gguf_checkpoint()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let tmp = tempfile::tempdir()?;
-        let gguf_dir = tmp.path().join("gguf_model");
-        std::fs::create_dir_all(&gguf_dir)?;
-        std::fs::write(gguf_dir.join("model-Q4_K_M.gguf"), b"GGUF")?;
-        std::fs::write(
-            gguf_dir.join("config.json"),
-            r#"{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"],"vocab_size":151936,"hidden_size":2048,"intermediate_size":6144,"num_hidden_layers":2,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"max_position_embeddings":32768}"#,
-        )?;
-
-        let device = HalDevice::initialize(AccelBackend::Cpu, None)?;
-        let pool = ModelPool::new(device, HardwareConfig::default());
-        let spec = ModelSpec {
-            id: "gguf-requant-forbidden".to_owned(),
-            aliases: Vec::new(),
-            path: gguf_dir.to_string_lossy().into_owned(),
-            task: ModelTaskKind::Chat,
-            quantization: QuantizationMode::W4Hadamard,
-            kv_cache_dtype: KvCacheDtype::Fp8,
-            residency: ResidencyMode::Always,
-            max_context_len: 4096,
-            sla_min_kv_tokens: 0,
-            sla_target_tpot_ms: 35,
-            hard_fuse_tpot_ms: 250,
-            mtp_steps: "auto".to_owned(),
-            default_dimensions: None,
-            idle_unload_secs: None,
-            mm_max_images_per_req: None,
-            mm_max_pixels: None,
-            defaults: Default::default(),
-        };
-        let state = pool.load_model(spec, None);
-        assert_eq!(state.runtime_status, EngineRuntimeStatus::Failed);
-        assert!(
-            state.message.contains("native GGML quantization"),
-            "unexpected failure message: {}",
-            state.message
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn pool_upsert_list_specs_and_unload_are_incremental_and_sorted()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let tmp = tempfile::tempdir()?;
-        let dir_a = tmp.path().join("alpha");
-        let dir_z = tmp.path().join("zeta");
-        for dir in [&dir_a, &dir_z] {
-            std::fs::create_dir_all(dir)?;
-            let cfg = r#"{
-                "model_type": "qwen3",
-                "architectures": ["Qwen3ForCausalLM"],
-                "vocab_size": 16,
-                "hidden_size": 16,
-                "intermediate_size": 32,
-                "num_hidden_layers": 1,
-                "num_attention_heads": 2,
-                "num_key_value_heads": 1,
-                "head_dim": 8,
-                "max_position_embeddings": 512,
-                "tie_word_embeddings": true,
-                "eos_token_id": 15
-            }"#;
-            std::fs::write(dir.join("config.json"), cfg)?;
-            let tok = r#"{
-                "added_tokens": [
-                    {"id": 14, "content": "<|im_start|>", "special": true},
-                    {"id": 15, "content": "<|im_end|>", "special": true}
-                ],
-                "model": {
-                    "type": "BPE",
-                    "vocab": {
-                        "h": 0, "e": 1, "l": 2, "o": 3, "w": 4, "r": 5, "d": 6,
-                        "a": 7, "s": 8, "i": 9, "t": 10, "yes": 11, "no": 12, "\n": 13,
-                        "<|im_start|>": 14, "<|im_end|>": 15
-                    },
-                    "merges": []
-                }
-            }"#;
-            std::fs::write(dir.join("tokenizer.json"), tok)?;
-            let ones_16 = vec![1.0f32; 16];
-            let ones_8 = vec![1.0f32; 8];
-            let eye_16: Vec<f32> = (0..16 * 16)
-                .map(|i| if i / 16 == i % 16 { 0.1 } else { 0.01 })
-                .collect();
-            let kv_w = vec![0.02f32; 8 * 16];
-            let mlp_up = vec![0.02f32; 32 * 16];
-            let mlp_down = vec![0.02f32; 16 * 32];
-            let embed: Vec<f32> = (0..16 * 16).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect();
-            write_safetensors(
-                &dir.join("model.safetensors"),
-                &[
-                    ("model.embed_tokens.weight", vec![16, 16], embed),
-                    ("model.norm.weight", vec![16], ones_16.clone()),
-                    ("model.layers.0.input_layernorm.weight", vec![16], ones_16.clone()),
-                    ("model.layers.0.self_attn.q_proj.weight", vec![16, 16], eye_16.clone()),
-                    ("model.layers.0.self_attn.k_proj.weight", vec![8, 16], kv_w.clone()),
-                    ("model.layers.0.self_attn.v_proj.weight", vec![8, 16], kv_w),
-                    ("model.layers.0.self_attn.o_proj.weight", vec![16, 16], eye_16),
-                    ("model.layers.0.self_attn.q_norm.weight", vec![8], ones_8.clone()),
-                    ("model.layers.0.self_attn.k_norm.weight", vec![8], ones_8),
-                    ("model.layers.0.post_attention_layernorm.weight", vec![16], ones_16),
-                    ("model.layers.0.mlp.gate_proj.weight", vec![32, 16], mlp_up.clone()),
-                    ("model.layers.0.mlp.up_proj.weight", vec![32, 16], mlp_up),
-                    ("model.layers.0.mlp.down_proj.weight", vec![16, 32], mlp_down),
-                ],
-            )?;
-        }
-
-        let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
-        let pool = ModelPool::new(dev, HardwareConfig::default());
-        let make_spec = |id: &str, dir: &Path, residency: ResidencyMode| ModelSpec {
-            id: id.to_owned(),
-            aliases: Vec::new(),
-            path: dir.to_string_lossy().into_owned(),
-            task: ModelTaskKind::Chat,
-            quantization: QuantizationMode::Float,
-            kv_cache_dtype: KvCacheDtype::Fp16,
-            residency,
-            max_context_len: 128,
-            sla_min_kv_tokens: 128,
-            sla_target_tpot_ms: 50,
-            hard_fuse_tpot_ms: 500,
-            mtp_steps: "auto".to_owned(),
-            default_dimensions: None,
-            idle_unload_secs: None,
-            mm_max_images_per_req: None,
-            mm_max_pixels: None,
-            defaults: Default::default(),
-        };
-
-        let st_z = pool.upsert_model(ReconcileModelTarget {
-            model_id: "zeta".to_owned(),
-            spec: make_spec("zeta", &dir_z, ResidencyMode::Always),
-        });
-        assert_eq!(st_z.runtime_status, EngineRuntimeStatus::Ready);
-        assert_eq!(pool.total_active_decode_seqs(), 0);
-
-        let st_a = pool.upsert_model(ReconcileModelTarget {
-            model_id: "alpha".to_owned(),
-            spec: make_spec("alpha", &dir_a, ResidencyMode::OnDemand),
-        });
-        assert_eq!(st_a.runtime_status, EngineRuntimeStatus::Sleeping);
-
-        let specs = pool.list_specs();
-        let spec_ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(spec_ids, vec!["alpha", "zeta"]);
-
-        let unloaded = pool.unload_model("zeta")?;
-        assert_eq!(unloaded.model_id, "zeta");
-        assert!(matches!(
-            pool.unload_model("zeta"),
-            Err(InferError::ModelNotFound(_))
-        ));
-
-        let remaining_ids: Vec<String> = pool.list_specs().into_iter().map(|s| s.id).collect();
-        assert_eq!(remaining_ids, vec!["alpha".to_owned()]);
-        assert_eq!(pool.total_active_decode_seqs(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn pool_syncs_expert_cache_telemetry_and_reports_cpu_for_frontier_models()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use prism_hal::{OsMemoryPressureLevel, OsMemoryPressureSnapshot};
-
-        let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
-        let pool = ModelPool::new(dev, HardwareConfig::default());
-
-        // 1. Sync ManagedModelEntry.expert_cache metrics into ModelExpertCacheMetrics & Prometheus.
-        let expert_cache = Arc::new(Mutex::new(ExpertCachePool::with_expert_bytes(4, 4096)));
-        if let Ok(mut ec) = expert_cache.lock() {
-            let (_, h1) = ec.resolve_topk_pinned(0, &[0, 1]);
-            ec.release_step_pins(h1);
-            let (_, h2) = ec.resolve_topk_pinned(0, &[0, 1]);
-            ec.release_step_pins(h2);
-        }
-        if let Ok(mut guard) = pool.models.write() {
-            guard.insert(
-                "pool-moe-telemetry".to_owned(),
-                ManagedModelEntry {
-                    wake: Arc::new(Mutex::new(())),
-                    prism_override: None,
-                    idle_since: Mutex::new(None),
-                    spec: ModelSpec {
-                        id: "pool-moe-telemetry".to_owned(),
-                        aliases: Vec::new(),
-                        path: String::new(),
-                        task: ModelTaskKind::Chat,
-                        quantization: QuantizationMode::Auto,
-                        kv_cache_dtype: KvCacheDtype::Fp8,
-                        residency: ResidencyMode::Always,
-                        max_context_len: 4096,
-                        sla_min_kv_tokens: 0,
-                        sla_target_tpot_ms: 35,
-                        hard_fuse_tpot_ms: 250,
-                        mtp_steps: "auto".to_owned(),
-                        default_dimensions: None,
-                        idle_unload_secs: None,
-                        mm_max_images_per_req: None,
-                        mm_max_pixels: None,
-                        defaults: Default::default(),
-                    },
-                    runtime_status: EngineRuntimeStatus::Ready,
-                    placement_tier: PlacementTier::Optimal,
-                    est_tpot_ms: 1.0,
-                    message: String::new(),
-                    artifact_meta: None,
-                    placement_decision: None,
-                    weight_fingerprint: None,
-                    last_reload_error: None,
-                    engine: None,
-                    expert_cache: Some(Arc::clone(&expert_cache)),
-                    _vram_lease: None,
-                    _ram_lease: None,
-                },
-            );
-        }
-        pool.radix().insert_prefix("s", "m", vec![1, 2, 3, 4], vec![1.0; 256], false);
-        let crit = OsMemoryPressureSnapshot {
-            level: OsMemoryPressureLevel::Critical,
-            available_bytes: 0,
-            total_bytes: 1024 * 1024 * 1024,
-            psi_some_avg10: 0.0,
-            psi_full_avg10: 0.0,
-            low_memory_signaled: true,
-            source_tag: "test_crit_outcome".to_owned(),
-        };
-        let outcome = pool.evaluate_memory_pressure_snapshot_with_outcome(&crit, 2_000);
-        assert!(matches!(outcome.decision, YieldDecision::Shrink { .. }));
-        assert!(outcome.expert_cache_freed_bytes > 0);
-        let ec_metrics = pool
-            .model_expert_cache_metrics("pool-moe-telemetry")
-            .ok_or("missing model_expert_cache_metrics")?;
-        assert!(ec_metrics.hit_ratio > 0.0);
-        let prom = global_telemetry().render_prometheus();
-        assert!(prom.contains("prism_infer_expert_cache_hit_ratio{model=\"pool-moe-telemetry\"}"));
-        assert!(prom.contains("prism_infer_state_pool_blocks_total"));
-        let _ = pool.unload_model("pool-moe-telemetry");
-
-        // 2. Frontier arch (e.g. MLA / Mamba-2 / iRoPE) resolves honestly to Cpu backend.
-        let mla_arch = ModelArchConfig::from_json_str(
-            r#"{"model_type":"deepseek_v2","vocab_size":1024,"hidden_size":256,"num_hidden_layers":2,"num_attention_heads":4,"kv_lora_rank":32,"qk_nope_head_dim":32,"qk_rope_head_dim":16,"v_head_dim":32}"#,
-        )?;
-        let mla_spec = ModelSpec {
-            id: "mla-cpu-honest".to_owned(),
-            aliases: Vec::new(),
-            path: String::new(),
-            task: ModelTaskKind::Chat,
-            quantization: QuantizationMode::Auto,
-            kv_cache_dtype: KvCacheDtype::Fp8,
-            residency: ResidencyMode::Always,
-            max_context_len: 1024,
-            sla_min_kv_tokens: 1024,
-            sla_target_tpot_ms: 35,
-            hard_fuse_tpot_ms: 250,
-            mtp_steps: "auto".to_owned(),
-            default_dimensions: None,
-            idle_unload_secs: None,
-            mm_max_images_per_req: None,
-            mm_max_pixels: None,
-            defaults: Default::default(),
-        };
-        let dec = pool.resolve_placement_decision(&mla_spec, &mla_arch, None)?;
-        assert_eq!(dec.active_execution_backend, AccelBackend::Cpu);
-        Ok(())
-    }
-}
+mod tests;

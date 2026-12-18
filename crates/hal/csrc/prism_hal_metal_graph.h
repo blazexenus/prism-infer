@@ -234,6 +234,36 @@ typedef struct PrismMetalQwen4LayerDesc {
     const float* shared_expert_gate; /* [H], nullable */
 } PrismMetalQwen4LayerDesc;
 
+typedef struct PrismQsaLayerDesc {
+    uint32_t layer_idx;
+    uint32_t hidden_size;
+    uint32_t n_heads;
+    uint32_t kv_heads;
+    uint32_t head_dim;
+    uint32_t budget;
+    uint32_t compress_ratio;
+    float eps;
+    const uint8_t* q_w;
+    const float* q_s;
+    uint32_t q_quant_slot;
+    uint32_t _pad_q;
+    const uint8_t* k_w;
+    const float* k_s;
+    uint32_t k_quant_slot;
+    uint32_t _pad_k;
+    const uint8_t* weights_w; /* nullable */
+    const float* weights_s;   /* nullable */
+    uint32_t weights_quant_slot;
+    uint32_t has_weights_proj;
+    const float* q_norm;        /* nullable */
+    uint32_t q_norm_len;
+    uint32_t k_norm_weight_len;
+    const float* k_norm_weight; /* nullable */
+    const float* k_norm_bias;   /* nullable */
+    uint32_t k_norm_bias_len;
+    uint32_t _pad_tail;
+} PrismQsaLayerDesc;
+
 #define PRISM_GRAPH_ABI_VERSION 200u
 
 typedef struct PrismGpuGraphVTable {
@@ -607,6 +637,12 @@ int32_t prism_metal_graph_gdn_restore(
     PrismMetalGraphHandle handle,
     const uint8_t* in_buf,
     size_t in_buf_bytes
+);
+
+/* Attaches a GPU QSA sparse-attention indexer onto Full-Attention layer `desc->layer_idx`. */
+int32_t prism_metal_graph_attach_qsa_layer(
+    PrismMetalGraphHandle handle,
+    const PrismQsaLayerDesc* desc
 );
 #endif
 

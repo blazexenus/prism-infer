@@ -1,3 +1,4 @@
+import { buildPrismHeaders } from "@prism-infer/sdk";
 import {
   buildOpenAiChatPayload,
   type OpenAiChatRequestBuildResult,
@@ -40,6 +41,14 @@ export function buildEquivalentCurlCommand(options: {
   const prompt = options.samplePrompt.trim() || "Hello, verify streaming inference latency.";
   const model = options.modelId || "<MODEL_ID>";
 
+  const prismHeaders = buildPrismHeaders({
+    cacheSalt: options.params.cacheSalt,
+    noDiskCache: options.params.noDiskCache,
+  });
+  const prismHeaderFlags = Object.entries(prismHeaders).map(
+    ([k, v]) => `  -H ${shellSingleQuote(`${k}: ${v}`)} \\`,
+  );
+
   if (options.params.apiMode === "anthropic") {
     const body: Record<string, unknown> = {
       model,
@@ -66,6 +75,7 @@ export function buildEquivalentCurlCommand(options: {
       `  -H "Content-Type: application/json" \\`,
       `  -H "x-api-key: $PRISM_API_KEY" \\`,
       `  -H "anthropic-version: 2023-06-01" \\`,
+      ...prismHeaderFlags,
       `  -d ${shellSingleQuote(jsonBody)}`,
     ].join("\n");
   }
@@ -119,6 +129,7 @@ export function buildEquivalentCurlCommand(options: {
     `curl -N -X POST ${shellSingleQuote(targetUrl)} \\`,
     `  -H "Content-Type: application/json" \\`,
     `  -H "Authorization: Bearer $PRISM_API_KEY" \\`,
+    ...prismHeaderFlags,
     `  -d ${shellSingleQuote(jsonBody)}`,
   ].join("\n");
 }

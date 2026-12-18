@@ -1,5 +1,6 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 
 #include <TargetConditionals.h>
 #include <dispatch/dispatch.h>
@@ -18,6 +19,9 @@
 @public
     _Atomic uint32_t atomicLevel;
     _Atomic uint32_t lowMemSignaled;
+    _Atomic uint64_t lastGpuBudgetBytes;
+    _Atomic uint32_t lastEffectiveLevel;
+    _Atomic uint32_t hasPolledOnce;
 }
 @property (nonatomic, strong, nullable) dispatch_queue_t queue;
 @property (nonatomic, strong, nullable) dispatch_source_t source;
@@ -29,6 +33,9 @@
     if (self != nil) {
         atomic_init(&atomicLevel, (uint32_t)PRISM_MEMORY_PRESSURE_NORMAL);
         atomic_init(&lowMemSignaled, 0u);
+        atomic_init(&lastGpuBudgetBytes, 0u);
+        atomic_init(&lastEffectiveLevel, (uint32_t)PRISM_MEMORY_PRESSURE_NORMAL);
+        atomic_init(&hasPolledOnce, 0u);
     }
     return self;
 }
@@ -37,6 +44,28 @@
 struct PrismMemPressureHandle {
     void* retained_box;
 };
+
+static id<MTLDevice> cached_default_metal_device(void) {
+    static dispatch_once_t once_token;
+    static id<MTLDevice> cached_device = nil;
+    dispatch_once(&once_token, ^{
+        cached_device = MTLCreateSystemDefaultDevice();
+    });
+    return cached_device;
+}
+
+static int u64_pct_at_least(uint64_t num, uint64_t den, uint64_t pct) {
+    if (den == 0u) {
+        return 0;
+    }
+    if (num >= den) {
+        return 1;
+    }
+    uint64_t q = den / 100u;
+    uint64_t r = den % 100u;
+    uint64_t thresh = q * pct + (r * pct) / 100u;
+    return (num >= thresh) ? 1 : 0;
+}
 
 static uint32_t map_dispatch_pressure_flags(unsigned long flags) {
     if ((flags & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0ul) {
@@ -158,11 +187,51 @@ int prism_mem_pressure_poll(
             }
         }
 
+        uint64_t gpu_budget = 0u;
+        uint64_t gpu_usage = 0u;
+        uint32_t budget_changed = 0u;
+        id<MTLDevice> mtl_dev = cached_default_metal_device();
+        if (mtl_dev != nil) {
+            gpu_budget = (uint64_t)[mtl_dev recommendedMaxWorkingSetSize];
+            if (@available(macOS 10.13, *)) {
+                gpu_usage = (uint64_t)[mtl_dev currentAllocatedSize];
+            }
+            if (gpu_budget > 0u) {
+                if (u64_pct_at_least(gpu_usage, gpu_budget, PRISM_MEM_PRESSURE_GPU_CRIT_PCT)) {
+                    if (lvl < (uint32_t)PRISM_MEMORY_PRESSURE_CRITICAL) {
+                        lvl = (uint32_t)PRISM_MEMORY_PRESSURE_CRITICAL;
+                    }
+                    sig = 1u;
+                } else if (u64_pct_at_least(gpu_usage, gpu_budget, PRISM_MEM_PRESSURE_GPU_WARN_PCT)) {
+                    if (lvl < (uint32_t)PRISM_MEMORY_PRESSURE_WARNING) {
+                        lvl = (uint32_t)PRISM_MEMORY_PRESSURE_WARNING;
+                    }
+                }
+            }
+            uint32_t prev_polled = atomic_exchange_explicit(&box->hasPolledOnce, 1u, memory_order_acq_rel);
+            uint64_t prev_budget = atomic_exchange_explicit(&box->lastGpuBudgetBytes, gpu_budget, memory_order_acq_rel);
+            uint32_t prev_lvl = atomic_exchange_explicit(&box->lastEffectiveLevel, lvl, memory_order_acq_rel);
+            if (prev_polled == 0u) {
+                budget_changed = (lvl != (uint32_t)PRISM_MEMORY_PRESSURE_NORMAL && gpu_budget > 0u) ? 1u : 0u;
+            } else if (gpu_budget != prev_budget || lvl != prev_lvl) {
+                budget_changed = 1u;
+            }
+        }
+
         out_snapshot->level = lvl;
         out_snapshot->low_memory_signaled = sig;
         out_snapshot->available_bytes = avail_bytes;
         out_snapshot->total_bytes = total_bytes;
-        snprintf(out_snapshot->source_tag, sizeof(out_snapshot->source_tag), "macos_dispatch_pressure");
+        out_snapshot->gpu_budget_bytes = gpu_budget;
+        out_snapshot->gpu_current_usage_bytes = gpu_usage;
+        out_snapshot->budget_changed = budget_changed;
+        out_snapshot->reserved = 0u;
+        snprintf(
+            out_snapshot->source_tag,
+            sizeof(out_snapshot->source_tag),
+            "%s",
+            (mtl_dev != nil) ? "macos_dispatch_metal" : "macos_dispatch_pressure"
+        );
     }
     return PRISM_MEM_PRESSURE_OK;
 }
