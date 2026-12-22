@@ -283,6 +283,10 @@ pub struct DevicesHealthzResponse {
     pub cpu_simd_arch: String,
     #[serde(default)]
     pub local_backends: Vec<BackendAvailabilityDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_rss_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_open_fds: Option<u64>,
 }
 
 /// OpenAI `/v1/files` response metadata object.

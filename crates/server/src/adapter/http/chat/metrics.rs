@@ -129,6 +129,16 @@ pub(super) fn render_metrics(state: &AppState) -> String {
     out.push_str("# HELP prism_infer_spillover_rejected_confidential_total Confidential requests blocked from spillover.\n");
     out.push_str("# TYPE prism_infer_spillover_rejected_confidential_total counter\n");
     let _ = writeln!(out, "prism_infer_spillover_rejected_confidential_total {}", sp.requests_rejected_confidential);
+    if let Some(rss_bytes) = payload.process_rss_bytes {
+        out.push_str("# HELP prism_infer_process_rss_bytes Current resident set size of the prism server process in bytes.\n");
+        out.push_str("# TYPE prism_infer_process_rss_bytes gauge\n");
+        let _ = writeln!(out, "prism_infer_process_rss_bytes {rss_bytes}");
+    }
+    if let Some(open_fds) = payload.process_open_fds {
+        out.push_str("# HELP prism_infer_process_open_fds Current number of open file descriptors in the prism server process.\n");
+        out.push_str("# TYPE prism_infer_process_open_fds gauge\n");
+        let _ = writeln!(out, "prism_infer_process_open_fds {open_fds}");
+    }
 
     let tc = global_telemetry();
     let per_model_snaps = tc.model_snapshots();
@@ -412,6 +422,17 @@ mod tests {
             "prism_infer_model_est_tpot_ms{model=\"model-b\",node=",
         ] {
             assert!(prom.contains(needle), "missing {needle}");
+        }
+        #[cfg(unix)]
+        {
+            assert!(
+                prom.contains("# TYPE prism_infer_process_rss_bytes gauge\nprism_infer_process_rss_bytes "),
+                "missing prism_infer_process_rss_bytes gauge in /metrics"
+            );
+            assert!(
+                prom.contains("# TYPE prism_infer_process_open_fds gauge\nprism_infer_process_open_fds "),
+                "missing prism_infer_process_open_fds gauge in /metrics"
+            );
         }
         Ok(())
     }

@@ -158,29 +158,58 @@ impl Qwen4QsaIndexer {
         let pfx = indexer_prefixes(layer_prefix);
         let q_cands = expand_suffixes(&pfx, &["q_proj.weight", "q_proj", "wq_b.weight", "wq_b"]);
         let k_cands = expand_suffixes(&pfx, &["k_proj.weight", "k_proj", "wk.weight", "wk"]);
+        let fused_qk_cands = expand_suffixes(&pfx, &["index_qk_proj.weight", "index_qk_proj"]);
 
-        let Some(q_proj) = try_load_linear_candidates(store, device, &q_cands, quant)? else {
-            if k_cands.iter().any(|name| store.contains(name)) {
-                return Err(InferError::InvalidArtifact(format!(
-                    "QSA indexer at '{layer_prefix}' has k_proj without q_proj"
-                )));
-            }
+        let (q_proj, k_proj) = if let Some(q_proj) =
+            try_load_linear_candidates(store, device, &q_cands, quant)?
+        {
+            let k_proj =
+                try_load_linear_candidates(store, device, &k_cands, quant)?.ok_or_else(|| {
+                    InferError::InvalidArtifact(format!(
+                        "QSA indexer at '{layer_prefix}' missing k_proj"
+                    ))
+                })?;
+            (q_proj, k_proj)
+        } else if k_cands.iter().any(|name| store.contains(name)) {
+            return Err(InferError::InvalidArtifact(format!(
+                "QSA indexer at '{layer_prefix}' has k_proj without q_proj"
+            )));
+        } else if let Some(fused_name) = fused_qk_cands.iter().find(|name| store.contains(name)) {
+            load_split_index_qk_proj(store, device, arch, fused_name, quant)?
+        } else {
             return Ok(None);
         };
-        let k_proj = try_load_linear_candidates(store, device, &k_cands, quant)?.ok_or_else(|| {
-            InferError::InvalidArtifact(format!("QSA indexer at '{layer_prefix}' missing k_proj"))
-        })?;
         let wp_cands = expand_suffixes(&pfx, &["weights_proj.weight", "weights_proj"]);
         let weights_proj = try_load_linear_candidates(store, device, &wp_cands, quant)?;
         let q_norm = opt_read_norm_candidates(
             store,
-            &expand_suffixes(&pfx, &["q_norm.weight", "q_norm"]),
+            &expand_suffixes(
+                &pfx,
+                &[
+                    "q_norm.weight",
+                    "q_norm",
+                    "q_layernorm.weight",
+                    "q_layernorm",
+                ],
+            ),
             arch.unit_offset_rmsnorm,
         )?;
-        let k_norm_bias = opt_read_norm_candidates(store, &expand_suffixes(&pfx, &["k_norm.bias"]), false)?;
+        let k_norm_bias = opt_read_norm_candidates(
+            store,
+            &expand_suffixes(&pfx, &["k_norm.bias", "k_layernorm.bias"]),
+            false,
+        )?;
         let k_norm_weight = opt_read_norm_candidates(
             store,
-            &expand_suffixes(&pfx, &["k_norm.weight", "k_norm"]),
+            &expand_suffixes(
+                &pfx,
+                &[
+                    "k_norm.weight",
+                    "k_norm",
+                    "k_layernorm.weight",
+                    "k_layernorm",
+                ],
+            ),
             arch.unit_offset_rmsnorm && k_norm_bias.is_none(),
         )?;
 
@@ -281,11 +310,22 @@ impl Qwen4QsaIndexer {
         self.k_norm_bias.as_deref()
     }
 
-    pub(in crate::runtime::causal_lm) fn release_resident(&mut self) {
-        self.q_proj.release_resident();
-        self.k_proj.release_resident();
+    pub(in crate::runtime::causal_lm) fn for_each_linear(&self, mut f: impl FnMut(&LinearLayer)) {
+            f(&self.q_proj);
+            f(&self.k_proj);
+            if let Some(wp) = self.weights_proj.as_ref() {
+                f(wp);
+            }
+        }
+    
+    pub(in crate::runtime::causal_lm) fn for_each_linear_mut(
+        &mut self,
+        mut f: impl FnMut(&mut LinearLayer),
+    ) {
+        f(&mut self.q_proj);
+        f(&mut self.k_proj);
         if let Some(wp) = self.weights_proj.as_mut() {
-            wp.release_resident();
+            f(wp);
         }
     }
 
@@ -517,6 +557,48 @@ fn indexer_prefixes(layer_prefix: &str) -> Vec<String> {
     out
 }
 
+fn load_split_index_qk_proj(
+    store: &SafeTensorsStore,
+    device: &HalDevice,
+    arch: &ModelArchConfig,
+    tensor_name: &str,
+    quant: QuantizationMode,
+) -> Result<(LinearLayer, LinearLayer), InferError> {
+    let (shape, data) = store.read_f32(tensor_name)?;
+    if shape.len() != 2 {
+        return Err(InferError::InvalidArtifact(format!(
+            "QSA fused tensor '{tensor_name}' must be 2D, got {shape:?}"
+        )));
+    }
+    let total_rows = shape[0];
+    let in_dim = shape[1];
+    let head_dim = arch.indexer_head_dim;
+    let n_heads = arch.indexer_n_heads;
+    let kv_heads = arch.indexer_kv_heads;
+    if head_dim == 0 || n_heads == 0 || kv_heads == 0 {
+        return Err(InferError::InvalidArtifact(format!(
+            "QSA fused tensor '{tensor_name}' requires non-zero indexer_head_dim ({head_dim}), indexer_n_heads ({n_heads}), and indexer_kv_heads ({kv_heads})"
+        )));
+    }
+    let q_rows = n_heads.saturating_mul(head_dim);
+    let k_rows = kv_heads.saturating_mul(head_dim);
+    if total_rows != q_rows.saturating_add(k_rows) {
+        return Err(InferError::InvalidArtifact(format!(
+            "QSA fused tensor '{tensor_name}' row count {total_rows} != q_rows({q_rows}) + k_rows({k_rows})"
+        )));
+    }
+    let split = q_rows.saturating_mul(in_dim);
+    if data.len() < split.saturating_add(k_rows.saturating_mul(in_dim)) {
+        return Err(InferError::InvalidArtifact(format!(
+            "QSA fused tensor '{tensor_name}' truncated data len {}",
+            data.len()
+        )));
+    }
+    let q_proj = LinearLayer::from_f32(device, q_rows, in_dim, data[..split].to_vec(), None, quant)?;
+    let k_proj = LinearLayer::from_f32(device, k_rows, in_dim, data[split..].to_vec(), None, quant)?;
+    Ok((q_proj, k_proj))
+}
+
 fn expand_suffixes(prefixes: &[String], suffixes: &[&str]) -> Vec<String> {
     prefixes.iter().flat_map(|p| suffixes.iter().map(move |s| format!("{p}.{s}"))).collect()
 }
@@ -622,6 +704,85 @@ mod tests {
 
         state.clear();
         assert_eq!((state.seq_len(), state.num_blocks()), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn qsa_indexer_loads_real_qwen4_fused_index_qk_proj_and_layernorms()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let h = 4usize;
+        let eye = identity(h);
+        let mut fused_qk = Vec::with_capacity(3 * h * h);
+        fused_qk.extend_from_slice(&eye);
+        fused_qk.extend_from_slice(&eye);
+        fused_qk.extend_from_slice(&eye);
+        let tensors = vec![
+            (
+                "model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight",
+                vec![3 * h, h],
+                fused_qk,
+            ),
+            (
+                "model.language_model.layers.3.self_attn.indexer.q_layernorm.weight",
+                vec![h],
+                vec![0.0; h],
+            ),
+            (
+                "model.language_model.layers.3.self_attn.indexer.k_layernorm.weight",
+                vec![h],
+                vec![0.0; h],
+            ),
+        ];
+        let st_path = tmp.path().join("model.safetensors");
+        write_test_safetensors(&st_path, &tensors)?;
+        let store = SafeTensorsStore::open_file(&st_path)?;
+        let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+        let arch = ModelArchConfig {
+            hidden_size: h,
+            indexer_budget: 4,
+            indexer_compress_ratio: 2,
+            indexer_n_heads: 2,
+            indexer_kv_heads: 1,
+            indexer_head_dim: h,
+            unit_offset_rmsnorm: true,
+            ..ModelArchConfig::default()
+        };
+
+        let indexer = Qwen4QsaIndexer::try_load(
+            &store,
+            &dev,
+            &arch,
+            "model.language_model.layers.3",
+            QuantizationMode::Float,
+        )?
+        .ok_or("expected fused index_qk_proj QSA indexer")?;
+        assert_eq!(
+            (
+                indexer.n_heads(),
+                indexer.kv_heads(),
+                indexer.head_dim(),
+                indexer.q_proj().out_dim(),
+                indexer.k_proj().out_dim(),
+            ),
+            (2, 1, h, 2 * h, h)
+        );
+        assert!(indexer.q_norm().is_some());
+        assert!(indexer.k_norm_weight().is_some());
+        let mut state = indexer.new_state();
+        for hidden in [
+            [0.0, 4.0, 0.0, 0.0],
+            [0.0, 4.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0, 0.0],
+            [-4.0, 0.0, 0.0, 0.0],
+            [-4.0, 0.0, 0.0, 0.0],
+        ] {
+            indexer.append_key(&mut state, &dev, &hidden, 1e-6)?;
+        }
+        let sel = indexer.select_active_tokens(&state, &dev, &[4.0, 0.0, 0.0, 0.0], 6, 1e-6)?;
+        assert_eq!(sel.len(), 4);
+        assert!(sel.contains(&2) && sel.contains(&3) && sel.contains(&5));
         Ok(())
     }
 }

@@ -25,7 +25,10 @@ fn metal_device_sampling_capability_and_bounds_fail_closed() {
         kv_cache_dtype: PRISM_KV_DTYPE_INT8,
         kv_slot_count: 1,
         qwen4_attached: AtomicBool::new(false),
+        has_gpu_ple_table: AtomicBool::new(false),
+        has_gpu_embed_ggml: AtomicBool::new(false),
         qwen4_ple_embed_dim: AtomicUsize::new(0),
+        qwen4_ple_total_embed_dim: AtomicUsize::new(0),
         plugin: None,
         external_moe_ctx: Mutex::new(None),
     };
@@ -46,7 +49,10 @@ fn metal_device_sampling_capability_and_bounds_fail_closed() {
         kv_cache_dtype: PRISM_KV_DTYPE_INT8,
         kv_slot_count: 1,
         qwen4_attached: AtomicBool::new(false),
+        has_gpu_ple_table: AtomicBool::new(false),
+        has_gpu_embed_ggml: AtomicBool::new(false),
         qwen4_ple_embed_dim: AtomicUsize::new(0),
+        qwen4_ple_total_embed_dim: AtomicUsize::new(0),
         plugin: Some((None, ptr::null())),
         external_moe_ctx: Mutex::new(None),
     };

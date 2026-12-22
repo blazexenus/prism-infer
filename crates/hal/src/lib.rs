@@ -6,6 +6,8 @@
 
 pub mod coproc;
 mod cuda_probe;
+pub mod decode_floor;
+pub mod encoder_graph;
 pub mod exec_plan;
 mod ffi;
 pub mod ggml_quant;
@@ -24,6 +26,10 @@ pub use coproc::{
     CoprocRuntime, CoprocSharedBuffer, CoprocWorkloadKind, CoprocWorkloadRequest,
     PRISM_COPROC_ABI_VERSION, PRISM_COPROC_ABI_VERSION_200,
 };
+pub use encoder_graph::{
+    EncoderArchKind, EncoderGraphConfig, EncoderLayerRef, EncoderPoolMode, GpuEncoderGraph,
+};
+pub use decode_floor::{DECODE_FLOOR_GATE_PCT, DecodeFloorLedger, KernelFloorEntry};
 pub use exec_plan::{
     CompiledExecPlan, HAL_EXEC_FLAG_APPLY_SOFTMAX, HAL_EXEC_FLAG_SHADOW_ROLLBACK,
     HAL_EXEC_FLAG_UNIT_OFFSET, HAL_EXEC_FLAG_USE_GELU, HAL_EXEC_FLAG_VENDOR_GEMM,
@@ -40,6 +46,7 @@ pub use probe::{
     probe_local_hardware_availability,
 };
 pub use ggml_quant::{GgmlQuantKind, dequant_ggml_row, gemm_ggml_cpu_simd, gemm_ggml_raw, gemv_ggml_raw};
+pub use metal_graph::supports_ggml_embed_type;
 pub use memory_pressure::{
     OsMemoryPressureLevel, OsMemoryPressureMonitor, OsMemoryPressureSnapshot,
     probe_os_memory_pressure,
@@ -744,7 +751,10 @@ impl HalDevice {
     /// Measures true hardware streaming decode bandwidth floor (GB/s) with cache eviction.
     ///
     /// On CUDA plugins exporting `prism_cuda_measure_decode_floor_gbps`, sweeps a rotating
-    /// `max(4 * l2CacheSize, 256 MiB)` VRAM buffer. On Apple UMA (Metal) / CPU backends, sweeps
+    /// `max(4 * l2CacheSize, 256 MiB)` VRAM buffer. On macOS Metal, sweeps a rotating
+    /// `>= 128 MiB` (clamped by `recommendedMaxWorkingSetSize / 16`, minimum `64 MiB`) shared
+    /// UMA buffer on the GPU to evict SLC/L2 caches, falling back to
+    /// [`measure_host_bandwidth_floor_gbps`] when Metal is unavailable. On CPU backends, sweeps
     /// the host RAM cache-evicting buffer via [`measure_host_bandwidth_floor_gbps`].
     pub fn measure_decode_floor_gbps(&self) -> Result<f64, HalError> {
         if let Some(f) = self.vtable.measure_decode_floor_gbps_fn {
@@ -766,6 +776,19 @@ impl HalDevice {
             return Err(HalError::Unavailable(
                 "prism_cuda_measure_decode_floor_gbps symbol not exported by CUDA plugin".to_owned(),
             ));
+        }
+        #[cfg(target_os = "macos")]
+        if self.info.backend == AccelBackend::Metal {
+            let mut gbps = 0.0_f64;
+            let rc = unsafe { crate::ffi::prism_metal_measure_decode_floor_gbps(&mut gbps) };
+            if rc == 0 && gbps.is_finite() && gbps > 0.0 {
+                return Ok(gbps);
+            }
+            tracing::debug!(
+                rc,
+                gbps,
+                "prism_metal_measure_decode_floor_gbps unavailable; falling back to host floor"
+            );
         }
         let gbps = measure_host_bandwidth_floor_gbps(64 * 1024 * 1024);
         if !gbps.is_finite() || gbps <= 0.0 {
@@ -795,6 +818,20 @@ impl HalDevice {
         self.vtable
             .graph_vtable_ptr
             .map(|p| (Arc::clone(&self.vtable), p))
+    }
+
+    pub(crate) fn encoder_graph_vtable(
+        &self,
+    ) -> Option<(Arc<LoadedHalVTable>, *const crate::ffi::PrismEncoderGraphVTableRaw)> {
+        self.vtable
+            .encoder_graph_vtable_ptr
+            .map(|p| (Arc::clone(&self.vtable), p))
+    }
+
+    /// Returns `true` when the active HAL backend supports the GPU-resident bidirectional encoder graph.
+    #[must_use]
+    pub fn supports_encoder_graph(&self) -> bool {
+        self.vtable.encoder_graph_vtable_ptr.is_some()
     }
 
     pub fn backend(&self) -> AccelBackend {
@@ -852,6 +889,25 @@ impl HalDevice {
     pub fn supports_multi_slot_kv_graph(&self) -> bool {
         if let Some((lib, _)) = self.graph_vtable_handle() {
             return lib.graph_select_kv_slot_fn.is_some() && lib.graph_reset_kv_slot_fn.is_some();
+        }
+        cfg!(target_os = "macos") && self.backend() == AccelBackend::Metal
+    }
+
+    /// Returns `true` if the active GPU graph backend supports multi-slot batched decode (`forward_batch_tokens`).
+    #[must_use]
+    pub fn supports_batched_decode(&self) -> bool {
+        if let Some((lib, _)) = self.graph_vtable_handle() {
+            return lib.graph_forward_batch_tokens_fn.is_some();
+        }
+        cfg!(target_os = "macos") && self.backend() == AccelBackend::Metal
+    }
+
+    /// Returns `true` if the active GPU graph backend supports direct GGML embedding table lookup
+    /// (`attach_embed_ggml`), allowing callers to skip CPU F32 embedding dequantization and `embed_f16`.
+    #[must_use]
+    pub fn supports_ggml_embed_lookup(&self) -> bool {
+        if let Some((lib, _)) = self.graph_vtable_handle() {
+            return lib.graph_attach_embed_ggml_fn.is_some();
         }
         cfg!(target_os = "macos") && self.backend() == AccelBackend::Metal
     }
@@ -2135,7 +2191,7 @@ mod tests {
             assert!(dev.query_device_health_for(-1).is_err());
             assert!(dev.verify_tree_mask_support(HalVerifyMaskMode::None));
             assert!(dev.verify_tree_mask_support(HalVerifyMaskMode::Causal));
-            if dev.backend() == AccelBackend::Metal {
+            if matches!(dev.backend(), AccelBackend::Metal | AccelBackend::Cuda) {
                 assert!(dev.verify_tree_mask_support(HalVerifyMaskMode::TreeMask));
             } else {
                 assert!(!dev.verify_tree_mask_support(HalVerifyMaskMode::TreeMask));

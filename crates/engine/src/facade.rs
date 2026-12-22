@@ -110,6 +110,14 @@ impl InProcessEngine {
         hardware: HardwareConfig,
         enterprise: EnterpriseConfig,
     ) -> Result<Self, InferError> {
+        Self::initialize_with_run_mode(hardware, enterprise, prism_protocol::RunMode::OnlineServe)
+    }
+
+    pub fn initialize_with_run_mode(
+        hardware: HardwareConfig,
+        enterprise: EnterpriseConfig,
+        run_mode: prism_protocol::RunMode,
+    ) -> Result<Self, InferError> {
         let plugin_dir = if hardware.hal_plugin_dir.trim().is_empty() {
             None
         } else {
@@ -118,7 +126,7 @@ impl InProcessEngine {
         let device = HalDevice::initialize(hardware.accel_backend, plugin_dir)?;
         let exact_cache = Arc::new(ExactCache::new(enterprise.exact_cache_mb));
         Ok(Self {
-            pool: Arc::new(ModelPool::new(device, hardware)),
+            pool: Arc::new(ModelPool::with_run_mode(device, hardware, run_mode)),
             enterprise,
             exact_cache,
         })
@@ -433,6 +441,146 @@ impl InProcessEngine {
             );
         }
         Ok(result)
+    }
+
+    pub fn embed_batch(
+        &self,
+        model_id: &str,
+        texts: &[String],
+        dimensions: Option<usize>,
+    ) -> Result<Vec<(Vec<f32>, usize)>, InferError> {
+        self.embed_batch_with_envelope(
+            model_id,
+            texts,
+            dimensions,
+            &EngineSubmitEnvelope::default(),
+        )
+    }
+
+    pub fn embed_batch_with_policy(
+        &self,
+        model_id: &str,
+        texts: &[String],
+        dimensions: Option<usize>,
+        no_disk_cache: bool,
+    ) -> Result<Vec<(Vec<f32>, usize)>, InferError> {
+        let envelope = EngineSubmitEnvelope {
+            no_disk_cache,
+            ..Default::default()
+        };
+        self.embed_batch_with_envelope(model_id, texts, dimensions, &envelope)
+    }
+
+    pub fn embed_batch_with_envelope(
+        &self,
+        model_id: &str,
+        texts: &[String],
+        dimensions: Option<usize>,
+        envelope: &EngineSubmitEnvelope,
+    ) -> Result<Vec<(Vec<f32>, usize)>, InferError> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if texts.len() == 1 {
+            return self
+                .embed_with_envelope(model_id, &texts[0], dimensions, envelope)
+                .map(|r| vec![r]);
+        }
+        let Some(spec) = self.pool.model_spec(model_id) else {
+            return Err(InferError::ModelNotFound(model_id.to_owned()));
+        };
+        if let Some(st) = self
+            .pool
+            .list_states()
+            .into_iter()
+            .find(|m| m.model_id == spec.id)
+            && st.runtime_status == EngineRuntimeStatus::Failed
+        {
+            return Err(InferError::InvalidRequest(format!(
+                "model '{model_id}' is not ready: {}",
+                st.message
+            )));
+        }
+        let effective_envelope = normalize_submit_envelope(envelope.clone());
+        let effective_dims = dimensions.or_else(|| spec.default_dimensions.map(|d| d as usize));
+        let weight_fp = self.pool.weight_fingerprint(model_id).unwrap_or_default();
+        let dims_bytes = effective_dims.unwrap_or(0).to_le_bytes();
+
+        let mut results: Vec<Option<(Vec<f32>, usize)>> = vec![None; texts.len()];
+        let mut miss_indices = Vec::new();
+        let mut miss_keys = Vec::new();
+        let mut miss_texts = Vec::new();
+        let mut pii_sess = self
+            .enterprise
+            .pii_redaction
+            .then(|| PiiRedactor::new().start_session());
+
+        for (idx, text) in texts.iter().enumerate() {
+            let cache_key = ExactCacheKey {
+                cache_salt: effective_envelope.cache_salt.clone(),
+                model_id: model_id.to_owned(),
+                weight_fingerprint: weight_fp.clone(),
+                request_hash: ExactCache::hash_parts(&[
+                    b"in_process_embed",
+                    text.as_bytes(),
+                    &dims_bytes,
+                    &[u8::from(self.enterprise.pii_redaction)],
+                ]),
+            };
+            let (cache_status, cached_hit) =
+                self.exact_cache
+                    .get(&cache_key, true, effective_envelope.no_disk_cache);
+            if let Some(hit) = cached_hit
+                && let Ok(cached) = serde_json::from_slice::<(Vec<f32>, usize)>(&hit.body)
+            {
+                results[idx] = Some(cached);
+                continue;
+            }
+            let effective_text = if let Some(sess) = pii_sess.as_mut() {
+                sess.redact_text(text)
+            } else {
+                text.clone()
+            };
+            miss_indices.push(idx);
+            miss_keys.push((cache_status, cache_key));
+            miss_texts.push(effective_text);
+        }
+
+        if !miss_texts.is_empty() {
+            let computed = self.pool.embed_batch_with_policy(
+                model_id,
+                &miss_texts,
+                effective_envelope.no_disk_cache,
+            )?;
+            for ((idx, (cache_status, cache_key)), (mut vec, toks)) in
+                miss_indices.into_iter().zip(miss_keys).zip(computed)
+            {
+                if let Some(d) = effective_dims
+                    && d > 0
+                    && d < vec.len()
+                {
+                    vec.truncate(d);
+                    crate::runtime::encoder::l2_normalize_slice(&mut vec);
+                }
+                let result = (vec, toks);
+                if cache_status == ExactCacheStatus::Miss
+                    && let Ok(body) = serde_json::to_vec(&result)
+                {
+                    self.exact_cache.insert(
+                        cache_key,
+                        CachedPayload {
+                            content_type: "application/json",
+                            body,
+                        },
+                        true,
+                        effective_envelope.no_disk_cache,
+                    );
+                }
+                results[idx] = Some(result);
+            }
+        }
+
+        Ok(results.into_iter().flatten().collect())
     }
 
     pub fn rerank(

@@ -17,12 +17,70 @@ pub struct VerifyVersionArgs {
     pub github_output: Option<PathBuf>,
 }
 
+fn read_package_json_version(root: &Path, rel_path: &str) -> Result<String, String> {
+    let path = root.join(rel_path);
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read {rel_path}: {e}"))?;
+    let parsed: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse {rel_path}: {e}"))?;
+    parsed
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("missing or empty \"version\" in {rel_path}"))
+}
+
+fn read_cargo_package_version(root: &Path, rel_path: &str) -> Result<String, String> {
+    let path = root.join(rel_path);
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read {rel_path}: {e}"))?;
+    let parsed: toml::Value = toml::from_str(&raw)
+        .map_err(|e| format!("failed to parse {rel_path}: {e}"))?;
+    parsed
+        .get("package")
+        .and_then(|v| v.get("version"))
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("missing or empty [package].version in {rel_path}"))
+}
+
 pub fn verify_version(root: &Path, args: VerifyVersionArgs) -> Result<(), String> {
     let version = read_version(root)?;
+    let mut mismatches = Vec::new();
+
     let cargo_version = read_cargo_workspace_version(root)?;
     if version != cargo_version {
+        mismatches.push(format!("Cargo.toml ({cargo_version})"));
+    }
+
+    for rel_path in [
+        "package.json",
+        "packages/sdk/package.json",
+        "apps/web/package.json",
+    ] {
+        let pkg_version = read_package_json_version(root, rel_path)?;
+        if version != pkg_version {
+            mismatches.push(format!("{rel_path} ({pkg_version})"));
+        }
+    }
+
+    // Excluded standalone tooling crate shipped with crates/hal: keep aligned with VERSION.
+    // Note: `xtask/Cargo.toml` is an internal build-helper crate currently pinned at `0.1.0`
+    // and is intentionally not required to mirror prerelease suffixes in `VERSION`.
+    let spirv_gen_manifest = "crates/hal/tools/spirv-gen/Cargo.toml";
+    let spirv_gen_version = read_cargo_package_version(root, spirv_gen_manifest)?;
+    if version != spirv_gen_version {
+        mismatches.push(format!("{spirv_gen_manifest} ({spirv_gen_version})"));
+    }
+
+    if !mismatches.is_empty() {
         return Err(format!(
-            "VERSION ({version}) disagrees with Cargo.toml ({cargo_version})"
+            "VERSION ({version}) disagrees with: {}",
+            mismatches.join(", ")
         ));
     }
 
@@ -401,16 +459,42 @@ mod tests {
         assert!(validate_preview_label("-rc_1").is_err());
     }
 
+    fn write_aligned_manifests(root: &Path, version: &str) -> Result<(), String> {
+        fs::write(root.join("VERSION"), format!("{version}\n")).map_err(|e| e.to_string())?;
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[workspace.package]\nversion = \"{version}\"\n"),
+        )
+        .map_err(|e| e.to_string())?;
+        for rel_path in [
+            "package.json",
+            "packages/sdk/package.json",
+            "apps/web/package.json",
+        ] {
+            let path = root.join(rel_path);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::write(&path, format!("{{\"version\": \"{version}\"}}\n"))
+                .map_err(|e| e.to_string())?;
+        }
+        let spirv_manifest = root.join("crates/hal/tools/spirv-gen/Cargo.toml");
+        if let Some(parent) = spirv_manifest.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(
+            &spirv_manifest,
+            format!("[package]\nname = \"prism-spirv-gen\"\nversion = \"{version}\"\n"),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     #[test]
     fn test_verify_version_writes_github_output() -> Result<(), String> {
         let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let root = tmp.path();
-        fs::write(root.join("VERSION"), "0.1.0-alpha2\n").map_err(|e| e.to_string())?;
-        fs::write(
-            root.join("Cargo.toml"),
-            "[workspace.package]\nversion = \"0.1.0-alpha2\"\n",
-        )
-        .map_err(|e| e.to_string())?;
+        write_aligned_manifests(root, "0.1.0-alpha2")?;
         let gh_out = root.join("gh_output");
 
         verify_version(
@@ -427,6 +511,63 @@ mod tests {
             written,
             "version=0.1.0-alpha2\nlabel=-rc1\nbundle=prism-infer-0.1.0-alpha2-rc1\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_version_detects_manifest_drift() -> Result<(), String> {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = tmp.path();
+        write_aligned_manifests(root, "0.1.0-alpha2")?;
+
+        fs::write(
+            root.join("packages/sdk/package.json"),
+            "{\"version\": \"0.1.0-alpha1\"}\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            root.join("crates/hal/tools/spirv-gen/Cargo.toml"),
+            "[package]\nname = \"prism-spirv-gen\"\nversion = \"0.0.9\"\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let err = match verify_version(
+            root,
+            VerifyVersionArgs {
+                label: String::new(),
+                ref_type: String::new(),
+                ref_name: String::new(),
+                github_output: None,
+            },
+        ) {
+            Ok(()) => return Err("expected mismatch error".to_string()),
+            Err(e) => e,
+        };
+        assert!(err.contains("packages/sdk/package.json (0.1.0-alpha1)"));
+        assert!(err.contains("crates/hal/tools/spirv-gen/Cargo.toml (0.0.9)"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_version_detects_missing_manifest() -> Result<(), String> {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = tmp.path();
+        write_aligned_manifests(root, "0.1.0-alpha2")?;
+        fs::remove_file(root.join("apps/web/package.json")).map_err(|e| e.to_string())?;
+
+        let err = match verify_version(
+            root,
+            VerifyVersionArgs {
+                label: String::new(),
+                ref_type: String::new(),
+                ref_name: String::new(),
+                github_output: None,
+            },
+        ) {
+            Ok(()) => return Err("expected missing manifest error".to_string()),
+            Err(e) => e,
+        };
+        assert!(err.contains("apps/web/package.json"));
         Ok(())
     }
 

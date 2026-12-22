@@ -1,6 +1,6 @@
 {
   "name": "prism-infer",
-  "version": "0.1.0-alpha2",
+  "version": "0.1.0",
   "license": "MIT",
   "private": true,
   "packageManager": "pnpm@11.3.0",

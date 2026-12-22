@@ -172,13 +172,18 @@ impl MetalGdnAnchorCache {
         if no_disk_cache || tokens.is_empty() {
             return Ok(false);
         }
-        let need = graph.gdn_state_bytes()?;
-        if need == 0 {
-            return Ok(false);
-        }
+        let need = match graph.gdn_state_bytes() {
+            Ok(0) => return Ok(false),
+            Ok(n) => n,
+            Err(prism_hal::HalError::Unavailable(_)) => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
         let mut buf = vec![0u8; need];
         if let Err(err) = graph.gdn_snapshot(&mut buf) {
             device.secure_zero_bytes(&mut buf);
+            if matches!(err, prism_hal::HalError::Unavailable(_)) {
+                return Ok(false);
+            }
             return Err(err.into());
         }
         self.insert_anchor(

@@ -2,7 +2,7 @@
 //! with 3-way Cold-Expert Routing (`HostStageZeroCopy | CpuSimdNumaInPlace | CeDmaLayerMajorBatch`),
 //! Adaptive Lookahead Degradation Guardrail, and `expert_heat.bin` telemetry export.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -40,6 +40,86 @@ const PREFETCH_QUEUE_CAPACITY: usize = 4;
 const PREFETCH_COMPLETED_CAPACITY: usize = 4;
 const MAX_CONSECUTIVE_PREFETCH_IO_ERRORS: u32 = 3;
 const PREFETCH_RECENT_TICK_GUARD: u64 = 4;
+const SPECULATIVE_PREFETCH_WINDOW_SIZE: usize = 64;
+const SPECULATIVE_PREFETCH_MIN_SAMPLES: usize = 8;
+const SPECULATIVE_PREFETCH_MIN_HIT_RATE: f64 = 0.25;
+const SPECULATIVE_BACKOFF_BASE_STEPS: u32 = 8;
+const SPECULATIVE_BACKOFF_MAX_STEPS: u32 = 64;
+
+/// Sliding-window (N=64) hit-rate backoff guard for explicit speculative Router lookahead.
+/// Temporarily cools down on poor hit rates and auto-probes after cooldown instead of
+/// permanently latching lookahead disabled across context switches.
+#[derive(Debug, Default)]
+struct SpeculativePrefetchGuard {
+    window: VecDeque<bool>,
+    window_hits: usize,
+    pending_keys: HashSet<ExpertKey>,
+    backoff_remaining_steps: u32,
+    backoff_streak: u32,
+}
+
+impl SpeculativePrefetchGuard {
+    fn record_outcome(&mut self, hit: bool) {
+        if self.window.len() == SPECULATIVE_PREFETCH_WINDOW_SIZE
+            && let Some(evicted) = self.window.pop_front()
+            && evicted
+        {
+            self.window_hits = self.window_hits.saturating_sub(1);
+        }
+        self.window.push_back(hit);
+        if hit {
+            self.window_hits = self.window_hits.saturating_add(1);
+            self.backoff_streak = 0;
+            self.backoff_remaining_steps = 0;
+            return;
+        }
+        if self.window.len() >= SPECULATIVE_PREFETCH_MIN_SAMPLES
+            && self.hit_rate() < SPECULATIVE_PREFETCH_MIN_HIT_RATE
+            && self.backoff_remaining_steps == 0
+        {
+            self.backoff_streak = self.backoff_streak.saturating_add(1).min(4);
+            let shift = self.backoff_streak.saturating_sub(1);
+            self.backoff_remaining_steps = (SPECULATIVE_BACKOFF_BASE_STEPS << shift)
+                .min(SPECULATIVE_BACKOFF_MAX_STEPS);
+        }
+    }
+
+    fn allow_submission(&mut self) -> bool {
+        if self.backoff_remaining_steps > 0 {
+            self.backoff_remaining_steps -= 1;
+            return false;
+        }
+        true
+    }
+
+    fn hit_rate(&self) -> f64 {
+        if self.window.is_empty() {
+            1.0
+        } else {
+            self.window_hits as f64 / self.window.len() as f64
+        }
+    }
+
+    fn on_key_evicted(&mut self, key: ExpertKey) {
+        if self.pending_keys.remove(&key) {
+            self.record_outcome(false);
+        }
+    }
+
+    fn settle_unused_for_layer(&mut self, layer_idx: u16, used_experts: &[u16]) {
+        let unused: Vec<ExpertKey> = self
+            .pending_keys
+            .iter()
+            .copied()
+            .filter(|k| k.layer_idx == layer_idx && !used_experts.contains(&k.expert_id))
+            .collect();
+        for key in unused {
+            if self.pending_keys.remove(&key) {
+                self.record_outcome(false);
+            }
+        }
+    }
+}
 
 /// Explicit 3-way cold MoE expert dispatch lane (`docs/infer/06` §2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -987,8 +1067,12 @@ pub struct TieredExpertPool {
     heat_counts: HashMap<ExpertKey, u64>,
     layer_recent_experts: HashMap<u16, Vec<u16>>,
     in_flight_prefetch_keys: HashMap<ExpertKey, u64>,
+    in_flight_speculative_keys: HashSet<ExpertKey>,
+    in_flight_exact_keys: HashSet<ExpertKey>,
     next_prefetch_epoch: u64,
     superseded_in_flight_prefetches: HashSet<ExpertKey>,
+    speculative_guard: SpeculativePrefetchGuard,
+    in_flight_coalesced_hits: u64,
     async_prefetcher: Option<AsyncGgufPrefetcher>,
     prefetch_io_errors: u64,
     consecutive_prefetch_io_errors: u32,
@@ -1032,8 +1116,12 @@ impl TieredExpertPool {
             heat_counts: HashMap::new(),
             layer_recent_experts: HashMap::new(),
             in_flight_prefetch_keys: HashMap::new(),
+            in_flight_speculative_keys: HashSet::new(),
+            in_flight_exact_keys: HashSet::new(),
             next_prefetch_epoch: 1,
             superseded_in_flight_prefetches: HashSet::new(),
+            speculative_guard: SpeculativePrefetchGuard::default(),
+            in_flight_coalesced_hits: 0,
             async_prefetcher: None,
             prefetch_io_errors: 0,
             consecutive_prefetch_io_errors: 0,
@@ -1178,6 +1266,8 @@ impl TieredExpertPool {
             .as_ref()
             .map_or(0, AsyncGgufPrefetcher::cancel_and_purge);
         self.in_flight_prefetch_keys.clear();
+        self.in_flight_speculative_keys.clear();
+        self.in_flight_exact_keys.clear();
         self.superseded_in_flight_prefetches.clear();
         self.next_prefetch_epoch = self.next_prefetch_epoch.wrapping_add(1).max(1);
         if let Some(nvme) = &self.nvme {
@@ -1429,6 +1519,7 @@ impl TieredExpertPool {
         };
         self.ram_slots.remove(&victim_key);
         self.unused_prefetches.remove(&victim_key);
+        self.speculative_guard.on_key_evicted(victim_key);
         true
     }
 
@@ -1445,6 +1536,7 @@ impl TieredExpertPool {
             })
             .map(|(&k, _)| k)?;
         self.unused_prefetches.remove(&victim);
+        self.speculative_guard.on_key_evicted(victim);
         let removed = self.ram_slots.remove(&victim)?;
         let len = removed.buffer.as_slice().len();
         if Arc::try_unwrap(removed.buffer).is_ok() {
@@ -1515,6 +1607,9 @@ impl TieredExpertPool {
                 .prefetch_used_count
                 .saturating_add(1)
                 .min(self.prefetched_count);
+        }
+        if self.speculative_guard.pending_keys.remove(&key) {
+            self.speculative_guard.record_outcome(true);
         }
         let cached = {
             let entry = self.ram_slots.get_mut(&key)?;
@@ -1673,8 +1768,23 @@ impl TieredExpertPool {
         })
     }
 
+    #[must_use]
+    pub const fn in_flight_coalesced_hits(&self) -> u64 {
+        self.in_flight_coalesced_hits
+    }
+
+    #[must_use]
+    pub fn speculative_window_hit_rate(&self) -> f64 {
+        self.speculative_guard.hit_rate()
+    }
+
+    #[must_use]
+    pub const fn speculative_backoff_remaining(&self) -> u32 {
+        self.speculative_guard.backoff_remaining_steps
+    }
+
     /// Resolves Top-K GGUF experts through Tier-2 RAM LRU -> Tier-3 NVMe Direct-IO (`IoPriority::DueParked`),
-    /// returning zero-copy [`CachedGgufExpert`] handles while strictly bounding RAM usage to `ram_byte_budget`.
+    /// coalescing any matching in-flight async prefetches before issuing Direct-IO so duplicate reads are eliminated.
     pub fn resolve_gguf_experts_step(
         &mut self,
         layer_idx: u16,
@@ -1682,6 +1792,32 @@ impl TieredExpertPool {
     ) -> Result<Vec<Option<CachedGgufExpert>>, InferError> {
         let _ = self.drain_completed_gguf_prefetches();
         self.record_layer_hot_experts(layer_idx, expert_ids);
+
+        // Coalesce with any matching in-flight async prefetch batch via Condvar wait (zero sleep polling)
+        // so we never issue duplicate Direct-IO for an expert already being read by the background worker.
+        let mut in_flight_needed: Vec<ExpertKey> = Vec::new();
+        for &eid in expert_ids {
+            let key = ExpertKey {
+                layer_idx,
+                expert_id: eid,
+            };
+            if !self.ram_slots.contains_key(&key)
+                && self.in_flight_prefetch_keys.contains_key(&key)
+                && !in_flight_needed.contains(&key)
+            {
+                in_flight_needed.push(key);
+            }
+        }
+        if !in_flight_needed.is_empty()
+            && let Some(completed) = self
+                .async_prefetcher
+                .as_ref()
+                .map(|p| p.wait_for_in_flight_matching(&in_flight_needed))
+            && !completed.is_empty()
+        {
+            let needed_set: HashSet<ExpertKey> = in_flight_needed.iter().copied().collect();
+            let _ = self.apply_completed_gguf_prefetches(completed, Some(&needed_set));
+        }
 
         self.ram_tick = self.ram_tick.wrapping_add(1);
         let now_tick = self.ram_tick;
@@ -1702,6 +1838,9 @@ impl TieredExpertPool {
                     .prefetch_used_count
                     .saturating_add(1)
                     .min(self.prefetched_count);
+            }
+            if self.speculative_guard.pending_keys.remove(&key) {
+                self.speculative_guard.record_outcome(true);
             }
             if let Some(entry) = self.ram_slots.get_mut(&key) {
                 entry.last_used_tick = now_tick;
@@ -1772,6 +1911,8 @@ impl TieredExpertPool {
             }
         }
 
+        self.speculative_guard
+            .settle_unused_for_layer(layer_idx, expert_ids);
         let _ = self.evaluate_lookahead_guardrail();
         Ok(results)
     }
@@ -2106,6 +2247,7 @@ impl TieredExpertPool {
             for victim_key in victims {
                 self.ram_slots.remove(&victim_key);
                 self.unused_prefetches.remove(&victim_key);
+                self.speculative_guard.on_key_evicted(victim_key);
             }
         }
 
@@ -2124,12 +2266,20 @@ impl TieredExpertPool {
         true
     }
 
-    /// Drains any completed asynchronous `ReadAhead` GGUF expert buffers into the Tier-2 RAM LRU pool.
+    /// Drains any completed asynchronous GGUF expert buffers into the Tier-2 RAM LRU pool.
     pub fn drain_completed_gguf_prefetches(&mut self) -> usize {
         let Some(prefetcher) = &self.async_prefetcher else {
             return 0;
         };
         let completed = prefetcher.drain_completed();
+        self.apply_completed_gguf_prefetches(completed, None)
+    }
+
+    fn apply_completed_gguf_prefetches(
+        &mut self,
+        completed: Vec<prefetcher::PrefetchBatchDone>,
+        needed_now: Option<&HashSet<ExpertKey>>,
+    ) -> usize {
         if completed.is_empty() {
             return 0;
         }
@@ -2137,10 +2287,18 @@ impl TieredExpertPool {
         for batch in completed {
             let batch_layer = batch.keys.first().map(|k| k.layer_idx);
             let mut active_keys: HashSet<ExpertKey> = HashSet::with_capacity(batch.keys.len());
+            let mut explicit_spec_keys: HashSet<ExpertKey> = HashSet::new();
+            let mut explicit_exact_keys: HashSet<ExpertKey> = HashSet::new();
             for key in &batch.keys {
                 if self.in_flight_prefetch_keys.get(key).copied() == Some(batch.epoch) {
                     self.in_flight_prefetch_keys.remove(key);
                     active_keys.insert(*key);
+                    if self.in_flight_speculative_keys.remove(key) {
+                        explicit_spec_keys.insert(*key);
+                    }
+                    if self.in_flight_exact_keys.remove(key) {
+                        explicit_exact_keys.insert(*key);
+                    }
                 }
             }
             if active_keys.is_empty() {
@@ -2149,19 +2307,22 @@ impl TieredExpertPool {
             match batch.result {
                 Ok(items) => {
                     self.consecutive_prefetch_io_errors = 0;
-                    if self.read_ahead_paused {
-                        drop(items);
-                        for key in &active_keys {
-                            self.superseded_in_flight_prefetches.remove(key);
-                        }
-                        continue;
-                    }
                     for item in items {
                         if !active_keys.contains(&item.key) {
                             continue;
                         }
+                        let is_needed = needed_now.is_some_and(|s| s.contains(&item.key));
+                        let is_exact = explicit_exact_keys.contains(&item.key);
+                        let is_spec = explicit_spec_keys.contains(&item.key);
+                        if self.read_ahead_paused && !is_needed && !is_exact {
+                            self.superseded_in_flight_prefetches.remove(&item.key);
+                            continue;
+                        }
                         self.nvme_bytes_read =
                             self.nvme_bytes_read.saturating_add(item.nvme_bytes_read);
+                        if is_exact && item.nvme_bytes_read > 0 {
+                            self.tier3_nvme_reads = self.tier3_nvme_reads.saturating_add(1);
+                        }
                         let superseded = self.superseded_in_flight_prefetches.remove(&item.key);
                         if superseded
                             || self.ram_slots.contains_key(&item.key)
@@ -2169,9 +2330,26 @@ impl TieredExpertPool {
                         {
                             continue;
                         }
+                        if is_needed {
+                            self.insert_ram_buffer(item.key, item.payload);
+                            self.in_flight_coalesced_hits =
+                                self.in_flight_coalesced_hits.saturating_add(1);
+                            if is_spec {
+                                self.speculative_guard.record_outcome(true);
+                            } else if !is_exact {
+                                self.prefetched_count = self.prefetched_count.saturating_add(1);
+                                self.unused_prefetches.insert(item.key);
+                            }
+                            inserted += 1;
+                            continue;
+                        }
                         if self.insert_prefetched_ram_buffer(item.key, item.payload) {
-                            self.prefetched_count = self.prefetched_count.saturating_add(1);
-                            self.unused_prefetches.insert(item.key);
+                            if is_spec {
+                                self.speculative_guard.pending_keys.insert(item.key);
+                            } else if !is_exact {
+                                self.prefetched_count = self.prefetched_count.saturating_add(1);
+                                self.unused_prefetches.insert(item.key);
+                            }
                             inserted += 1;
                         }
                     }
@@ -2217,6 +2395,159 @@ impl TieredExpertPool {
             }
         }
         inserted
+    }
+
+    /// Submits explicit expert candidates from the GPU router / miss path into the background
+    /// `AsyncGgufPrefetcher`.
+    ///
+    /// - Filters out experts already resident in VRAM/RAM or already in-flight.
+    /// - `is_speculative == false` (same-layer exact miss) takes strict queue priority over
+    ///   `is_speculative == true` (cross-layer lookahead).
+    /// - `is_speculative == true` is protected by the sliding-window backoff guardrail (N=64)
+    ///   with automatic cooldown probe recovery instead of permanent latch shutdown.
+    pub fn prefetch_explicit_experts(
+        &mut self,
+        layer_idx: usize,
+        expert_ids: &[u32],
+        is_speculative: bool,
+    ) -> bool {
+        if expert_ids.is_empty()
+            || self.ram_capacity == 0
+            || self.ram_byte_budget == Some(0)
+            || self.consecutive_prefetch_io_errors >= MAX_CONSECUTIVE_PREFETCH_IO_ERRORS
+        {
+            return false;
+        }
+        if is_speculative && self.read_ahead_paused {
+            return false;
+        }
+        let _ = self.drain_completed_gguf_prefetches();
+        if is_speculative
+            && (self.read_ahead_paused || !self.speculative_guard.allow_submission())
+        {
+            return false;
+        }
+        let Ok(layer_u16) = u16::try_from(layer_idx) else {
+            return false;
+        };
+        let Some(nvme) = self.nvme.as_ref().map(Arc::clone) else {
+            return false;
+        };
+
+        let (in_flight_bytes, completed_bytes) = self
+            .async_prefetcher
+            .as_ref()
+            .map_or((0, 0), AsyncGgufPrefetcher::pending_bytes);
+        let occupied_bytes = self
+            .ram_used_bytes()
+            .saturating_add(in_flight_bytes)
+            .saturating_add(completed_bytes);
+        let mut remaining_free_bytes = self
+            .ram_byte_budget
+            .map(|budget| budget.saturating_sub(occupied_bytes));
+        let mut free_slots = self.ram_capacity.saturating_sub(
+            self.ram_slots
+                .len()
+                .saturating_add(self.in_flight_prefetch_keys.len()),
+        );
+        let evictable = if is_speculative {
+            self.collect_prefetch_evictable_slots(layer_u16)
+        } else {
+            Vec::new()
+        };
+        let mut evict_cursor = 0usize;
+        let mut total_candidate_bytes = 0usize;
+        let mut candidates = Vec::with_capacity(expert_ids.len());
+
+        for &eid_u32 in expert_ids {
+            let Ok(eid) = u16::try_from(eid_u32) else {
+                continue;
+            };
+            let key = ExpertKey {
+                layer_idx: layer_u16,
+                expert_id: eid,
+            };
+            if self.vram.contains(key)
+                || self.ram_slots.contains_key(&key)
+                || self.in_flight_prefetch_keys.contains_key(&key)
+                || candidates.contains(&key)
+                || !nvme.contains_key(key)
+            {
+                continue;
+            }
+            let exp_bytes = nvme.gguf_expert_payload_bytes(key).unwrap_or(0);
+            if let Some(budget) = self.ram_byte_budget
+                && exp_bytes > budget
+            {
+                continue;
+            }
+            if is_speculative {
+                let cand_heat = self.heat_counts.get(&key).copied().unwrap_or(0);
+                let bytes_needed =
+                    remaining_free_bytes.map_or(0, |free| exp_bytes.saturating_sub(free));
+                let slots_needed = usize::from(free_slots == 0);
+                if bytes_needed > 0 || slots_needed > 0 {
+                    let mut probe = evict_cursor;
+                    let mut freed_bytes = 0usize;
+                    let mut freed_slots = 0usize;
+                    while (freed_bytes < bytes_needed || freed_slots < slots_needed)
+                        && probe < evictable.len()
+                    {
+                        if evictable[probe].heat > cand_heat {
+                            break;
+                        }
+                        freed_bytes = freed_bytes.saturating_add(evictable[probe].bytes);
+                        freed_slots = freed_slots.saturating_add(1);
+                        probe += 1;
+                    }
+                    if freed_bytes < bytes_needed || freed_slots < slots_needed {
+                        continue;
+                    }
+                    evict_cursor = probe;
+                    if let Some(free) = &mut remaining_free_bytes {
+                        *free = free.saturating_add(freed_bytes).saturating_sub(exp_bytes);
+                    }
+                    free_slots = free_slots.saturating_add(freed_slots).saturating_sub(1);
+                } else {
+                    if let Some(free) = &mut remaining_free_bytes {
+                        *free = free.saturating_sub(exp_bytes);
+                    }
+                    free_slots = free_slots.saturating_sub(1);
+                }
+            }
+            total_candidate_bytes = total_candidate_bytes.saturating_add(exp_bytes);
+            candidates.push(key);
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+        if self.async_prefetcher.is_none() {
+            self.async_prefetcher = AsyncGgufPrefetcher::spawn();
+        }
+        let Some(prefetcher) = &self.async_prefetcher else {
+            return false;
+        };
+        let epoch = self.next_prefetch_epoch;
+        if prefetcher.try_submit_with_priority(
+            nvme,
+            candidates.clone(),
+            total_candidate_bytes,
+            epoch,
+            is_speculative,
+        ) {
+            self.next_prefetch_epoch = self.next_prefetch_epoch.wrapping_add(1).max(1);
+            for key in candidates {
+                self.in_flight_prefetch_keys.insert(key, epoch);
+                if is_speculative {
+                    self.in_flight_speculative_keys.insert(key);
+                } else {
+                    self.in_flight_exact_keys.insert(key);
+                }
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Submits non-blocking `IoPriority::ReadAhead` async reads into `AsyncStorageEngine` for
@@ -3545,6 +3876,169 @@ mod tests {
         assert_eq!(inserted_fresh, 1);
         assert_eq!(pool.in_flight_gguf_prefetch_count(), 0);
         assert!(pool.ram_contains(key));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_prefetch_coalesces_in_flight_reads_without_sleep_or_duplicate_io()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let shard = tmp.path().join("explicit_coalesce.gguf");
+        let mut blob = Vec::new();
+        let mut entries = HashMap::new();
+        for eid in 0..4u16 {
+            let base = blob.len() as u64;
+            let g = vec![(10 + eid) as u8; 128];
+            let u = vec![(20 + eid) as u8; 128];
+            let d = vec![(30 + eid) as u8; 128];
+            blob.extend_from_slice(&g);
+            blob.extend_from_slice(&u);
+            blob.extend_from_slice(&d);
+            let span = |offset: u64, byte_len: usize| GgufTensorDiskSpan {
+                shard_path: shard.clone(),
+                file_offset: offset,
+                byte_len,
+                quant_kind: GgmlQuantKind::Q4K,
+                out_dim: 4,
+                in_dim: 4,
+            };
+            entries.insert(
+                ExpertKey {
+                    layer_idx: 0,
+                    expert_id: eid,
+                },
+                GgufExpertDiskEntry {
+                    gate: span(base, 128),
+                    up: Some(span(base + 128, 128)),
+                    down: span(base + 256, 128),
+                    gate_bias: None,
+                    up_bias: None,
+                    down_bias: None,
+                },
+            );
+        }
+        std::fs::write(&shard, &blob)?;
+
+        let engine = Arc::new(AsyncStorageEngine::new()?);
+        let backing = NvmeExpertBacking::open_gguf_shards(entries, Arc::clone(&engine))?;
+        let mut pool = TieredExpertPool::with_nvme_byte_budget(0, 8192, 0, backing);
+
+        // Submit exact same-layer miss prefetch for experts 0 and 1.
+        assert!(pool.prefetch_explicit_experts(0, &[0, 1], false));
+        // Duplicate submission for already in-flight keys must be filtered out.
+        assert!(!pool.prefetch_explicit_experts(0, &[0, 1], false));
+        assert!(!pool.prefetch_explicit_experts(0, &[0, 1], true));
+
+        // Immediately resolve without any sleep: wait_for_in_flight_matching uses Condvar
+        // and coalesces the in-flight async batch into RAM with zero duplicate Tier-3 sync reads.
+        let resolved = pool.resolve_gguf_experts_step(0, &[0, 1])?;
+        assert_eq!(resolved.len(), 2);
+        let exp0 = resolved[0].as_ref().ok_or("missing expert 0")?;
+        let exp1 = resolved[1].as_ref().ok_or("missing expert 1")?;
+        assert_eq!(exp0.gate_slice(), &[10u8; 128]);
+        assert_eq!(exp1.gate_slice(), &[11u8; 128]);
+        // Each exact-miss expert incurred exactly one Tier-3 NVMe read (zero duplicate Direct-IO).
+        assert_eq!(pool.snapshot_stats().tier3_nvme_reads, 2);
+        // Either already completed before wait or coalesced during wait — either way zero duplicate Direct-IO.
+        assert_eq!(pool.in_flight_gguf_prefetch_count(), 0);
+        assert!(pool.ram_contains(ExpertKey { layer_idx: 0, expert_id: 0 }));
+        assert!(pool.ram_contains(ExpertKey { layer_idx: 0, expert_id: 1 }));
+        // Already resident experts are skipped by subsequent explicit prefetch requests.
+        assert!(!pool.prefetch_explicit_experts(0, &[0, 1], true));
+
+        // Verify Condvar coalescing explicitly even when worker batch is held behind a speculative submission.
+        assert!(pool.prefetch_explicit_experts(0, &[2], true));
+        assert!(pool.prefetch_explicit_experts(0, &[3], false));
+        let resolved23 = pool.resolve_gguf_experts_step(0, &[3, 2])?;
+        assert_eq!(
+            resolved23[0].as_ref().ok_or("missing expert 3")?.gate_slice(),
+            &[13u8; 128]
+        );
+        assert_eq!(
+            resolved23[1].as_ref().ok_or("missing expert 2")?.gate_slice(),
+            &[12u8; 128]
+        );
+        // Expert 3 (exact) adds 1 Tier-3 read; expert 2 (speculative) was coalesced with zero duplicate sync read.
+        assert_eq!(pool.snapshot_stats().tier3_nvme_reads, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn speculative_prefetch_sliding_window_backs_off_and_auto_recovers_after_cooldown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let shard = tmp.path().join("sliding_backoff.gguf");
+        let mut blob = Vec::new();
+        let mut entries = HashMap::new();
+        for eid in 0..16u16 {
+            let base = blob.len() as u64;
+            blob.extend_from_slice(&vec![eid as u8; 384]);
+            let span = |offset: u64, byte_len: usize| GgufTensorDiskSpan {
+                shard_path: shard.clone(),
+                file_offset: offset,
+                byte_len,
+                quant_kind: GgmlQuantKind::Q4K,
+                out_dim: 4,
+                in_dim: 4,
+            };
+            entries.insert(
+                ExpertKey {
+                    layer_idx: 1,
+                    expert_id: eid,
+                },
+                GgufExpertDiskEntry {
+                    gate: span(base, 128),
+                    up: Some(span(base + 128, 128)),
+                    down: span(base + 256, 128),
+                    gate_bias: None,
+                    up_bias: None,
+                    down_bias: None,
+                },
+            );
+        }
+        std::fs::write(&shard, &blob)?;
+
+        let engine = Arc::new(AsyncStorageEngine::new()?);
+        let backing = NvmeExpertBacking::open_gguf_shards(entries, engine)?;
+        let mut pool = TieredExpertPool::with_nvme_byte_budget(0, 65536, 0, backing);
+
+        // Drive SPECULATIVE_PREFETCH_MIN_SAMPLES unused speculative outcomes to trigger backoff.
+        for eid in 0..SPECULATIVE_PREFETCH_MIN_SAMPLES as u16 {
+            let k = ExpertKey {
+                layer_idx: 1,
+                expert_id: eid,
+            };
+            pool.speculative_guard.pending_keys.insert(k);
+        }
+        // Step on layer 1 uses expert 15 only -> settles 0..8 as speculative misses!
+        let _ = pool.resolve_gguf_experts_step(1, &[15])?;
+        assert!(pool.speculative_window_hit_rate() < SPECULATIVE_PREFETCH_MIN_HIT_RATE);
+        let cooldown = pool.speculative_backoff_remaining();
+        assert_eq!(cooldown, SPECULATIVE_BACKOFF_BASE_STEPS);
+        // Must NOT permanently latch `lookahead_degraded`.
+        assert!(!pool.is_lookahead_degraded());
+
+        // Exact same-layer prefetch is NEVER blocked by speculative backoff.
+        assert!(pool.prefetch_explicit_experts(1, &[10], false));
+        let _ = pool.resolve_gguf_experts_step(1, &[10])?;
+
+        // During cooldown steps, speculative submissions are throttled.
+        for _ in 0..cooldown {
+            assert!(!pool.prefetch_explicit_experts(1, &[11], true));
+        }
+        assert_eq!(pool.speculative_backoff_remaining(), 0);
+
+        // Next call auto-probes and submits speculative prefetch again!
+        assert!(pool.prefetch_explicit_experts(1, &[11], true));
+        // When the probed speculative expert hits, backoff streak resets cleanly.
+        let hit_res = pool.resolve_gguf_experts_step(1, &[11])?;
+        assert!(hit_res[0].is_some());
+        assert_eq!(pool.speculative_backoff_remaining(), 0);
+        assert!(pool.speculative_window_hit_rate() > 0.0);
+        // Subsequent speculative submission succeeds immediately without cooldown.
+        assert!(pool.prefetch_explicit_experts(1, &[12], true));
+        let hit_res2 = pool.resolve_gguf_experts_step(1, &[12])?;
+        assert!(hit_res2[0].is_some());
         Ok(())
     }
 }

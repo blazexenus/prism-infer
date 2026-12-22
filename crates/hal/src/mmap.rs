@@ -24,6 +24,84 @@ impl std::fmt::Debug for ReadOnlyMmap {
     }
 }
 
+/// Computes the page-aligned sub-range `[aligned_start, aligned_end)` strictly contained inside
+/// `[offset, min(offset + len, total_len))` suitable for advisory working-set eviction
+/// (`madvise(MADV_DONTNEED)` / `VirtualUnlock`).
+///
+/// Rounds non-page-aligned `offset` **up** so neighboring tensor bytes sharing the leading page
+/// are never evicted prematurely.
+#[must_use]
+fn align_dontneed_range(
+    offset: usize,
+    len: usize,
+    total_len: usize,
+    page_size: usize,
+) -> Option<(usize, usize)> {
+    if len == 0 || offset >= total_len || page_size == 0 {
+        return None;
+    }
+    let clamped_end = offset.saturating_add(len).min(total_len);
+    let aligned_start = offset.div_ceil(page_size).checked_mul(page_size)?;
+    let aligned_end = if clamped_end == total_len {
+        clamped_end
+    } else {
+        (clamped_end / page_size) * page_size
+    };
+    (aligned_end > aligned_start).then_some((aligned_start, aligned_end))
+}
+
+#[cfg(unix)]
+fn unix_page_size() -> usize {
+    use std::sync::OnceLock;
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(ps).ok().filter(|&v| v > 0).unwrap_or(4096)
+    })
+}
+
+#[cfg(windows)]
+fn windows_page_size() -> usize {
+    use std::sync::OnceLock;
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        #[repr(C)]
+        struct SystemInfo {
+            _dw_oem_id: u32,
+            dw_page_size: u32,
+            _lp_minimum_application_address: *mut std::ffi::c_void,
+            _lp_maximum_application_address: *mut std::ffi::c_void,
+            _dw_active_processor_mask: usize,
+            _dw_number_of_processors: u32,
+            _dw_processor_type: u32,
+            _dw_allocation_granularity: u32,
+            _w_processor_level: u16,
+            _w_processor_revision: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetSystemInfo(lp_system_info: *mut SystemInfo);
+        }
+        let mut info = SystemInfo {
+            _dw_oem_id: 0,
+            dw_page_size: 0,
+            _lp_minimum_application_address: std::ptr::null_mut(),
+            _lp_maximum_application_address: std::ptr::null_mut(),
+            _dw_active_processor_mask: 0,
+            _dw_number_of_processors: 0,
+            _dw_processor_type: 0,
+            _dw_allocation_granularity: 0,
+            _w_processor_level: 0,
+            _w_processor_revision: 0,
+        };
+        unsafe {
+            GetSystemInfo(&raw mut info);
+        }
+        let ps = info.dw_page_size as usize;
+        if ps > 0 { ps } else { 4096 }
+    })
+}
+
 impl ReadOnlyMmap {
     /// Opens `path` and maps its entire contents read-only into virtual memory.
     ///
@@ -31,6 +109,16 @@ impl ReadOnlyMmap {
     /// Returns an `io::Error` if the file cannot be opened or mapped.
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
+        // Disable speculative OS read-ahead on macOS so scattered tensor reads from
+        // large GGUF/safetensors shards (e.g. 72 GB MoE on 64 GB UMA) do not flood
+        // the Unified Buffer Cache with unused file pages.
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            unsafe {
+                let _ = libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0);
+            }
+        }
         // SAFETY: Model weight files (safetensors / .prism / gguf) are immutable read-only
         // artifacts during inference; mapping read-only avoids heap copies and hot-path syscalls.
         let mmap = unsafe { Mmap::map(&file)? };
@@ -52,26 +140,25 @@ impl ReadOnlyMmap {
         self.mmap.is_empty()
     }
 
-    /// Advises the OS kernel (`MADV_DONTNEED` on Unix) that `[offset .. offset + len)` pages
-    /// are no longer needed so streaming packers keep peak RSS bounded (`< 512 MB`).
+    /// Advises the OS kernel (`MADV_DONTNEED` on Unix, `VirtualUnlock` on Windows)
+    /// that the entire mapped file may be reclaimed from the process working set.
+    pub fn advise_dontneed_all(&self) {
+        self.advise_dontneed(0, self.mmap.len());
+    }
+
+    /// Advises the OS kernel (`MADV_DONTNEED` on Unix, `VirtualUnlock` on Windows) that
+    /// `[offset .. offset + len)` pages are no longer needed so streaming loaders and packers
+    /// keep peak working set bounded.
     pub fn advise_dontneed(&self, offset: usize, len: usize) {
         if len == 0 || offset >= self.mmap.len() {
             return;
         }
         #[cfg(unix)]
         {
-            let page_size = unsafe {
-                let ps = libc::sysconf(libc::_SC_PAGESIZE);
-                if ps > 0 { ps as usize } else { 4096 }
-            };
-            let clamped_end = offset.saturating_add(len).min(self.mmap.len());
-            let aligned_start = (offset / page_size) * page_size;
-            let aligned_end = if clamped_end == self.mmap.len() {
-                clamped_end
-            } else {
-                (clamped_end / page_size) * page_size
-            };
-            if aligned_end > aligned_start {
+            let page_size = unix_page_size();
+            if let Some((aligned_start, aligned_end)) =
+                align_dontneed_range(offset, len, self.mmap.len(), page_size)
+            {
                 unsafe {
                     let base = self.mmap.as_ptr().add(aligned_start).cast_mut();
                     let _ = libc::madvise(
@@ -82,7 +169,32 @@ impl ReadOnlyMmap {
                 }
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            const WINDOWS_UNLOCK_CHUNK_BYTES: usize = 256 * 1024 * 1024;
+            let page_size = windows_page_size();
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn VirtualUnlock(lp_address: *mut std::ffi::c_void, dw_size: usize) -> i32;
+            }
+            // On Win32, calling VirtualUnlock on unlocked pages of a FILE_MAP_READ view is
+            // explicitly documented by MSDN to evict those pages from the process Working Set
+            // into the OS Standby List without invalidating the mapping or corrupting file data.
+            if let Some((aligned_start, aligned_end)) =
+                align_dontneed_range(offset, len, self.mmap.len(), page_size)
+            {
+                let mut cursor = aligned_start;
+                while cursor < aligned_end {
+                    let chunk_len = (aligned_end - cursor).min(WINDOWS_UNLOCK_CHUNK_BYTES);
+                    unsafe {
+                        let ptr = self.mmap.as_ptr().add(cursor).cast_mut();
+                        let _ = VirtualUnlock(ptr.cast::<std::ffi::c_void>(), chunk_len);
+                    }
+                    cursor = cursor.saturating_add(chunk_len);
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (offset, len);
         }
@@ -319,5 +431,76 @@ pub fn is_rotational_disk(path: &Path) -> bool {
     {
         let _ = path;
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ReadOnlyMmap, align_dontneed_range};
+
+    #[test]
+    fn align_dontneed_range_enforces_page_boundaries_and_prevents_oob() {
+        assert_eq!(align_dontneed_range(0, 0, 8192, 4096), None);
+        assert_eq!(align_dontneed_range(8192, 4096, 8192, 4096), None);
+        assert_eq!(align_dontneed_range(0, 4096, 8192, 0), None);
+        // Sub-page interior slice stays empty to avoid thrashing shared page.
+        assert_eq!(align_dontneed_range(128, 256, 16384, 4096), None);
+        // Unaligned slice spanning two partial pages with no full interior page stays empty.
+        assert_eq!(align_dontneed_range(100, 4096, 16384, 4096), None);
+        assert_eq!(align_dontneed_range(4095, 4096, 16384, 4096), None);
+        // Multi-page unaligned interior slice rounds start UP and end DOWN so neighboring
+        // tensor bytes on leading/trailing partial pages are never evicted.
+        assert_eq!(align_dontneed_range(100, 10000, 16384, 4096), Some((4096, 8192)));
+        assert_eq!(align_dontneed_range(100, 16000, 16384, 4096), Some((4096, 12288)));
+        // Exact page-aligned start and end keep both boundaries.
+        assert_eq!(align_dontneed_range(4096, 8192, 16384, 4096), Some((4096, 12288)));
+        // Unaligned start reaching EOF protects the leading partial page while allowing the
+        // tail partial page at EOF to be reclaimed.
+        assert_eq!(align_dontneed_range(100, 4900, 5000, 4096), Some((4096, 5000)));
+        assert_eq!(align_dontneed_range(4096, 10000, 5000, 4096), Some((4096, 5000)));
+        assert_eq!(align_dontneed_range(0, 5000, 5000, 4096), Some((0, 5000)));
+        // 16 KiB Apple Silicon page size behaves identically.
+        assert_eq!(align_dontneed_range(100, 20_000, 65_536, 16_384), None);
+        assert_eq!(
+            align_dontneed_range(100, 40_000, 65_536, 16_384),
+            Some((16_384, 32_768))
+        );
+        // Saturating overflow on offset + len stays clamped at total_len; div_ceil overflow returns None.
+        assert_eq!(
+            align_dontneed_range(4096, usize::MAX, 10000, 4096),
+            Some((4096, 10000))
+        );
+        assert_eq!(align_dontneed_range(usize::MAX - 10, 10, usize::MAX, 4096), None);
+    }
+
+    #[test]
+    fn readonly_mmap_advise_dontneed_preserves_file_contents()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "prism_hal_mmap_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("payload.bin");
+        let payload: Vec<u8> = (0..20_000usize).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload)?;
+
+        let mmap = ReadOnlyMmap::open(&path)?;
+        assert_eq!(mmap.len(), payload.len());
+        assert_eq!(mmap.as_slice(), payload.as_slice());
+
+        mmap.advise_dontneed(128, 12_000);
+        mmap.advise_dontneed_all();
+        // Out-of-bounds / zero-length calls must be safe no-ops.
+        mmap.advise_dontneed(payload.len() + 64, 4096);
+        mmap.advise_dontneed(0, 0);
+
+        // Pages must fault back seamlessly with identical contents.
+        assert_eq!(mmap.as_slice(), payload.as_slice());
+
+        drop(mmap);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+        Ok(())
     }
 }

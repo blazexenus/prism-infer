@@ -165,6 +165,69 @@ __global__ void ck_rmsnorm_wht128_q8(
     cg_pdl_launch_dependents();
 }
 
+/* Fused RMSNorm + block-32 Q8_1 quantization (writes FP32 out_opt + planar Xq + float2 Xds in 1 launch) */
+__global__ void ck_rmsnorm_q8_1(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out_opt,
+    int8_t* __restrict__ xq,
+    float2* __restrict__ xds,
+    uint32_t n,
+    float eps
+) {
+    uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5;
+    uint32_t lane = tid & 31u;
+    __shared__ float s_partial[8];
+
+    cg_pdl_wait();
+
+    float ss = 0.0f;
+    const float4* x4_all = reinterpret_cast<const float4*>(x);
+    uint32_t n4 = n >> 2;
+    for (uint32_t i = tid; i < n4; i += blockDim.x) {
+        float4 xv = x4_all[i];
+        ss = fmaf(xv.x, xv.x, ss);
+        ss = fmaf(xv.y, xv.y, ss);
+        ss = fmaf(xv.z, xv.z, ss);
+        ss = fmaf(xv.w, xv.w, ss);
+    }
+    ss = cg_warp_sum(ss);
+    if (lane == 0u) s_partial[warp] = ss;
+    __syncthreads();
+    if (warp == 0u) {
+        float v = (lane < (blockDim.x >> 5)) ? s_partial[lane] : 0.0f;
+        float tot = cg_warp_sum(v);
+        if (lane == 0u) s_partial[0] = rsqrtf(tot / (float)n + eps);
+    }
+    __syncthreads();
+    float inv_rms = s_partial[0];
+
+    uint32_t num_blks = n >> 5;
+    uint32_t num_warps = blockDim.x >> 5;
+    for (uint32_t blk = warp; blk < num_blks; blk += num_warps) {
+        uint32_t base = blk << 5;
+        float xv = x[base + lane] * inv_rms * w[base + lane];
+        if (out_opt) {
+            out_opt[base + lane] = xv;
+        }
+        float amax = cg_warp_all_max(fabsf(xv));
+        float d = (amax > 1e-30f) ? (amax / 127.0f) : 0.0f;
+        float inv = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+        int q = max(-127, min(127, __float2int_rn(xv * inv)));
+        xq[base + lane] = (int8_t)q;
+        int qsum = q;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
+        }
+        if (lane == 0u) {
+            xds[blk] = make_float2(d, d * (float)qsum);
+        }
+    }
+    cg_pdl_launch_dependents();
+}
+
 __global__ void ck_rmsnorm_gather(
     const float* __restrict__ x_all,
     const float* __restrict__ w,
@@ -246,19 +309,19 @@ __global__ void ck_rmsnorm_add_residual(
     cg_pdl_launch_dependents();
 }
 
+/* Fast even/odd __byte_perm W4 x Q8_1 __dp4a helper: replaces 14-op bit-scatter with 2 masks + 2 __dp4a. */
+__device__ __forceinline__ int cg_dot8_w4_dp4a_raw(uint32_t q, int x_even, int x_odd) {
+    int q_even = (int)(q & 0x0F0F0F0Fu);
+    int q_odd  = (int)((q >> 4) & 0x0F0F0F0Fu);
+    return __dp4a(q_even, x_even, __dp4a(q_odd, x_odd, 0));
+}
+
 __device__ __forceinline__ int cg_dot8_w4_dp4a(uint32_t q, int x0123, int x4567) {
-    uint32_t lo = (q & 0x0000000Fu)
-                | ((q & 0x000000F0u) << 4)
-                | ((q & 0x00000F00u) << 8)
-                | ((q & 0x0000F000u) << 12);
-    uint32_t hi = ((q >> 16) & 0x0000000Fu)
-                | (((q >> 16) & 0x000000F0u) << 4)
-                | (((q >> 16) & 0x00000F00u) << 8)
-                | (((q >> 16) & 0x0000F000u) << 12);
-    int w_lo = (int)((lo + 0x78787878u) ^ 0x80808080u);
-    int w_hi = (int)((hi + 0x78787878u) ^ 0x80808080u);
-    int s = __dp4a(w_lo, x0123, 0);
-    return __dp4a(w_hi, x4567, s);
+    int x_even = (int)__byte_perm((uint32_t)x0123, (uint32_t)x4567, 0x6420u);
+    int x_odd  = (int)__byte_perm((uint32_t)x0123, (uint32_t)x4567, 0x7531u);
+    int raw = cg_dot8_w4_dp4a_raw(q, x_even, x_odd);
+    int xsum = __dp4a(0x01010101, x_even, __dp4a(0x01010101, x_odd, 0));
+    return raw - (xsum << 3);
 }
 
 /* Fast 1-warp-per-64-group batched Q8_1 activation quantizer (grid.x = in_dim/64, grid.y = batch_size) */
@@ -332,15 +395,28 @@ __global__ __launch_bounds__(256, 4) void ck_gemv_w4_dp4a_2r(
             int4 xa = __ldg(&Xq4[xq_idx]);
             int4 xb = __ldg(&Xq4[xq_idx + 1u]);
             float xs = __ldg(&Xs[gidx]);
+            int xe0 = (int)__byte_perm((uint32_t)xa.x, (uint32_t)xa.y, 0x6420u);
+            int xo0 = (int)__byte_perm((uint32_t)xa.x, (uint32_t)xa.y, 0x7531u);
+            int xe1 = (int)__byte_perm((uint32_t)xa.z, (uint32_t)xa.w, 0x6420u);
+            int xo1 = (int)__byte_perm((uint32_t)xa.z, (uint32_t)xa.w, 0x7531u);
+            int xe2 = (int)__byte_perm((uint32_t)xb.x, (uint32_t)xb.y, 0x6420u);
+            int xo2 = (int)__byte_perm((uint32_t)xb.x, (uint32_t)xb.y, 0x7531u);
+            int xe3 = (int)__byte_perm((uint32_t)xb.z, (uint32_t)xb.w, 0x6420u);
+            int xo3 = (int)__byte_perm((uint32_t)xb.z, (uint32_t)xb.w, 0x7531u);
+            int xsum = __dp4a(0x01010101, xe0, __dp4a(0x01010101, xo0,
+                       __dp4a(0x01010101, xe1, __dp4a(0x01010101, xo1,
+                       __dp4a(0x01010101, xe2, __dp4a(0x01010101, xo2,
+                       __dp4a(0x01010101, xe3, __dp4a(0x01010101, xo3, 0))))))));
+            int zp_bias = xsum << 3;
             uint32_t wi = (k >> 5) + lane;
             uint4 q0 = __ldg(&W0_4[wi]);
-            int d0 = cg_dot8_w4_dp4a(q0.x, xa.x, xa.y) + cg_dot8_w4_dp4a(q0.y, xa.z, xa.w)
-                   + cg_dot8_w4_dp4a(q0.z, xb.x, xb.y) + cg_dot8_w4_dp4a(q0.w, xb.z, xb.w);
+            int d0 = cg_dot8_w4_dp4a_raw(q0.x, xe0, xo0) + cg_dot8_w4_dp4a_raw(q0.y, xe1, xo1)
+                   + cg_dot8_w4_dp4a_raw(q0.z, xe2, xo2) + cg_dot8_w4_dp4a_raw(q0.w, xe3, xo3) - zp_bias;
             acc0 += (float)d0 * __half2float(__ldg(&S0[gidx])) * xs;
             if (has1) {
                 uint4 q1 = __ldg(&W1_4[wi]);
-                int d1 = cg_dot8_w4_dp4a(q1.x, xa.x, xa.y) + cg_dot8_w4_dp4a(q1.y, xa.z, xa.w)
-                       + cg_dot8_w4_dp4a(q1.z, xb.x, xb.y) + cg_dot8_w4_dp4a(q1.w, xb.z, xb.w);
+                int d1 = cg_dot8_w4_dp4a_raw(q1.x, xe0, xo0) + cg_dot8_w4_dp4a_raw(q1.y, xe1, xo1)
+                       + cg_dot8_w4_dp4a_raw(q1.z, xe2, xo2) + cg_dot8_w4_dp4a_raw(q1.w, xe3, xo3) - zp_bias;
                 acc1 += (float)d1 * __half2float(__ldg(&S1[gidx])) * xs;
             }
         }
@@ -447,7 +523,7 @@ __global__ __launch_bounds__(256, 4) void ck_gemv_w8_dp4a_2r(
 }
 
 /* Batched W8 x Q8_1 __dp4a Prefill GEMM: 4 warps/block, 2 rows/warp * 8 tokens/warp = 8x8 tile with Shared int4 Xq */
-__global__ __launch_bounds__(128, 8) void ck_gemm_w8_dp4a_batch(
+__global__ __launch_bounds__(128, 6) void ck_gemm_w8_dp4a_batch(
     const int8_t* __restrict__ Xq,
     const float* __restrict__ Xs,
     const int8_t* __restrict__ W,
@@ -547,15 +623,114 @@ __global__ __launch_bounds__(128, 8) void ck_gemm_w8_dp4a_batch(
     if (has0) {
         float b_v0 = has_bias ? B[row0] : 0.0f;
         float b_v1 = (has_bias && has1) ? B[row1] : 0.0f;
-        for (uint32_t t = 0u; t < nb; ++t) {
-            float s0 = cg_warp_sum(acc0[t]);
-            float s1 = has1 ? cg_warp_sum(acc1[t]) : 0.0f;
-            if (lane == 0u) {
-                size_t y0 = (size_t)(b0 + t) * out_dim + row0;
-                if (add_residual) Y[y0] += s0 + b_v0; else Y[y0] = s0 + b_v0;
-                if (has1) {
-                    size_t y1 = y0 + 1u;
-                    if (add_residual) Y[y1] += s1 + b_v1; else Y[y1] = s1 + b_v1;
+        #pragma unroll
+        for (uint32_t t = 0u; t < 8u; ++t) {
+            if (t < nb) {
+                float s0 = cg_warp_sum(acc0[t]);
+                float s1 = has1 ? cg_warp_sum(acc1[t]) : 0.0f;
+                if (lane == 0u) {
+                    size_t y0 = (size_t)(b0 + t) * out_dim + row0;
+                    if (add_residual) Y[y0] += s0 + b_v0; else Y[y0] = s0 + b_v0;
+                    if (has1) {
+                        size_t y1 = y0 + 1u;
+                        if (add_residual) Y[y1] += s1 + b_v1; else Y[y1] = s1 + b_v1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Single-pass Batched W8 x Q8_1 __dp4a GEMM for 9 <= B <= 16: 4 warps/block, 1 row/warp, reads W ONCE */
+__global__ __launch_bounds__(128, 6) void ck_gemm_w8_dp4a_batch16(
+    const int8_t* __restrict__ Xq,
+    const float* __restrict__ Xs,
+    const int8_t* __restrict__ W,
+    const __half* __restrict__ S,
+    const float* __restrict__ B,
+    float* __restrict__ Y,
+    uint32_t out_dim,
+    uint32_t in_dim,
+    uint32_t groups_per_row,
+    uint32_t has_bias,
+    uint32_t add_residual,
+    uint32_t batch_size
+) {
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * 4u + warp;
+    bool has_row = (row < out_dim);
+    uint32_t nb = (batch_size < 16u) ? batch_size : 16u;
+
+    const int4* W_4 = reinterpret_cast<const int4*>(W + (size_t)(has_row ? row : 0u) * in_dim);
+    const int* W_1 = reinterpret_cast<const int*>(W_4);
+    const __half* S_row = S + (size_t)(has_row ? row : 0u) * groups_per_row;
+
+    __shared__ int4 s_Xq4[16][32];
+    __shared__ float s_Xs[16][8];
+    float acc[16];
+    #pragma unroll
+    for (uint32_t t = 0u; t < 16u; ++t) acc[t] = 0.0f;
+
+    uint32_t k_main = in_dim & ~511u;
+    for (uint32_t k = 0u; k < k_main; k += 512u) {
+        uint32_t idx16 = (k >> 4) + lane;
+        #pragma unroll
+        for (uint32_t t = warp; t < 16u; t += 4u) {
+            if (t < nb) {
+                const int4* gXq4 = reinterpret_cast<const int4*>(Xq + (size_t)t * in_dim);
+                s_Xq4[t][lane] = __ldg(&gXq4[idx16]);
+                if (lane < 8u) s_Xs[t][lane] = __ldg(&Xs[(size_t)t * groups_per_row + (k >> 6) + lane]);
+            }
+        }
+        __syncthreads();
+        if (has_row) {
+            uint32_t g_local = lane >> 2;
+            uint32_t gidx = (k >> 6) + g_local;
+            float sv = __half2float(__ldg(&S_row[gidx]));
+            int4 w0 = __ldg(&W_4[idx16]);
+            #pragma unroll
+            for (uint32_t t = 0u; t < 16u; ++t) {
+                if (t < nb) {
+                    int4 xv = s_Xq4[t][lane];
+                    float xs = s_Xs[t][g_local];
+                    int d0 = __dp4a(w0.x, xv.x, 0);
+                    d0 = __dp4a(w0.y, xv.y, d0);
+                    d0 = __dp4a(w0.z, xv.z, d0);
+                    d0 = __dp4a(w0.w, xv.w, d0);
+                    acc[t] += (float)d0 * sv * xs;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (has_row && k_main < in_dim) {
+        uint32_t g_sub = lane >> 4;
+        for (uint32_t k = k_main; k < in_dim; k += 128u) {
+            uint32_t gidx = (k >> 6) + g_sub;
+            uint32_t idx4 = (k >> 2) + lane;
+            float sv = __half2float(__ldg(&S_row[gidx]));
+            int w0 = __ldg(&W_1[idx4]);
+            #pragma unroll
+            for (uint32_t t = 0u; t < 16u; ++t) {
+                if (t < nb) {
+                    const int* gXq1 = reinterpret_cast<const int*>(Xq + (size_t)t * in_dim);
+                    int xv = __ldg(&gXq1[idx4]);
+                    float xs = __ldg(&Xs[(size_t)t * groups_per_row + gidx]);
+                    acc[t] += (float)__dp4a(w0, xv, 0) * sv * xs;
+                }
+            }
+        }
+    }
+    if (has_row) {
+        float b_v = has_bias ? B[row] : 0.0f;
+        #pragma unroll
+        for (uint32_t t = 0u; t < 16u; ++t) {
+            if (t < nb) {
+                float s0 = cg_warp_sum(acc[t]);
+                if (lane == 0u) {
+                    size_t y0 = (size_t)t * out_dim + row;
+                    if (add_residual) Y[y0] += s0 + b_v; else Y[y0] = s0 + b_v;
                 }
             }
         }
@@ -1130,15 +1305,18 @@ __global__ void ck_gemm_w8_batch(
     if (has0) {
         float b_v0 = has_bias ? B[row0] : 0.0f;
         float b_v1 = (has_bias && has1) ? B[row1] : 0.0f;
-        for (uint32_t t = 0u; t < nb; ++t) {
-            float s0 = cg_warp_sum(acc0[t]);
-            float s1 = has1 ? cg_warp_sum(acc1[t]) : 0.0f;
-            if (lane == 0u) {
-                size_t y0 = (size_t)(b0 + t) * out_dim + row0;
-                if (add_residual) Y[y0] += s0 + b_v0; else Y[y0] = s0 + b_v0;
-                if (has1) {
-                    size_t y1 = y0 + 1u;
-                    if (add_residual) Y[y1] += s1 + b_v1; else Y[y1] = s1 + b_v1;
+        #pragma unroll
+        for (uint32_t t = 0u; t < 8u; ++t) {
+            if (t < nb) {
+                float s0 = cg_warp_sum(acc0[t]);
+                float s1 = has1 ? cg_warp_sum(acc1[t]) : 0.0f;
+                if (lane == 0u) {
+                    size_t y0 = (size_t)(b0 + t) * out_dim + row0;
+                    if (add_residual) Y[y0] += s0 + b_v0; else Y[y0] = s0 + b_v0;
+                    if (has1) {
+                        size_t y1 = y0 + 1u;
+                        if (add_residual) Y[y1] += s1 + b_v1; else Y[y1] = s1 + b_v1;
+                    }
                 }
             }
         }

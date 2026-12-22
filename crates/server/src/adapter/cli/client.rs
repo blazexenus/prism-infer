@@ -309,6 +309,23 @@ impl PrismHttpClient {
         self.get_probe("/healthz/devices").await
     }
 
+    pub async fn metrics_text(&self) -> Result<String, CliError> {
+        let headers = self.base_headers(None)?;
+        let resp = self
+            .client
+            .get(self.endpoint("/metrics"))
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| self.map_send_err(e))?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|e| self.map_send_err(e))?;
+        if !status.is_success() {
+            return Err(parse_http_error(status, &bytes));
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     pub async fn list_models(&self) -> Result<ModelsListClientDto, CliError> {
         self.get_json("/v1/models").await
     }

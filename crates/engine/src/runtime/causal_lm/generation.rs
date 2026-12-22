@@ -1,6 +1,7 @@
 //! Chat generation orchestration across CPU/hybrid Radix and Full-GPU MetalCausalGraph paths.
 
 pub mod async_decode;
+pub(super) mod batch_decode;
 mod chunked_prefill;
 mod ext_decode;
 pub mod interleave;
@@ -9,6 +10,8 @@ mod metal_loop;
 mod metal_prefill;
 pub(super) mod metal_retrieval;
 mod tree_verify;
+pub mod varlen_batch;
+mod varlen_fallback;
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

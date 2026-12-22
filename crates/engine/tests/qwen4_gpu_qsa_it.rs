@@ -22,6 +22,7 @@ use prism_protocol::{AccelBackend, EngineSubmitEnvelope, QuantizationMode};
 enum TensorData {
     F32(Vec<f32>),
     I64(Vec<i64>),
+    F8E4M3(Vec<u8>),
 }
 
 impl TensorData {
@@ -29,6 +30,7 @@ impl TensorData {
         match self {
             Self::F32(_) => "F32",
             Self::I64(_) => "I64",
+            Self::F8E4M3(_) => "F8_E4M3",
         }
     }
 
@@ -43,6 +45,9 @@ impl TensorData {
                 for &v in vals {
                     dst.extend_from_slice(&v.to_le_bytes());
                 }
+            }
+            Self::F8E4M3(vals) => {
+                dst.extend_from_slice(vals);
             }
         }
     }
@@ -127,6 +132,34 @@ fn push_i64(
     data: Vec<i64>,
 ) {
     tensors.push((name.into(), shape, TensorData::I64(data)));
+}
+
+/// Encodes a 2D weight tensor as native `F8_E4M3` + `weight_scale_inv` (`group_size = 64`),
+/// exercising `LinearStorage::Fp8` loading even under `QuantizationMode::Float`.
+fn push_fp8_linear(
+    tensors: &mut Vec<(String, Vec<usize>, TensorData)>,
+    weight_name: impl Into<String>,
+    out_dim: usize,
+    in_dim: usize,
+    seed: usize,
+    scale: f32,
+) {
+    // Valid FP8 E4M3 codes spanning [-4.0, +4.0] without NaN/Inf.
+    const FP8_CODES: [u8; 16] = [
+        0x30, 0x34, 0x38, 0x3c, 0x40, 0x44, 0x48, 0x28,
+        0xb0, 0xb4, 0xb8, 0xbc, 0xc0, 0xc4, 0xc8, 0xa8,
+    ];
+    let wname = weight_name.into();
+    let sname = format!("{wname}_scale_inv");
+    let groups = in_dim.div_ceil(64);
+    let bytes: Vec<u8> = (0..out_dim * in_dim)
+        .map(|i| FP8_CODES[(i * 13 + seed * 29 + 5) % FP8_CODES.len()])
+        .collect();
+    let scales: Vec<f32> = (0..out_dim * groups)
+        .map(|i| scale * (0.75 + ((i + seed) % 5) as f32 * 0.125))
+        .collect();
+    tensors.push((wname, vec![out_dim, in_dim], TensorData::F8E4M3(bytes)));
+    tensors.push((sname, vec![out_dim, groups], TensorData::F32(scales)));
 }
 
 #[derive(Clone, Copy)]
@@ -1157,6 +1190,613 @@ fn moe_over_256_experts_384e_unlocked_on_metal_single_and_batched()
         let diff = max_abs_diff(&batch_logits, &seq_logits)?;
         assert!(diff < 5e-3, "Qwen4 HC 384E batched prefill max_abs_diff {diff} >= 5e-3");
         assert_eq!(batch_arg, argmax_slice(&seq_logits)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn qwen4_pure_qsa_no_gdn_speculative_rollback_and_multislot_parity()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("pure_qsa_hc");
+    build_qwen4_fixture(
+        &dir,
+        Qwen4FixtureOpts {
+            hc_count: 4,
+            hc_lowrank: 16,
+            include_gdn: false,
+            include_ple: false,
+            include_qsa: true,
+            qsa_variant: QsaTensorVariant::default(),
+            num_experts: 4,
+            top_k: 2,
+            indexer_budget: 6,
+            indexer_compress_ratio: 2,
+        },
+    )?;
+
+    let prompt = "hello world\nh\ne\nl\nl\no\nw\no\nr\nl\nd\n";
+    let (_cpu_model, auto_model, base_ids) =
+        run_metal_vs_cpu_parity_case(&dir, "qwen4-pure-qsa-hc", prompt, 10, 8)?;
+
+    // Step 1 #5: non-GDN, non-PLE Qwen4 HC + QSA unlocks multi-slot KV/QSA isolation.
+    if let Some(graph) = auto_model.metal_graph() {
+        assert!(
+            graph.kv_slot_count() > 1,
+            "non-GDN, non-PLE Qwen4 HC + QSA should unlock multi-slot KV/QSA serving"
+        );
+        let tokens: Vec<u32> = (0..12u32).map(|i| i % 14).collect();
+        graph.select_kv_slot(0)?;
+        graph.reset_kv_slot(0, true)?;
+        for (p, &tok) in tokens.iter().enumerate() {
+            let _ = graph.forward_token(tok, p, None)?;
+        }
+        let mut slot0_logits = vec![0.0f32; 16];
+        let slot0_next = graph.forward_token(3, tokens.len(), Some(&mut slot0_logits))?;
+
+        graph.select_kv_slot(1)?;
+        graph.reset_kv_slot(1, true)?;
+        for (p, &tok) in tokens.iter().enumerate() {
+            let _ = graph.forward_token((tok + 7) % 14, p, None)?;
+        }
+        let mut slot1_logits = vec![0.0f32; 16];
+        let _ = graph.forward_token(4, tokens.len(), Some(&mut slot1_logits))?;
+        assert!(
+            max_abs_diff(&slot0_logits, &slot1_logits)? > 1e-3,
+            "independent Qwen4 HC + QSA slots must diverge on different prefixes"
+        );
+
+        graph.select_kv_slot(0)?;
+        let mut slot0_cont = vec![0.0f32; 16];
+        let slot0_cont_next = graph.forward_token(5, tokens.len() + 1, Some(&mut slot0_cont))?;
+
+        graph.reset_kv_slot(0, true)?;
+        for (p, &tok) in tokens.iter().enumerate() {
+            let _ = graph.forward_token(tok, p, None)?;
+        }
+        let mut clean_next = vec![0.0f32; 16];
+        assert_eq!(
+            graph.forward_token(3, tokens.len(), Some(&mut clean_next))?,
+            slot0_next
+        );
+        assert!(max_abs_diff(&clean_next, &slot0_logits)? < 1e-4);
+        let mut clean_cont = vec![0.0f32; 16];
+        assert_eq!(
+            graph.forward_token(5, tokens.len() + 1, Some(&mut clean_cont))?,
+            slot0_cont_next
+        );
+        assert!(max_abs_diff(&clean_cont, &slot0_cont)? < 1e-4);
+    }
+
+    // Step 1 #1: Pure QSA (no GDN) speculative rejection across compress_ratio=2 block boundaries
+    // must capture & roll back QSA shadow state (`qsaTokenKeys`/`qsaBlockKeys`/`qsaSeqLen`).
+    let wrong_forced: Vec<u32> = (0..4usize)
+        .map(|i| (base_ids[i.min(base_ids.len() - 1)] + 3 + i as u32) % 14)
+        .collect();
+    let mut wrong_pred = base_ids.clone();
+    for (idx, tok) in wrong_pred.iter_mut().enumerate().skip(1) {
+        if idx % 2 == 1 {
+            *tok = (*tok + 5) % 14;
+        }
+    }
+    let auto_dev = HalDevice::initialize(AccelBackend::Auto, None)?;
+    let radix = RadixPrefixCache::new(auto_dev, 16, None);
+    let msgs = vec![ChatMessageInput {
+        role: "user".to_owned(),
+        content: prompt.to_owned(),
+    }];
+    let params = SamplingParams {
+        max_tokens: 10,
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let env = EngineSubmitEnvelope {
+        no_disk_cache: true,
+        ..Default::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut spec_cfg = SpecOffloadConfig::with_source(SpecDraftSource::PromptLookup, 5)
+        .with_predicted_tokens(wrong_pred);
+    spec_cfg.forced_draft_tokens = Some(wrong_forced);
+    let spec_out = auto_model.generate_chat_speculative(
+        &radix,
+        &greedy_request(&msgs, &params, &env, &cancel),
+        &spec_cfg,
+        |_| {},
+    )?;
+    assert!(spec_out.spec_verify_steps > 0);
+    assert!(spec_out.spec_rollbacks >= 1);
+    assert_eq!(
+        spec_out.generated_ids, base_ids,
+        "pure-QSA speculative rejection must roll back QSA state and match CPU Greedy 100%"
+    );
+    Ok(())
+}
+
+#[test]
+fn qwen4_non_ple_hc_batched_prefill_with_gdn_anchors_matches_cpu()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("hc_gdn_qsa_no_ple");
+    build_qwen4_fixture(
+        &dir,
+        Qwen4FixtureOpts {
+            hc_count: 4,
+            hc_lowrank: 16,
+            include_gdn: true,
+            include_ple: false,
+            include_qsa: true,
+            qsa_variant: QsaTensorVariant::default(),
+            num_experts: 4,
+            top_k: 2,
+            indexer_budget: 6,
+            indexer_compress_ratio: 2,
+        },
+    )?;
+
+    // Multi-turn conversation so GDN checkpoint capture (`TurnEnd` + `SystemPromptEnd`) runs on
+    // the unlocked batched prefill path (`prefill_metal_with_gdn_checkpoints` -> `prefill_tokens`).
+    let turn1 = vec![ChatMessageInput {
+        role: "user".to_owned(),
+        content: "hello world\nh\ne\nl\nl\no\nw\no\nr\nl\nd\n".to_owned(),
+    }];
+    let turn2 = vec![
+        turn1[0].clone(),
+        ChatMessageInput {
+            role: "assistant".to_owned(),
+            content: "hello".to_owned(),
+        },
+        ChatMessageInput {
+            role: "user".to_owned(),
+            content: "world\nh\ne\nl\nl\no\n".to_owned(),
+        },
+    ];
+    let cpu_dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+    let auto_dev = HalDevice::initialize(AccelBackend::Auto, None)?;
+    let arch = ModelArchConfig::from_model_dir(&dir)?;
+    let cpu_model = CausalLmModel::load_with_quant(
+        &cpu_dev,
+        "q4-batch-cpu".to_owned(),
+        &dir,
+        None,
+        arch.clone(),
+        QuantizationMode::W8HadamardAuto,
+    )?;
+    let auto_model = CausalLmModel::load_with_quant(
+        &auto_dev,
+        "q4-batch-auto".to_owned(),
+        &dir,
+        None,
+        arch,
+        QuantizationMode::W8HadamardAuto,
+    )?;
+    if auto_dev.backend() == AccelBackend::Metal {
+        assert_eq!(auto_model.active_execution_backend(), AccelBackend::Metal);
+        assert!(auto_model.metal_graph().is_some());
+    }
+    let cpu_radix = RadixPrefixCache::new(cpu_dev, 16, None);
+    let auto_radix = RadixPrefixCache::new(auto_dev, 16, None);
+    let params = SamplingParams {
+        max_tokens: 6,
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let env_reuse = EngineSubmitEnvelope {
+        no_disk_cache: false,
+        cache_salt: "q4-batch-anchors".to_owned(),
+        ..Default::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    for (label, msgs) in [("turn1", &turn1), ("turn2", &turn2)] {
+        let req = greedy_request(msgs, &params, &env_reuse, &cancel);
+        let cpu_out = cpu_model.generate_chat_speculative(
+            &cpu_radix,
+            &req,
+            &SpecOffloadConfig::disabled(),
+            |_| {},
+        )?;
+        let auto_out = auto_model.generate_chat_speculative(
+            &auto_radix,
+            &req,
+            &SpecOffloadConfig::disabled(),
+            |_| {},
+        )?;
+        assert_eq!(
+            auto_out.generated_ids, cpu_out.generated_ids,
+            "{label}: non-PLE Qwen4 HC batched prefill with GDN anchors must match CPU Greedy 100%"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn qwen4_ple_non_w4_w8_float_mode_stays_on_metal_gpu_and_matches_cpu()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("q4_ple_fp8_float");
+    std::fs::create_dir_all(&dir)?;
+    write_test_tokenizer(&dir)?;
+
+    let vocab = 16usize;
+    let h = 64usize;
+    let hc = 4usize;
+    let hc_h = hc * h;
+    let lr = 16usize;
+    let num_heads = 4usize;
+    let num_kv_heads = 2usize;
+    let head_dim = 16usize;
+    let q_dim = num_heads * head_dim;
+    let kv_dim = num_kv_heads * head_dim;
+    let inter = 64usize;
+
+    let cfg = r#"{
+        "model_type": "qwen4",
+        "architectures": ["Qwen4ForCausalLM"],
+        "vocab_size": 16,
+        "hidden_size": 64,
+        "intermediate_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "max_position_embeddings": 128,
+        "rms_norm_eps": 1e-6,
+        "tie_word_embeddings": true,
+        "eos_token_id": 15,
+        "hidden_act": "silu",
+        "attn_output_gate": true,
+        "hc_count": 4,
+        "hc_lowrank": 16,
+        "layer_types": ["full_attention", "full_attention"],
+        "ple_layer_ids": [2],
+        "ple_embed_dim": 64,
+        "ple_conv_kernel_size": 2,
+        "ngram_size": 3,
+        "heads_per_ngram": 4,
+        "rope_theta": 100000.0
+    }"#;
+    std::fs::write(dir.join("config.json"), cfg)?;
+
+    let mut embed = make_f32(vocab * h, 1, 0.045);
+    embed[14 * h..16 * h].iter_mut().for_each(|v| *v *= 0.02);
+    let mut tensors = Vec::new();
+    push_f32(&mut tensors, "model.embed_tokens.weight", vec![vocab, h], embed);
+    push_f32(
+        &mut tensors,
+        "model.hyper_connection_mixer.hc_norm.weight",
+        vec![hc_h],
+        vec![0.0; hc_h],
+    );
+    push_f32(
+        &mut tensors,
+        "model.hyper_connection_mixer.input_mix_weight_down.weight",
+        vec![lr, hc_h],
+        make_f32(lr * hc_h, 3, 0.03),
+    );
+    push_f32(
+        &mut tensors,
+        "model.hyper_connection_mixer.input_mix_weight_up.weight",
+        vec![hc_h, lr],
+        make_f32(hc_h * lr, 4, 0.03),
+    );
+
+    for l in 0..2usize {
+        let p = format!("model.layers.{l}");
+        let sb = 30 + l * 30;
+        for kind in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            let k_off = if kind.starts_with("attn") { 0 } else { 4 };
+            push_f32(&mut tensors, format!("{p}.{kind}.hc_norm.weight"), vec![hc_h], vec![0.0; hc_h]);
+            push_f32(
+                &mut tensors,
+                format!("{p}.{kind}.input_mix_weight_down.weight"),
+                vec![lr, hc_h],
+                make_f32(lr * hc_h, sb + k_off, 0.03),
+            );
+            push_f32(
+                &mut tensors,
+                format!("{p}.{kind}.input_mix_weight_up.weight"),
+                vec![hc_h, lr],
+                make_f32(hc_h * lr, sb + k_off + 1, 0.03),
+            );
+            push_f32(
+                &mut tensors,
+                format!("{p}.{kind}.block_inject_weight.weight"),
+                vec![hc, hc_h],
+                make_f32(hc * hc_h, sb + k_off + 2, 0.04),
+            );
+        }
+        if l == 1 {
+            let pp = format!("{p}.ple");
+            let ep = format!("{pp}.ple_embedding");
+            push_i64(&mut tensors, format!("{ep}.layer_multipliers"), vec![3], vec![1, 5, 11]);
+            push_i64(&mut tensors, format!("{ep}.ngram_heads_vocab_sizes"), vec![8], vec![16; 8]);
+            push_i64(
+                &mut tensors,
+                format!("{ep}.ngram_heads_offsets"),
+                vec![8],
+                vec![0, 16, 32, 48, 64, 80, 96, 112],
+            );
+            push_f32(
+                &mut tensors,
+                format!("{ep}.ngram_embedding.weight"),
+                vec![128, 8],
+                make_f32(128 * 8, sb + 7, 0.04),
+            );
+            // Non-W4/W8 PLE projections (native FP8 E4M3) that previously forced full-model CPU fallback!
+            push_fp8_linear(&mut tensors, format!("{pp}.key_proj.weight"), hc_h, 64, sb + 8, 0.02);
+            push_fp8_linear(&mut tensors, format!("{pp}.value_proj.weight"), h, 64, sb + 9, 0.02);
+            push_f32(&mut tensors, format!("{pp}.norm_key.weight"), vec![hc_h], vec![0.0; hc_h]);
+            push_f32(&mut tensors, format!("{pp}.norm_query.weight"), vec![hc_h], vec![0.0; hc_h]);
+            push_f32(&mut tensors, format!("{pp}.norm_conv.weight"), vec![hc_h], vec![0.0; hc_h]);
+            push_f32(
+                &mut tensors,
+                format!("{pp}.conv1d.weight"),
+                vec![hc_h, 1, 2],
+                make_f32(hc_h * 2, sb + 10, 0.04),
+            );
+        }
+        let sp = format!("{p}.self_attn");
+        push_fp8_linear(&mut tensors, format!("{sp}.q_proj.weight"), 2 * q_dim, h, sb + 11, 0.02);
+        push_fp8_linear(&mut tensors, format!("{sp}.k_proj.weight"), kv_dim, h, sb + 12, 0.02);
+        push_fp8_linear(&mut tensors, format!("{sp}.v_proj.weight"), kv_dim, h, sb + 13, 0.02);
+        push_fp8_linear(&mut tensors, format!("{sp}.o_proj.weight"), h, q_dim, sb + 14, 0.02);
+        push_f32(&mut tensors, format!("{sp}.q_norm.weight"), vec![head_dim], vec![0.0; head_dim]);
+        push_f32(&mut tensors, format!("{sp}.k_norm.weight"), vec![head_dim], vec![0.0; head_dim]);
+
+        push_fp8_linear(&mut tensors, format!("{p}.mlp.gate_proj.weight"), inter, h, sb + 19, 0.02);
+        push_fp8_linear(&mut tensors, format!("{p}.mlp.up_proj.weight"), inter, h, sb + 20, 0.02);
+        push_fp8_linear(&mut tensors, format!("{p}.mlp.down_proj.weight"), h, inter, sb + 21, 0.02);
+    }
+    write_safetensors_typed(&dir.join("model.safetensors"), &tensors)?;
+
+    let cpu_dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+    let auto_dev = HalDevice::initialize(AccelBackend::Auto, None)?;
+    let arch = ModelArchConfig::from_model_dir(&dir)?;
+    let cpu_model = CausalLmModel::load_with_quant(
+        &cpu_dev,
+        "q4-ple-fp8-cpu".to_owned(),
+        &dir,
+        None,
+        arch.clone(),
+        QuantizationMode::Float,
+    )?;
+    let auto_model = CausalLmModel::load_with_quant(
+        &auto_dev,
+        "q4-ple-fp8-auto".to_owned(),
+        &dir,
+        None,
+        arch,
+        QuantizationMode::Float,
+    )?;
+    if auto_dev.backend() == AccelBackend::Metal {
+        assert_eq!(
+            auto_model.active_execution_backend(),
+            AccelBackend::Metal,
+            "Qwen4-PLE with non-W4/W8 (FP8) projections under QuantizationMode::Float must stay on Metal GPU"
+        );
+        assert!(
+            auto_model.metal_graph().is_some(),
+            "Qwen4-PLE with non-W4/W8 projections must build MetalCausalGraph"
+        );
+    }
+
+    let cpu_radix = RadixPrefixCache::new(cpu_dev, 16, None);
+    let auto_radix = RadixPrefixCache::new(auto_dev, 16, None);
+    let msgs = vec![ChatMessageInput {
+        role: "user".to_owned(),
+        content: "hello world".to_owned(),
+    }];
+    let params = SamplingParams {
+        max_tokens: 8,
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let env = EngineSubmitEnvelope {
+        no_disk_cache: true,
+        ..Default::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let req = greedy_request(&msgs, &params, &env, &cancel);
+    let cpu_out = cpu_model.generate_chat_speculative(
+        &cpu_radix,
+        &req,
+        &SpecOffloadConfig::disabled(),
+        |_| {},
+    )?;
+    let auto_out = auto_model.generate_chat_speculative(
+        &auto_radix,
+        &req,
+        &SpecOffloadConfig::disabled(),
+        |_| {},
+    )?;
+    assert_eq!(auto_out.generated_ids.len(), 8);
+    assert_eq!(
+        auto_out.generated_ids, cpu_out.generated_ids,
+        "Qwen4-PLE FP8 GPU execution must match CPU Greedy token-for-token"
+    );
+    Ok(())
+}
+
+#[test]
+fn qwen4_ple_batched_prefill_matches_single_token_and_cpu_parity()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    build_qwen4_fixture(
+        tmp.path(),
+        Qwen4FixtureOpts {
+            hc_count: 4,
+            hc_lowrank: 16,
+            include_gdn: true,
+            include_ple: true,
+            include_qsa: true,
+            qsa_variant: QsaTensorVariant::default(),
+            num_experts: 4,
+            top_k: 2,
+            indexer_budget: 6,
+            indexer_compress_ratio: 2,
+        },
+    )?;
+
+    let cpu_dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+    let auto_dev = HalDevice::initialize(AccelBackend::Auto, None)?;
+    if !matches!(auto_dev.backend(), AccelBackend::Metal | AccelBackend::Cuda) {
+        return Ok(());
+    }
+
+    let arch = ModelArchConfig::from_model_dir(tmp.path())?;
+    let cpu_model = CausalLmModel::load_with_quant(
+        &cpu_dev,
+        "qwen4-ple-batch-cpu".to_owned(),
+        tmp.path(),
+        None,
+        arch.clone(),
+        QuantizationMode::W8HadamardAuto,
+    )?;
+    let gpu_a = CausalLmModel::load_with_quant(
+        &auto_dev,
+        "qwen4-ple-batch-seq".to_owned(),
+        tmp.path(),
+        None,
+        arch.clone(),
+        QuantizationMode::W8HadamardAuto,
+    )?;
+    let gpu_b = CausalLmModel::load_with_quant(
+        &auto_dev,
+        "qwen4-ple-batch-gpu".to_owned(),
+        tmp.path(),
+        None,
+        arch,
+        QuantizationMode::W8HadamardAuto,
+    )?;
+
+    let graph_seq = gpu_a
+        .metal_graph()
+        .ok_or("expected Metal GPU graph for Qwen4-PLE sequential baseline")?;
+    let graph_batch = gpu_b
+        .metal_graph()
+        .ok_or("expected Metal GPU graph for Qwen4-PLE batched prefill")?;
+    assert!(
+        graph_batch.supports_prefill_tokens_ple(),
+        "Qwen4-PLE Metal graph must advertise supports_prefill_tokens_ple()"
+    );
+
+    let tokens: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 2];
+    let ple_dim = 64usize;
+    let mut ple_batch = Vec::with_capacity(tokens.len() * ple_dim);
+    let mut seq_logits = vec![0.0_f32; 16];
+    for (pos, &tok) in tokens.iter().enumerate() {
+        let ple_vec = make_f32(ple_dim, 900 + pos * 7, 0.4);
+        ple_batch.extend_from_slice(&ple_vec);
+        graph_seq.set_qwen4_ple_layer_embed(1, &ple_vec)?;
+        let out = if pos + 1 == tokens.len() {
+            Some(seq_logits.as_mut_slice())
+        } else {
+            None
+        };
+        let _ = graph_seq.forward_token(tok, pos, out)?;
+    }
+
+    let mut batch_logits = vec![0.0_f32; 16];
+    let batch_argmax =
+        graph_batch.prefill_tokens_ple(&tokens, &ple_batch, 0, Some(batch_logits.as_mut_slice()))?;
+    let seq_argmax = argmax_slice(&seq_logits)?;
+    let diff = max_abs_diff(&seq_logits, &batch_logits)?;
+    assert!(
+        diff < 2e-2,
+        "Qwen4-PLE batched prefill logits diverged from sequential: max_abs_diff={diff}"
+    );
+    assert_eq!(
+        batch_argmax, seq_argmax,
+        "Qwen4-PLE batched prefill argmax mismatch (batch={batch_argmax}, seq={seq_argmax})"
+    );
+
+    // Follow-up decode step after batched prefill must also match sequential state (verifies PLE conv ring & GDN/QSA state).
+    let next_ple = make_f32(ple_dim, 999, 0.35);
+    let mut seq_next = vec![0.0_f32; 16];
+    let mut batch_next = vec![0.0_f32; 16];
+    graph_seq.set_qwen4_ple_layer_embed(1, &next_ple)?;
+    graph_batch.set_qwen4_ple_layer_embed(1, &next_ple)?;
+    let _ = graph_seq.forward_token(batch_argmax, tokens.len(), Some(seq_next.as_mut_slice()))?;
+    let _ = graph_batch.forward_token(batch_argmax, tokens.len(), Some(batch_next.as_mut_slice()))?;
+    let next_diff = max_abs_diff(&seq_next, &batch_next)?;
+    assert!(
+        next_diff < 2e-2,
+        "post-batched-prefill Qwen4-PLE decode diverged: max_abs_diff={next_diff}"
+    );
+
+    // Verify GDN recurrent state snapshot/restore works on both Metal and CUDA plugins.
+    let gdn_bytes = graph_batch.gdn_state_bytes()?;
+    assert!(gdn_bytes > 0, "GDN model must report non-zero gdn_state_bytes");
+    let mut gdn_snap = vec![0u8; gdn_bytes];
+    graph_batch.gdn_snapshot(&mut gdn_snap)?;
+    // Advance one extra step to mutate GDN state, then restore and verify exact bit-identical roundtrip.
+    let probe_ple = make_f32(ple_dim, 1024, 0.3);
+    graph_batch.set_qwen4_ple_layer_embed(1, &probe_ple)?;
+    let _ = graph_batch.forward_token(3, tokens.len() + 1, None)?;
+    graph_batch.gdn_restore(&gdn_snap)?;
+    let mut gdn_snap_after = vec![0u8; gdn_bytes];
+    graph_batch.gdn_snapshot(&mut gdn_snap_after)?;
+    assert_eq!(gdn_snap_after, gdn_snap, "GDN snapshot->restore->snapshot must be bit-identical");
+
+    // Full end-to-end 2-turn chat (batched Qwen4 PLE prefill + GDN prefix anchor capture & reuse) vs CPU.
+    let cpu_radix = RadixPrefixCache::new(cpu_dev, 16, None);
+    let auto_radix = RadixPrefixCache::new(auto_dev, 16, None);
+    let params = SamplingParams {
+        max_tokens: 6,
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let env = EngineSubmitEnvelope {
+        no_disk_cache: true,
+        ..Default::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let turn1 = vec![
+        ChatMessageInput {
+            role: "system".to_owned(),
+            content: "alpha beta gamma".to_owned(),
+        },
+        ChatMessageInput {
+            role: "user".to_owned(),
+            content: "hello world".to_owned(),
+        },
+    ];
+    let turn2 = vec![
+        ChatMessageInput {
+            role: "system".to_owned(),
+            content: "alpha beta gamma".to_owned(),
+        },
+        ChatMessageInput {
+            role: "user".to_owned(),
+            content: "hello world".to_owned(),
+        },
+        ChatMessageInput {
+            role: "assistant".to_owned(),
+            content: "hello".to_owned(),
+        },
+        ChatMessageInput {
+            role: "user".to_owned(),
+            content: "alpha".to_owned(),
+        },
+    ];
+    for (turn_idx, msgs) in [&turn1, &turn2].iter().enumerate() {
+        let req = greedy_request(msgs, &params, &env, &cancel);
+        let cpu_out = cpu_model.generate_chat_speculative(
+            &cpu_radix,
+            &req,
+            &SpecOffloadConfig::disabled(),
+            |_| {},
+        )?;
+        let gpu_out = gpu_b.generate_chat_speculative(
+            &auto_radix,
+            &req,
+            &SpecOffloadConfig::disabled(),
+            |_| {},
+        )?;
+        assert_eq!(
+            gpu_out.generated_ids, cpu_out.generated_ids,
+            "Qwen4-PLE batched prefill + GDN anchor chat turn {turn_idx} diverged from CPU"
+        );
     }
     Ok(())
 }

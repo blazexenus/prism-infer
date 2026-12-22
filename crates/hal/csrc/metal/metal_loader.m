@@ -1,3 +1,6 @@
+#ifndef __STDC_WANT_LIB_EXT1__
+#define __STDC_WANT_LIB_EXT1__ 1
+#endif
 #include <dispatch/dispatch.h>
 #include "metal_common.h"
 #include "metal_quant_desc.h"
@@ -40,10 +43,18 @@ static inline int prism_upload_quant_slot_25(
 #include "metal_msl_m4_tensor.h"
 #include "metal_msl_m4_ggml.h"
 #include "metal_msl_qsa.h"
+#include "metal_msl_batch_decode.h"
+#include "metal_msl_ple_lookup.h"
+#include "metal_msl_paged_varlen.h"
+#include "metal_msl_varlen_ops.h"
+#include "metal_msl_repack.h"
 #import "metal_qsa.h"
 
 @implementation PrismMetalLayerBuffers {
     uint32_t _qsaSeqLens[PRISM_MAX_KV_SLOTS];
+    uint32_t _q4PleConvCursors[PRISM_MAX_KV_SLOTS];
+    BOOL _q4PleNeedsResets[PRISM_MAX_KV_SLOTS];
+    uint32_t _q4PleNextPos[PRISM_MAX_KV_SLOTS];
 }
 - (uint32_t)qsaSeqLenForSlot:(uint32_t)slot {
     return (slot < PRISM_MAX_KV_SLOTS) ? _qsaSeqLens[slot] : 0u;
@@ -51,15 +62,35 @@ static inline int prism_upload_quant_slot_25(
 - (void)setQsaSeqLen:(uint32_t)len forSlot:(uint32_t)slot {
     if (slot < PRISM_MAX_KV_SLOTS) _qsaSeqLens[slot] = len;
 }
+- (uint32_t)q4PleConvCursorForSlot:(uint32_t)slot {
+    return (slot < PRISM_MAX_KV_SLOTS) ? _q4PleConvCursors[slot] : 0u;
+}
+- (void)setQ4PleConvCursor:(uint32_t)cursor forSlot:(uint32_t)slot {
+    if (slot < PRISM_MAX_KV_SLOTS) _q4PleConvCursors[slot] = cursor;
+}
+- (BOOL)q4PleNeedsResetForSlot:(uint32_t)slot {
+    return (slot < PRISM_MAX_KV_SLOTS) ? _q4PleNeedsResets[slot] : YES;
+}
+- (void)setQ4PleNeedsReset:(BOOL)needsReset forSlot:(uint32_t)slot {
+    if (slot < PRISM_MAX_KV_SLOTS) _q4PleNeedsResets[slot] = needsReset;
+}
+- (uint32_t)q4PleNextPosForSlot:(uint32_t)slot {
+    return (slot < PRISM_MAX_KV_SLOTS) ? _q4PleNextPos[slot] : 0u;
+}
+- (void)setQ4PleNextPos:(uint32_t)nextPos forSlot:(uint32_t)slot {
+    if (slot < PRISM_MAX_KV_SLOTS) _q4PleNextPos[slot] = nextPos;
+}
 @end
 
 @implementation PrismMetalGraphModel {
     pthread_mutex_t _modelMutex;
+    uint32_t _slotKvHighWater[PRISM_MAX_KV_SLOTS];
 }
 - (instancetype)init {
     self = [super init];
     if (self) {
         pthread_mutex_init(&_modelMutex, NULL);
+        memset(_slotKvHighWater, 0, sizeof(_slotKvHighWater));
     }
     return self;
 }
@@ -73,16 +104,27 @@ static inline int prism_upload_quant_slot_25(
 - (void)unlockModel {
     pthread_mutex_unlock(&_modelMutex);
 }
+- (uint32_t)kvHighWaterForSlot:(uint32_t)slot {
+    return (slot < PRISM_MAX_KV_SLOTS) ? _slotKvHighWater[slot] : 0u;
+}
+- (void)recordKvHighWater:(uint32_t)endPos forSlot:(uint32_t)slot {
+    if (slot < PRISM_MAX_KV_SLOTS && endPos > _slotKvHighWater[slot]) {
+        _slotKvHighWater[slot] = endPos;
+    }
+}
+- (void)resetKvHighWaterForSlot:(uint32_t)slot {
+    if (slot < PRISM_MAX_KV_SLOTS) {
+        _slotKvHighWater[slot] = 0u;
+    }
+}
 @end
 
 static void metal_volatile_zero_range(id<MTLBuffer> buf, NSUInteger byte_off, NSUInteger len) {
     if (!buf || byte_off >= [buf length] || len == 0u) return;
     NSUInteger rem = [buf length] - byte_off;
     NSUInteger n = (len < rem) ? len : rem;
-    volatile uint8_t* p = (volatile uint8_t*)[buf contents] + byte_off;
-    for (NSUInteger i = 0; i < n; ++i) {
-        p[i] = 0u;
-    }
+    uint8_t* p = (uint8_t*)[buf contents] + byte_off;
+    (void)memset_s(p, (rsize_t)n, 0, (rsize_t)n);
 }
 
 static void metal_volatile_zero_buf(id<MTLBuffer> buf) {
@@ -113,7 +155,9 @@ id<MTLBuffer> g_iq_table_buf = nil;
 id<MTLComputePipelineState> g_p_embed = nil;
 id<MTLComputePipelineState> g_p_embed_batch = nil;
 id<MTLComputePipelineState> g_p_rmsnorm = nil;
+id<MTLComputePipelineState> g_p_rmsnorm_dual = nil;
 id<MTLComputePipelineState> g_p_rmsnorm_add = nil;
+id<MTLComputePipelineState> g_p_rmsnorm_add_next_norm = nil;
 id<MTLComputePipelineState> g_p_gemv_w8 = nil;
 id<MTLComputePipelineState> g_p_gemv_w4 = nil;
 id<MTLComputePipelineState> g_p_gemm_w8_batch = nil;
@@ -131,9 +175,16 @@ id<MTLComputePipelineState> g_p_gemm_w4_m4 = nil;
 id<MTLComputePipelineState> g_p_gemm_fp8_m4 = nil;
 id<MTLComputePipelineState> g_p_gemm_nvfp4_m4 = nil;
 id<MTLComputePipelineState> g_p_gemm_ggml_m4 = nil;
+id<MTLComputePipelineState> g_p_gemm_q4_k_repacked_m4 = nil;
+id<MTLComputePipelineState> g_p_gemm_q8_0_repacked_m4 = nil;
+id<MTLComputePipelineState> g_p_gemm_q6_k_repacked_m4 = nil;
+id<MTLComputePipelineState> g_p_gemm_q4_k_repacked_m4_bm16 = nil;
+id<MTLComputePipelineState> g_p_gemm_q8_0_repacked_m4_bm16 = nil;
+id<MTLComputePipelineState> g_p_gemm_q6_k_repacked_m4_bm16 = nil;
 int g_supports_metal4_tensor_ops = 0;
 int g_test_disable_m4_tensor_ops = 0;
 int g_test_disable_2stage_argmax = 0;
+int g_enable_m4_repack_bm16 = 0;
 id<MTLComputePipelineState> g_p_gemv_ggml = nil;
 id<MTLComputePipelineState> g_p_gemv_q4_k = nil;
 id<MTLComputePipelineState> g_p_gemv_q5_k = nil;
@@ -144,7 +195,15 @@ id<MTLComputePipelineState> g_p_gemv_iq4_xs = nil;
 id<MTLComputePipelineState> g_p_gemv_q8_0 = nil;
 id<MTLComputePipelineState> g_p_gemv_q4_0 = nil;
 id<MTLComputePipelineState> g_p_gemm_ggml_batch = nil;
+id<MTLComputePipelineState> g_p_gemm_q4_k_batch = nil;
+id<MTLComputePipelineState> g_p_gemm_q8_0_batch = nil;
+id<MTLComputePipelineState> g_p_gemm_q6_k_batch = nil;
+id<MTLComputePipelineState> g_p_gemm_q5_k_batch = nil;
+id<MTLComputePipelineState> g_p_gemm_q4_0_batch = nil;
+id<MTLComputePipelineState> g_p_gemm_f32_batch = nil;
 id<MTLComputePipelineState> g_p_gemm_ggml_sgmm = nil;
+id<MTLComputePipelineState> g_p_gemm_ggml_sgmm_bm8 = nil;
+id<MTLComputePipelineState> g_p_gemm_ggml_sgmm_bm16 = nil;
 id<MTLComputePipelineState> g_p_gemv_f16 = nil;
 id<MTLComputePipelineState> g_p_gemm_f16_batch = nil;
 id<MTLComputePipelineState> g_p_split_q_gate = nil;
@@ -156,16 +215,47 @@ id<MTLComputePipelineState> g_p_fd_reduce = nil;
 id<MTLComputePipelineState> g_p_flash_attn = nil;
 id<MTLComputePipelineState> g_p_gdn_conv = nil;
 id<MTLComputePipelineState> g_p_gdn_recur = nil;
+id<MTLComputePipelineState> g_p_gdn_recur_decode = nil;
 id<MTLComputePipelineState> g_p_gdn_chunk = nil;
 id<MTLComputePipelineState> g_p_gdn_norm = nil;
+id<MTLComputePipelineState> g_p_rope_kv_multi_slot = nil;
+id<MTLComputePipelineState> g_p_attn_decode_multi_slot = nil;
+id<MTLComputePipelineState> g_p_gdn_conv_multi_slot = nil;
+id<MTLComputePipelineState> g_p_gdn_recur_multi_slot = nil;
+id<MTLComputePipelineState> g_p_rope_kv_paged_varlen = nil;
+id<MTLComputePipelineState> g_p_attn_paged_varlen = nil;
+id<MTLComputePipelineState> g_p_attn_paged_varlen_flash = nil;
+id<MTLComputePipelineState> g_p_attn_paged_varlen_split = nil;
+id<MTLComputePipelineState> g_p_attn_paged_varlen_reduce = nil;
+id<MTLComputePipelineState> g_p_gdn_conv_varlen_step = nil;
+id<MTLComputePipelineState> g_p_gdn_recur_varlen_step = nil;
+id<MTLComputePipelineState> g_p_gdn_conv1d_silu_varlen_seq = nil;
+id<MTLComputePipelineState> g_p_gdn_chunk_prefill_varlen = nil;
+id<MTLComputePipelineState> g_p_varlen_gather_hc_f32 = nil;
+id<MTLComputePipelineState> g_p_gemv_q4_k_repacked = nil;
+id<MTLComputePipelineState> g_p_gemm_q4_k_repacked_batch = nil;
+id<MTLComputePipelineState> g_p_gemv_q8_0_repacked = nil;
+id<MTLComputePipelineState> g_p_gemm_q8_0_repacked_batch = nil;
+id<MTLComputePipelineState> g_p_gemm_q4_k_repacked_sgmm_bm8 = nil;
+id<MTLComputePipelineState> g_p_gemm_q4_k_repacked_sgmm_bm16 = nil;
+id<MTLComputePipelineState> g_p_gemm_q8_0_repacked_sgmm_bm8 = nil;
+id<MTLComputePipelineState> g_p_gemm_q8_0_repacked_sgmm_bm16 = nil;
+id<MTLComputePipelineState> g_p_gemv_q6_k_repacked = nil;
+id<MTLComputePipelineState> g_p_gemm_q6_k_repacked_batch = nil;
+id<MTLComputePipelineState> g_p_gemm_q6_k_repacked_sgmm_bm8 = nil;
+id<MTLComputePipelineState> g_p_gemm_q6_k_repacked_sgmm_bm16 = nil;
 id<MTLComputePipelineState> g_p_act_wht = nil;
 id<MTLComputePipelineState> g_p_wht = nil;
 id<MTLComputePipelineState> g_p_softcap = nil;
 id<MTLComputePipelineState> g_p_argmax = nil;
 id<MTLComputePipelineState> g_p_argmax_stage1 = nil;
 id<MTLComputePipelineState> g_p_argmax_stage2 = nil;
+id<MTLComputePipelineState> g_p_argmax_stage1_batch = nil;
+id<MTLComputePipelineState> g_p_argmax_stage2_batch = nil;
 id<MTLComputePipelineState> g_p_sample_stage1 = nil;
 id<MTLComputePipelineState> g_p_sample_stage2 = nil;
+id<MTLComputePipelineState> g_p_sample_stage1_batch = nil;
+id<MTLComputePipelineState> g_p_sample_stage2_batch = nil;
 id<MTLComputePipelineState> g_p_gemma4_router = nil;
 id<MTLComputePipelineState> g_p_gemma4_router_prep = nil;
 id<MTLComputePipelineState> g_p_moe_router_gemv = nil;
@@ -193,6 +283,9 @@ id<MTLComputePipelineState> g_p_moe_gather_dn_scatter = nil;
 id<MTLComputePipelineState> g_p_moe_combine_batch = nil;
 id<MTLComputePipelineState> g_p_gated_shared_add_batch = nil;
 id<MTLComputePipelineState> g_p_ple_combine = nil;
+id<MTLComputePipelineState> g_p_ple_table_lookup = nil;
+id<MTLComputePipelineState> g_p_embed_ggml = nil;
+id<MTLComputePipelineState> g_p_embed_batch_ggml = nil;
 id<MTLComputePipelineState> g_p_copy_wht = nil;
 id<MTLComputePipelineState> g_p_q4_embed = nil;
 id<MTLComputePipelineState> g_p_q4_hc_norm = nil;
@@ -209,10 +302,15 @@ id<MTLComputePipelineState> g_p_q4_hc_down_batch = nil;
 id<MTLComputePipelineState> g_p_q4_hc_up_batch = nil;
 id<MTLComputePipelineState> g_p_q4_hc_inj_batch = nil;
 id<MTLComputePipelineState> g_p_q4_hc_inj_norm_batch = nil;
+id<MTLComputePipelineState> g_p_q4_ple_varlen = nil;
 id<MTLComputePipelineState> g_p_qsa_k_append = nil;
 id<MTLComputePipelineState> g_p_qsa_block_mean = nil;
 id<MTLComputePipelineState> g_p_qsa_select = nil;
 id<MTLComputePipelineState> g_p_qsa_sparse_attn = nil;
+id<MTLComputePipelineState> g_p_qsa_k_append_varlen = nil;
+id<MTLComputePipelineState> g_p_qsa_block_mean_varlen = nil;
+id<MTLComputePipelineState> g_p_qsa_select_varlen = nil;
+id<MTLComputePipelineState> g_p_qsa_sparse_attn_varlen = nil;
 int g_init_done = 0;
 int g_init_ok = 0;
 
@@ -235,7 +333,7 @@ static int ensure_graph_metal(void) {
         g_queue = [g_dev newCommandQueue];
         if (!g_queue) { pthread_mutex_unlock(&g_init_mutex); return 0; }
         NSError* err = nil;
-        NSString* mslSource = [NSString stringWithFormat:@"%@%@%@%@%@%@%@%@",
+        NSString* mslSource = [NSString stringWithFormat:@"%@%@%@%@%@%@%@%@%@%@%@%@%@",
             kPrismMetalMslCore,
             kPrismMetalMslAttnGdn,
             kPrismMetalMslGgml,
@@ -243,7 +341,12 @@ static int ensure_graph_metal(void) {
             kPrismMetalMslFp8MoeExt,
             kPrismMetalMslMoeGatherCommon,
             kPrismMetalMslMoeGather,
-            kPrismMetalMslQsa];
+            kPrismMetalMslBatchDecode,
+            kPrismMetalMslPleLookup,
+            kPrismMetalMslPagedVarlen,
+            kPrismMetalMslQsa,
+            kPrismMetalMslVarlenOps,
+            kPrismMetalMslRepack];
         id<MTLLibrary> lib = [g_dev newLibraryWithSource:mslSource options:nil error:&err];
         if (!lib || err) {
             NSLog(@"prism_hal_metal_graph: MSL compile failed: %@", err);
@@ -269,7 +372,9 @@ static int ensure_graph_metal(void) {
         LOAD_PSO(g_p_embed, "g_embed_f16");
         LOAD_PSO(g_p_embed_batch, "g_embed_batch_f16");
         LOAD_PSO(g_p_rmsnorm, "g_rmsnorm_wht");
+        LOAD_PSO(g_p_rmsnorm_dual, "g_rmsnorm_wht_dual");
         LOAD_PSO(g_p_rmsnorm_add, "g_rmsnorm_add_residual");
+        LOAD_PSO(g_p_rmsnorm_add_next_norm, "g_rmsnorm_add_and_next_norm_wht");
         LOAD_PSO(g_p_gemv_w8, "g_gemv_w8_4sg");
         LOAD_PSO(g_p_gemv_w4, "g_gemv_w4_4sg");
         LOAD_PSO(g_p_gemm_w8_batch, "g_gemm_w8_batch");
@@ -290,9 +395,17 @@ static int ensure_graph_metal(void) {
         LOAD_PSO_SIMD32(g_p_gemv_q3_k, "g_gemv_q3_k");
         LOAD_PSO_SIMD32(g_p_gemv_iq4_xs, "g_gemv_iq4_xs");
         LOAD_PSO_SIMD32(g_p_gemv_q8_0, "g_gemv_q8_0");
+        LOAD_PSO_SIMD32(g_p_gemm_q4_k_batch, "g_gemm_q4_k_batch");
+        LOAD_PSO_SIMD32(g_p_gemm_q8_0_batch, "g_gemm_q8_0_batch");
+        LOAD_PSO_SIMD32(g_p_gemm_q6_k_batch, "g_gemm_q6_k_batch");
+        LOAD_PSO_SIMD32(g_p_gemm_q5_k_batch, "g_gemm_q5_k_batch");
+        LOAD_PSO_SIMD32(g_p_gemm_q4_0_batch, "g_gemm_q4_0_batch");
+        LOAD_PSO_SIMD32(g_p_gemm_f32_batch, "g_gemm_f32_batch");
         LOAD_PSO_SIMD32(g_p_gemv_q4_0, "g_gemv_q4_0");
         LOAD_PSO(g_p_gemm_ggml_batch, "g_gemm_ggml_batch");
         LOAD_PSO_SIMD32(g_p_gemm_ggml_sgmm, "g_gemm_ggml_sgmm");
+        LOAD_PSO_SIMD32(g_p_gemm_ggml_sgmm_bm8, "g_gemm_ggml_sgmm_bm8");
+        LOAD_PSO_SIMD32(g_p_gemm_ggml_sgmm_bm16, "g_gemm_ggml_sgmm_bm16");
         LOAD_PSO(g_p_gemv_f16, "g_gemv_f16_4sg");
         LOAD_PSO(g_p_gemm_f16_batch, "g_gemm_f16_batch");
         LOAD_PSO(g_p_split_q_gate, "g_split_q_gate");
@@ -304,6 +417,7 @@ static int ensure_graph_metal(void) {
         LOAD_PSO(g_p_flash_attn, "g_flash_attn_prefill");
         LOAD_PSO(g_p_gdn_conv, "g_gdn_conv1d_silu");
         LOAD_PSO(g_p_gdn_recur, "g_gdn_recurrence");
+        LOAD_PSO_SIMD32(g_p_gdn_recur_decode, "g_gdn_recurrence_decode");
         LOAD_PSO(g_p_gdn_chunk, "g_gdn_chunk_prefill");
         LOAD_PSO(g_p_gdn_norm, "g_gdn_gated_rmsnorm");
         LOAD_PSO(g_p_act_wht, "g_act_mul_wht");
@@ -312,6 +426,8 @@ static int ensure_graph_metal(void) {
         LOAD_PSO(g_p_argmax, "g_argmax_f32");
         LOAD_PSO(g_p_argmax_stage1, "g_argmax_f32_stage1");
         LOAD_PSO(g_p_argmax_stage2, "g_argmax_f32_stage2");
+        LOAD_PSO(g_p_argmax_stage1_batch, "g_argmax_f32_stage1_batch");
+        LOAD_PSO(g_p_argmax_stage2_batch, "g_argmax_f32_stage2_batch");
         LOAD_PSO(g_p_gemma4_router, "g_gemma4_router_topk");
         LOAD_PSO(g_p_gemma4_router_prep, "g_gemma4_router_prep");
         LOAD_PSO(g_p_moe_router_gemv, "g_moe_router_gemv_f16");
@@ -339,6 +455,9 @@ static int ensure_graph_metal(void) {
         LOAD_PSO(g_p_moe_combine_batch, "g_gemma4_moe_combine_residual_batch");
         LOAD_PSO(g_p_gated_shared_add_batch, "g_gated_shared_expert_add_f32_batch");
         LOAD_PSO(g_p_ple_combine, "g_gemma4_ple_combine");
+        LOAD_PSO(g_p_ple_table_lookup, "g_ple_table_lookup");
+        LOAD_PSO(g_p_embed_ggml, "g_embed_ggml");
+        LOAD_PSO(g_p_embed_batch_ggml, "g_embed_batch_ggml");
         LOAD_PSO(g_p_copy_wht, "g_copy_wht_f32");
         LOAD_PSO(g_p_q4_embed, "g_qwen4_embed_broadcast");
         LOAD_PSO(g_p_q4_hc_norm, "g_qwen4_hc_group_norm");
@@ -349,6 +468,7 @@ static int ensure_graph_metal(void) {
         LOAD_PSO(g_p_rmsnorm_gather, "g_rmsnorm_gather");
         LOAD_PSO(g_p_q4_router, "g_qwen4_router_topk");
         LOAD_PSO(g_p_q4_ple, "g_qwen4_ple_apply");
+        LOAD_PSO(g_p_q4_ple_varlen, "g_qwen4_ple_apply_varlen");
         LOAD_PSO(g_p_q4_embed_batch, "g_qwen4_embed_broadcast_batch");
         LOAD_PSO(g_p_q4_hc_norm_batch, "g_qwen4_hc_group_norm_batch");
         LOAD_PSO(g_p_q4_hc_down_batch, "g_qwen4_hc_down_inj_batch");
@@ -359,6 +479,36 @@ static int ensure_graph_metal(void) {
         LOAD_PSO(g_p_qsa_block_mean, "g_qsa_block_mean_update");
         LOAD_PSO(g_p_qsa_select, "g_qsa_select_tokens");
         LOAD_PSO(g_p_qsa_sparse_attn, "g_qsa_sparse_attn");
+        LOAD_PSO_SIMD32(g_p_qsa_k_append_varlen, "g_qsa_k_append_varlen");
+        LOAD_PSO(g_p_qsa_block_mean_varlen, "g_qsa_block_mean_update_varlen");
+        LOAD_PSO(g_p_qsa_select_varlen, "g_qsa_select_tokens_varlen");
+        LOAD_PSO_SIMD32(g_p_qsa_sparse_attn_varlen, "g_qsa_sparse_attn_varlen");
+        LOAD_PSO(g_p_rope_kv_multi_slot, "g_rope_kv_multi_slot");
+        LOAD_PSO(g_p_attn_decode_multi_slot, "g_attn_decode_multi_slot");
+        LOAD_PSO(g_p_gdn_conv_multi_slot, "g_gdn_conv1d_silu_multi_slot");
+        LOAD_PSO(g_p_gdn_recur_multi_slot, "g_gdn_recurrence_multi_slot");
+        LOAD_PSO_SIMD32(g_p_rope_kv_paged_varlen, "g_rope_kv_paged_varlen");
+        LOAD_PSO_SIMD32(g_p_attn_paged_varlen, "g_attn_paged_varlen");
+        LOAD_PSO_SIMD32(g_p_attn_paged_varlen_flash, "g_attn_paged_varlen_flash");
+        LOAD_PSO_SIMD32(g_p_attn_paged_varlen_split, "g_attn_paged_varlen_split");
+        LOAD_PSO(g_p_attn_paged_varlen_reduce, "g_attn_paged_varlen_reduce");
+        LOAD_PSO(g_p_gdn_conv_varlen_step, "g_gdn_conv1d_silu_varlen_step");
+        LOAD_PSO_SIMD32(g_p_gdn_recur_varlen_step, "g_gdn_recurrence_varlen_step");
+        LOAD_PSO(g_p_gdn_conv1d_silu_varlen_seq, "g_gdn_conv1d_silu_varlen_seq");
+        LOAD_PSO_SIMD32(g_p_gdn_chunk_prefill_varlen, "g_gdn_chunk_prefill_varlen");
+        LOAD_PSO(g_p_varlen_gather_hc_f32, "g_varlen_gather_hc_f32");
+        LOAD_PSO_SIMD32(g_p_gemv_q4_k_repacked, "g_gemv_q4_k_repacked");
+        LOAD_PSO_SIMD32(g_p_gemm_q4_k_repacked_batch, "g_gemm_q4_k_repacked_batch");
+        LOAD_PSO_SIMD32(g_p_gemv_q8_0_repacked, "g_gemv_q8_0_repacked");
+        LOAD_PSO_SIMD32(g_p_gemm_q8_0_repacked_batch, "g_gemm_q8_0_repacked_batch");
+        LOAD_PSO_SIMD32(g_p_gemm_q4_k_repacked_sgmm_bm8, "g_gemm_q4_k_repacked_sgmm_bm8");
+        LOAD_PSO_SIMD32(g_p_gemm_q4_k_repacked_sgmm_bm16, "g_gemm_q4_k_repacked_sgmm_bm16");
+        LOAD_PSO_SIMD32(g_p_gemm_q8_0_repacked_sgmm_bm8, "g_gemm_q8_0_repacked_sgmm_bm8");
+        LOAD_PSO_SIMD32(g_p_gemm_q8_0_repacked_sgmm_bm16, "g_gemm_q8_0_repacked_sgmm_bm16");
+        LOAD_PSO_SIMD32(g_p_gemv_q6_k_repacked, "g_gemv_q6_k_repacked");
+        LOAD_PSO_SIMD32(g_p_gemm_q6_k_repacked_batch, "g_gemm_q6_k_repacked_batch");
+        LOAD_PSO_SIMD32(g_p_gemm_q6_k_repacked_sgmm_bm8, "g_gemm_q6_k_repacked_sgmm_bm8");
+        LOAD_PSO_SIMD32(g_p_gemm_q6_k_repacked_sgmm_bm16, "g_gemm_q6_k_repacked_sgmm_bm16");
         #undef LOAD_PSO_SIMD32
         #undef LOAD_PSO
 
@@ -384,6 +534,8 @@ static int ensure_graph_metal(void) {
         } while (0)
         LOAD_SAMPLE_PSO(g_p_sample_stage1, "k_sample_stage1");
         LOAD_SAMPLE_PSO(g_p_sample_stage2, "k_sample_stage2");
+        LOAD_SAMPLE_PSO(g_p_sample_stage1_batch, "k_sample_stage1_batch");
+        LOAD_SAMPLE_PSO(g_p_sample_stage2_batch, "k_sample_stage2_batch");
         #undef LOAD_SAMPLE_PSO
 
         /* Optional Metal 4 Neural Accelerator (mpp::tensor_ops::matmul2d) compile & load */
@@ -421,6 +573,25 @@ static int ensure_graph_metal(void) {
                 LOAD_M4_PSO(g_p_gemm_fp8_m4, "g_gemm_fp8_m4");
                 LOAD_M4_PSO(g_p_gemm_nvfp4_m4, "g_gemm_nvfp4_m4");
                 LOAD_M4_PSO(g_p_gemm_ggml_m4, "g_gemm_ggml_m4");
+                #define LOAD_M4_OPT_PSO(var, name) do { \
+                    id<MTLFunction> fn = [m4Lib newFunctionWithName:@name]; \
+                    if (fn) { \
+                        NSError* pErr = nil; \
+                        var = [g_dev newComputePipelineStateWithFunction:fn error:&pErr]; \
+                        if (!var || pErr || var.threadExecutionWidth != 32u) { \
+                            fprintf(stderr, "prism_hal_metal_graph: optional Metal 4 PSO %s failed (%s)\n", \
+                                name, pErr ? [[pErr localizedDescription] UTF8String] : "simd width != 32"); \
+                            var = nil; \
+                        } \
+                    } \
+                } while (0)
+                LOAD_M4_OPT_PSO(g_p_gemm_q4_k_repacked_m4, "g_gemm_q4_k_repacked_m4");
+                LOAD_M4_OPT_PSO(g_p_gemm_q8_0_repacked_m4, "g_gemm_q8_0_repacked_m4");
+                LOAD_M4_OPT_PSO(g_p_gemm_q6_k_repacked_m4, "g_gemm_q6_k_repacked_m4");
+                LOAD_M4_OPT_PSO(g_p_gemm_q4_k_repacked_m4_bm16, "g_gemm_q4_k_repacked_m4_bm16");
+                LOAD_M4_OPT_PSO(g_p_gemm_q8_0_repacked_m4_bm16, "g_gemm_q8_0_repacked_m4_bm16");
+                LOAD_M4_OPT_PSO(g_p_gemm_q6_k_repacked_m4_bm16, "g_gemm_q6_k_repacked_m4_bm16");
+                #undef LOAD_M4_OPT_PSO
                 #undef LOAD_M4_PSO
                 if (!m4Ok) {
                     g_p_gemm_w8_m4 = nil;
@@ -461,6 +632,10 @@ void prism_metal_test_set_disable_m4(int disable) {
 
 void prism_metal_test_set_disable_2stage_argmax(int disable) {
     g_test_disable_2stage_argmax = disable ? 1 : 0;
+}
+
+void prism_metal_test_set_enable_m4_repack_bm16(int enable) {
+    g_enable_m4_repack_bm16 = enable ? 1 : 0;
 }
 
 static id<MTLBuffer> mk_buf(const void* ptr, size_t bytes) {
@@ -611,8 +786,6 @@ static int init_full_attn_layer(
         (kn_len != l_head_dim && kn_len != kv_dim)) {
         return 0;
     }
-    BOOL disable_qkv_fused = (d->q_norm != NULL && qn_len == q_dim && q_dim != l_head_dim)
-        || (!is_kv_shared && d->k_norm != NULL && kn_len == kv_dim && kv_dim != l_head_dim);
     size_t g_h = (h + cfg->group_size - 1) / cfg->group_size;
     uint32_t init_cap = (d->sliding_window > 0u)
         ? (d->sliding_window + 512u)
@@ -639,7 +812,7 @@ static int init_full_attn_layer(
         | ((sv.mode == PRISM_METAL_QUANT_W4_HADAMARD_128 ? 1u : 0u) << SLOT_V)
         | ((so.mode == PRISM_METAL_QUANT_W4_HADAMARD_128 ? 1u : 0u) << SLOT_O);
 
-    if (!disable_qkv_fused && !is_kv_shared && prism_quant_spec_eq(sq, sk) && prism_quant_spec_eq(sk, sv) &&
+    if (!is_kv_shared && prism_quant_spec_eq(sq, sk) && prism_quant_spec_eq(sk, sv) &&
         prism_quant_spec_valid_25(sq, h)) {
         const void* w_ptrs[3] = { d->q_w, d->k_w, d->v_w };
         size_t w_szs[3] = {
@@ -654,12 +827,13 @@ static int init_full_attn_layer(
             size_t s_cnts[3] = { q_out_dim * g_h, kv_dim * g_h, kv_dim * g_h };
             lb.qkvS = prism_mk_concat_scales_buf(s_ptrs, s_cnts, 3, sq);
         }
-        if (d->q_b || d->k_b || d->v_b) {
+        BOOL has_qkv_bias = (d->q_b || d->k_b || d->v_b);
+        if (has_qkv_bias) {
             const void* b_ptrs[3] = { d->q_b, d->k_b, d->v_b };
             size_t b_szs[3] = { q_out_dim * sizeof(float), kv_dim * sizeof(float), kv_dim * sizeof(float) };
             lb.qkvB = prism_mk_concat_raw(b_ptrs, b_szs, 3);
         }
-        if (lb.qkvW && (sq.mode == PRISM_METAL_QUANT_GGML || lb.qkvS != nil)) {
+        if (lb.qkvW && (sq.mode == PRISM_METAL_QUANT_GGML || lb.qkvS != nil) && (!has_qkv_bias || lb.qkvB != nil)) {
             lb.qkvFused = 1u;
             lb.qkvFusedQuant = sq;
             lb.qkvFusedW4 = (sq.mode == PRISM_METAL_QUANT_W4_HADAMARD_128) ? 1u : 0u;
@@ -781,8 +955,11 @@ static int init_gdn_layer(
         ? (conv_dim * (cfg->gdn_conv_kernel - 1u) * sizeof(float))
         : sizeof(float);
     size_t ssm_state_bytes = (size_t)cfg->gdn_num_v_heads * cfg->gdn_k_head_dim * cfg->gdn_v_head_dim * sizeof(float);
-    lb.convState = [g_dev newBufferWithLength:conv_state_bytes options:MTLResourceStorageModeShared];
-    lb.ssmState = [g_dev newBufferWithLength:ssm_state_bytes options:MTLResourceStorageModeShared];
+    uint32_t kv_slots = prism_resolve_kv_slots(cfg->kv_slot_count);
+    lb.convSlotBytes = conv_state_bytes;
+    lb.ssmSlotBytes = ssm_state_bytes;
+    lb.convState = [g_dev newBufferWithLength:conv_state_bytes * (size_t)kv_slots options:MTLResourceStorageModeShared];
+    lb.ssmState = [g_dev newBufferWithLength:ssm_state_bytes * (size_t)kv_slots options:MTLResourceStorageModeShared];
     return (lb.gdnConv1dW && lb.gdnALog && lb.gdnDtBias && lb.gdnNormW && lb.convState && lb.ssmState);
 }
 
@@ -797,7 +974,10 @@ uint64_t prism_metal_graph_create(
 ) {
     int has_attn = 0;
     int has_gdn = 0;
-    if (!embed_tokens || !final_norm || !validate_model_config(cfg, layers, &has_attn, &has_gdn) || !ensure_graph_metal()) {
+    int allow_deferred_ggml_embed =
+        (embed_tokens == NULL && cfg != NULL && (cfg->attn_flags & PRISM_ATTN_FLAG_GGML_EMBED_TABLE) != 0u);
+    if ((!embed_tokens && !allow_deferred_ggml_embed) || !final_norm ||
+        !validate_model_config(cfg, layers, &has_attn, &has_gdn) || !ensure_graph_metal()) {
         return 0;
     }
     @autoreleasepool {
@@ -812,9 +992,13 @@ uint64_t prism_metal_graph_create(
         size_t inter = cfg->intermediate_size;
         size_t g_h = (h + cfg->group_size - 1) / cfg->group_size;
 
-        m.embedF16 = mk_f16_from_f32(embed_tokens, (size_t)cfg->vocab_size * h);
+        if (embed_tokens != NULL) {
+            m.embedF16 = mk_f16_from_f32(embed_tokens, (size_t)cfg->vocab_size * h);
+        } else {
+            m.embedF16 = nil;
+        }
         m.finalNorm = mk_buf(final_norm, h * sizeof(float));
-        if (!m.embedF16 || !m.finalNorm) return 0;
+        if ((!m.embedF16 && !allow_deferred_ggml_embed) || !m.finalNorm) return 0;
 
         if (cfg->rope_inv_freq_len > 0u) {
             size_t tbl_bytes = (size_t)cfg->rope_inv_freq_len * sizeof(float);
@@ -840,7 +1024,7 @@ uint64_t prism_metal_graph_create(
             m.lmHeadW = lw;
             m.lmHeadS = ls;
             m.lmHeadIsW4 = (lm_spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128) ? 1u : 0u;
-        } else if (cfg->vocab_size >= 32768u) {
+        } else if (embed_tokens != NULL && cfg->vocab_size >= 32768u) {
             size_t vs = cfg->vocab_size;
             uint32_t lm_gs = ((h & 63u) == 0u) ? 64u : (cfg->group_size > 0u ? cfg->group_size : 64u);
             size_t lm_groups = (h + lm_gs - 1u) / lm_gs;
@@ -908,6 +1092,7 @@ uint64_t prism_metal_graph_create(
                 return 0;
             }
             PrismMetalLayerBuffers* lb = [[PrismMetalLayerBuffers alloc] init];
+            lb.nextExtMoeLayerIdx = UINT32_MAX;
             lb.layerKind = d->layer_kind;
             lb.slidingWindow = d->sliding_window;
             lb.layerScalar = (d->layer_scalar > 0.0f) ? d->layer_scalar : 1.0f;
@@ -1075,6 +1260,15 @@ uint64_t prism_metal_graph_create(
             [arr addObject:lb];
         }
         m.layers = arr;
+        uint32_t next_ext_moe_layer = UINT32_MAX;
+        for (uint32_t l = cfg->num_layers; l > 0u; --l) {
+            uint32_t idx = l - 1u;
+            PrismMetalLayerBuffers* lb = arr[idx];
+            lb.nextExtMoeLayerIdx = next_ext_moe_layer;
+            if (lb.moeExternalTiered != 0u) {
+                next_ext_moe_layer = idx;
+            }
+        }
 
         const size_t PB = 512u;
         m.bufX = [g_dev newBufferWithLength:PB * h * sizeof(float) options:MTLResourceStorageModeShared];
@@ -1124,8 +1318,12 @@ uint64_t prism_metal_graph_create(
         }
         m.bufAct = [g_dev newBufferWithLength:PB * max_inter * sizeof(float) options:MTLResourceStorageModeShared];
         m.bufLogits = [g_dev newBufferWithLength:(size_t)cfg->vocab_size * sizeof(float) options:MTLResourceStorageModeShared];
-        m.bufArgmax = [g_dev newBufferWithLength:16u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        m.bufArgmax = [g_dev newBufferWithLength:PRISM_MAX_KV_SLOTS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         m.bufArgmaxScratch = [g_dev newBufferWithLength:64u * (sizeof(float) + sizeof(uint32_t)) options:MTLResourceStorageModeShared];
+        m.argmaxScratchRows = m.bufArgmaxScratch ? 1u : 0u;
+        m.bufBatchPos = [g_dev newBufferWithLength:PRISM_MAX_KV_SLOTS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        m.bufBatchSlots = [g_dev newBufferWithLength:PRISM_MAX_KV_SLOTS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        m.bufBatchSampleOut = [g_dev newBufferWithLength:PRISM_MAX_KV_SLOTS * PRISM_METAL_SAMPLE_OUT_WORDS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         uint32_t init_hist_cap = (cfg->max_seq_len < 1024u) ? cfg->max_seq_len : 1024u;
         if (init_hist_cap < 64u) init_hist_cap = 64u;
         uint32_t init_mask_words = (cfg->vocab_size + 31u) / 32u;
@@ -1261,6 +1459,173 @@ int prism_metal_graph_set_ple_tok(
     }
 }
 
+static int ple_table_ggml_layout(uint32_t ggml_type, uint32_t* out_block_elems, uint32_t* out_block_bytes) {
+    switch (ggml_type) {
+        case 0u:  *out_block_elems = 1u;   *out_block_bytes = 4u;   return 1; /* F32 */
+        case 1u:  *out_block_elems = 1u;   *out_block_bytes = 2u;   return 1; /* F16 */
+        case 30u: *out_block_elems = 1u;   *out_block_bytes = 2u;   return 1; /* BF16 */
+        case 2u:  *out_block_elems = 32u;  *out_block_bytes = 18u;  return 1; /* Q4_0 */
+        case 3u:  *out_block_elems = 32u;  *out_block_bytes = 20u;  return 1; /* Q4_1 */
+        case 6u:  *out_block_elems = 32u;  *out_block_bytes = 22u;  return 1; /* Q5_0 */
+        case 7u:  *out_block_elems = 32u;  *out_block_bytes = 24u;  return 1; /* Q5_1 */
+        case 8u:  *out_block_elems = 32u;  *out_block_bytes = 34u;  return 1; /* Q8_0 */
+        case 10u: *out_block_elems = 256u; *out_block_bytes = 84u;  return 1; /* Q2_K */
+        case 11u: *out_block_elems = 256u; *out_block_bytes = 110u; return 1; /* Q3_K */
+        case 12u: *out_block_elems = 256u; *out_block_bytes = 144u; return 1; /* Q4_K */
+        case 13u: *out_block_elems = 256u; *out_block_bytes = 176u; return 1; /* Q5_K */
+        case 14u: *out_block_elems = 256u; *out_block_bytes = 210u; return 1; /* Q6_K */
+        default: return 0;
+    }
+}
+
+int32_t prism_metal_graph_attach_ple_table(
+    PrismMetalGraphHandle handle,
+    const uint8_t* table_bytes,
+    size_t table_byte_len,
+    uint32_t num_rows,
+    uint32_t ggml_type,
+    float embed_scale
+) {
+    if (handle == 0 || !g_models || !table_bytes || table_byte_len == 0u || num_rows == 0u || !isfinite(embed_scale)) {
+        return -1;
+    }
+    @autoreleasepool {
+        PrismMetalGraphModel* m = prism_metal_lookup_model(handle);
+        if (!m) return -1;
+        [m lockModel];
+        prism_metal_drain_pending_async_locked(m);
+        if (m.cfg.ple_dim == 0u || m.cfg.num_layers == 0u) {
+            [m unlockModel];
+            return -1;
+        }
+        if (!g_p_ple_table_lookup) {
+            [m unlockModel];
+            return -2;
+        }
+        uint32_t be = 0u, bb = 0u;
+        if (!ple_table_ggml_layout(ggml_type, &be, &bb)) {
+            [m unlockModel];
+            return -2;
+        }
+        uint64_t row_elems = (uint64_t)m.cfg.num_layers * (uint64_t)m.cfg.ple_dim;
+        if (row_elems == 0ull || row_elems > (uint64_t)UINT32_MAX || (row_elems % (uint64_t)be) != 0ull) {
+            [m unlockModel];
+            return -2;
+        }
+        uint64_t row_bytes = (row_elems / (uint64_t)be) * (uint64_t)bb;
+        if (row_bytes == 0ull || (uint64_t)num_rows > UINT64_MAX / row_bytes) {
+            [m unlockModel];
+            return -1;
+        }
+        uint64_t required_bytes = (uint64_t)num_rows * row_bytes;
+        if ((uint64_t)table_byte_len < required_bytes) {
+            [m unlockModel];
+            return -1;
+        }
+        uint64_t max_ws = (uint64_t)[g_dev recommendedMaxWorkingSetSize];
+        uint64_t cur_alloc = (uint64_t)[g_dev currentAllocatedSize];
+        const uint64_t kHeadroomBytes = 512ull * 1024ull * 1024ull;
+        if (max_ws > 0ull) {
+            uint64_t prev_bytes = m.pleTableBuf ? (uint64_t)[m.pleTableBuf length] : 0ull;
+            uint64_t eff_alloc = (cur_alloc > prev_bytes) ? (cur_alloc - prev_bytes) : 0ull;
+            if (eff_alloc >= max_ws || (max_ws - eff_alloc) <= kHeadroomBytes ||
+                required_bytes > (max_ws - eff_alloc - kHeadroomBytes)) {
+                [m unlockModel];
+                return -2;
+            }
+        }
+        id<MTLBuffer> buf = [g_dev newBufferWithBytes:table_bytes
+                                               length:(NSUInteger)required_bytes
+                                              options:MTLResourceStorageModeShared];
+        if (!buf) {
+            [m unlockModel];
+            return -2;
+        }
+        m.pleTableBuf = buf;
+        m.pleTableNumRows = num_rows;
+        m.pleTableGgmlType = ggml_type;
+        m.pleTableEmbedScale = embed_scale;
+        [m unlockModel];
+        return 0;
+    }
+}
+
+int32_t prism_metal_graph_attach_embed_ggml(
+    PrismMetalGraphHandle handle,
+    const uint8_t* raw_table,
+    size_t raw_bytes,
+    uint32_t ggml_type,
+    uint32_t reuse_lm_head
+) {
+    if (handle == 0 || !g_models) {
+        return -1;
+    }
+    @autoreleasepool {
+        PrismMetalGraphModel* m = prism_metal_lookup_model(handle);
+        if (!m) return -1;
+        [m lockModel];
+        prism_metal_drain_pending_async_locked(m);
+        if (!g_p_embed_ggml || !g_p_embed_batch_ggml) {
+            [m unlockModel];
+            return -2;
+        }
+        uint32_t be = 0u, bb = 0u;
+        if (!ple_table_ggml_layout(ggml_type, &be, &bb)) {
+            [m unlockModel];
+            return -2;
+        }
+        uint64_t h = (uint64_t)m.cfg.hidden_size;
+        uint64_t v = (uint64_t)m.cfg.vocab_size;
+        if (h == 0ull || v == 0ull || (h % (uint64_t)be) != 0ull) {
+            [m unlockModel];
+            return -2;
+        }
+        uint64_t row_bytes = (h / (uint64_t)be) * (uint64_t)bb;
+        if (row_bytes == 0ull || v > UINT64_MAX / row_bytes) {
+            [m unlockModel];
+            return -1;
+        }
+        uint64_t required_bytes = v * row_bytes;
+        if (reuse_lm_head != 0u) {
+            if (!m.lmHeadW || m.lmHeadQuant.mode != PRISM_METAL_QUANT_GGML ||
+                m.lmHeadQuant.ggml_type != ggml_type || (uint64_t)[m.lmHeadW length] < required_bytes) {
+                [m unlockModel];
+                return -1;
+            }
+            m.embedGgmlW = m.lmHeadW;
+            m.embedGgmlType = ggml_type;
+            m.embedGgmlReusesLmHead = YES;
+            [m unlockModel];
+            return 0;
+        }
+        if (!raw_table || (uint64_t)raw_bytes < required_bytes) {
+            [m unlockModel];
+            return -1;
+        }
+        id<MTLBuffer> buf = [g_dev newBufferWithBytes:raw_table
+                                               length:(NSUInteger)required_bytes
+                                              options:MTLResourceStorageModeShared];
+        if (!buf) {
+            [m unlockModel];
+            return -1;
+        }
+        m.embedGgmlW = buf;
+        m.embedGgmlType = ggml_type;
+        m.embedGgmlReusesLmHead = NO;
+        if (!m.lmHeadW && !m.embedF16) {
+            m.lmHeadW = buf;
+            m.lmHeadS = nil;
+            PrismMetalQuantSpec ggml_spec = { PRISM_METAL_QUANT_GGML, ggml_type };
+            m.lmHeadQuant = ggml_spec;
+            m.lmHeadIsW4 = 0u;
+            m.lmHeadNoWht = YES;
+            m.embedGgmlReusesLmHead = YES;
+        }
+        [m unlockModel];
+        return 0;
+    }
+}
+
 static int attach_qwen4_ple_on_layer_locked(
     PrismMetalGraphModel* m,
     int32_t ple_layer_idx,
@@ -1298,9 +1663,14 @@ static int attach_qwen4_ple_on_layer_locked(
     lb.q4PleConvKernel = ple_conv_kernel;
     lb.q4PleConvDilation = ple_conv_dilation;
     lb.q4PleStateLen = slen;
-    lb.q4PleConvCursor = 0u;
-    lb.q4PleNeedsReset = YES;
-    lb.q4PleNextPos = 0u;
+    uint32_t kv_slots = prism_resolve_kv_slots(m.cfg.kv_slot_count);
+    size_t ring_bytes = (slen > 0u ? (size_t)slen * hc_h : 1u) * sizeof(float);
+    lb.q4PleSlotRingBytes = ring_bytes;
+    for (uint32_t s = 0u; s < PRISM_MAX_KV_SLOTS; ++s) {
+        [lb setQ4PleConvCursor:0u forSlot:s];
+        [lb setQ4PleNeedsReset:YES forSlot:s];
+        [lb setQ4PleNextPos:0u forSlot:s];
+    }
     lb.q4PleKeyW4 = kw4;
     lb.q4PleValW4 = vw4;
     lb.q4PleKeyW = mk_buf(ple_key_w, quant_weight_bytes(hc_h, pe, kw4));
@@ -1311,9 +1681,8 @@ static int attach_qwen4_ple_on_layer_locked(
     lb.q4PleNormQuery = mk_buf(ple_norm_query, hc_h * sizeof(float));
     lb.q4PleNormConv = mk_buf(ple_norm_conv, hc_h * sizeof(float));
     lb.q4PleConvW = mk_buf(ple_conv_w, hc_h * ple_conv_kernel * sizeof(float));
-    size_t ring_bytes = (slen > 0u ? (size_t)slen * hc_h : 1u) * sizeof(float);
-    lb.q4PleConvRing = [g_dev newBufferWithLength:ring_bytes options:MTLResourceStorageModeShared];
-    if (lb.q4PleConvRing) memset([lb.q4PleConvRing contents], 0, ring_bytes);
+    lb.q4PleConvRing = [g_dev newBufferWithLength:ring_bytes * (size_t)kv_slots options:MTLResourceStorageModeShared];
+    if (lb.q4PleConvRing) memset([lb.q4PleConvRing contents], 0, ring_bytes * (size_t)kv_slots);
     lb.q4PleEmbed = [g_dev newBufferWithLength:pe * sizeof(float) options:MTLResourceStorageModeShared];
     if (lb.q4PleEmbed) memset([lb.q4PleEmbed contents], 0, pe * sizeof(float));
     if (!lb.q4PleKeyW || !lb.q4PleKeyS || !lb.q4PleValW || !lb.q4PleValS ||
@@ -1364,9 +1733,12 @@ static void rollback_qwen4_attach_locked(PrismMetalGraphModel* m) {
         lb.q4MlpHcInjF16 = nil;
         lb.q4SharedGateF16 = nil;
         lb.hasQ4Ple = NO;
-        lb.q4PleConvCursor = 0u;
-        lb.q4PleNeedsReset = NO;
-        lb.q4PleNextPos = 0u;
+        lb.q4PleSlotRingBytes = 0u;
+        for (uint32_t s = 0u; s < PRISM_MAX_KV_SLOTS; ++s) {
+            [lb setQ4PleConvCursor:0u forSlot:s];
+            [lb setQ4PleNeedsReset:NO forSlot:s];
+            [lb setQ4PleNextPos:0u forSlot:s];
+        }
     }
 }
 
@@ -1555,37 +1927,62 @@ int prism_metal_graph_set_qwen4_ple_layer_embed(
 static void reset_kv_slot_locked(PrismMetalGraphModel* m, uint32_t slot_idx, int secure_zero) {
     size_t kv_elem_bytes = prism_kv_elem_bytes(m.kvDtype);
     int reset_active_recurrent = (slot_idx == m.activeKvSlot);
+    uint32_t slot_hw = [m kvHighWaterForSlot:slot_idx];
     for (PrismMetalLayerBuffers* lb in m.layers) {
         if (secure_zero && lb.layerKind == PRISM_METAL_LAYER_FULL_ATTN && lb.kvSourceLayer < 0) {
-            size_t kv_dim = (size_t)lb.numKvHeads * lb.headDim;
-            size_t slot_kv_bytes = (size_t)lb.kvCap * kv_dim * kv_elem_bytes;
-            size_t kv_off = (size_t)slot_idx * slot_kv_bytes;
-            metal_volatile_zero_range(lb.kCache, kv_off, slot_kv_bytes);
-            metal_volatile_zero_range(lb.vCache, kv_off, slot_kv_bytes);
-            if (m.kvDtype == PRISM_KV_DTYPE_INT8) {
-                size_t slot_sc_bytes = (size_t)lb.kvCap * lb.numKvHeads * sizeof(__fp16);
-                size_t sc_off = (size_t)slot_idx * slot_sc_bytes;
-                metal_volatile_zero_range(lb.kScale, sc_off, slot_sc_bytes);
-                metal_volatile_zero_range(lb.vScale, sc_off, slot_sc_bytes);
+            uint32_t zero_tokens = (slot_hw < lb.kvCap) ? slot_hw : lb.kvCap;
+            if (zero_tokens > 0u) {
+                size_t kv_dim = (size_t)lb.numKvHeads * lb.headDim;
+                size_t slot_kv_bytes = (size_t)lb.kvCap * kv_dim * kv_elem_bytes;
+                size_t zero_kv_bytes = (size_t)zero_tokens * kv_dim * kv_elem_bytes;
+                size_t kv_off = (size_t)slot_idx * slot_kv_bytes;
+                metal_volatile_zero_range(lb.kCache, kv_off, zero_kv_bytes);
+                metal_volatile_zero_range(lb.vCache, kv_off, zero_kv_bytes);
+                if (m.kvDtype == PRISM_KV_DTYPE_INT8) {
+                    size_t slot_sc_bytes = (size_t)lb.kvCap * lb.numKvHeads * sizeof(__fp16);
+                    size_t zero_sc_bytes = (size_t)zero_tokens * lb.numKvHeads * sizeof(__fp16);
+                    size_t sc_off = (size_t)slot_idx * slot_sc_bytes;
+                    metal_volatile_zero_range(lb.kScale, sc_off, zero_sc_bytes);
+                    metal_volatile_zero_range(lb.vScale, sc_off, zero_sc_bytes);
+                }
             }
         }
-        if (reset_active_recurrent) {
-            if (secure_zero) {
-                metal_volatile_zero_buf(lb.convState);
-                metal_volatile_zero_buf(lb.ssmState);
-                metal_volatile_zero_buf(lb.convStateShadow);
-                metal_volatile_zero_buf(lb.ssmStateShadow);
-                metal_volatile_zero_buf(lb.q4PleConvRing);
-                metal_volatile_zero_buf(lb.q4PleConvRingShadow);
-                metal_volatile_zero_buf(lb.q4PleEmbed);
-            } else {
-                if (lb.convState) memset([lb.convState contents], 0, [lb.convState length]);
-                if (lb.ssmState) memset([lb.ssmState contents], 0, [lb.ssmState length]);
-                if (lb.q4PleConvRing) memset([lb.q4PleConvRing contents], 0, [lb.q4PleConvRing length]);
+        if (lb.layerKind == PRISM_METAL_LAYER_LINEAR_GDN) {
+            if (lb.convState && lb.convSlotBytes > 0u) {
+                size_t conv_off = (size_t)slot_idx * lb.convSlotBytes;
+                if (secure_zero) {
+                    metal_volatile_zero_range(lb.convState, conv_off, lb.convSlotBytes);
+                } else if (conv_off + lb.convSlotBytes <= [lb.convState length]) {
+                    memset((uint8_t*)[lb.convState contents] + conv_off, 0, lb.convSlotBytes);
+                }
             }
-            lb.q4PleConvCursor = 0u;
-            lb.q4PleNeedsReset = YES;
-            lb.q4PleNextPos = 0u;
+            if (lb.ssmState && lb.ssmSlotBytes > 0u) {
+                size_t ssm_off = (size_t)slot_idx * lb.ssmSlotBytes;
+                if (secure_zero) {
+                    metal_volatile_zero_range(lb.ssmState, ssm_off, lb.ssmSlotBytes);
+                } else if (ssm_off + lb.ssmSlotBytes <= [lb.ssmState length]) {
+                    memset((uint8_t*)[lb.ssmState contents] + ssm_off, 0, lb.ssmSlotBytes);
+                }
+            }
+        }
+        if (lb.hasQ4Ple) {
+            if (lb.q4PleConvRing && lb.q4PleSlotRingBytes > 0u) {
+                size_t ring_off = (size_t)slot_idx * lb.q4PleSlotRingBytes;
+                if (secure_zero) {
+                    metal_volatile_zero_range(lb.q4PleConvRing, ring_off, lb.q4PleSlotRingBytes);
+                } else if (ring_off + lb.q4PleSlotRingBytes <= [lb.q4PleConvRing length]) {
+                    memset((uint8_t*)[lb.q4PleConvRing contents] + ring_off, 0, lb.q4PleSlotRingBytes);
+                }
+            }
+            [lb setQ4PleConvCursor:0u forSlot:slot_idx];
+            [lb setQ4PleNeedsReset:YES forSlot:slot_idx];
+            [lb setQ4PleNextPos:0u forSlot:slot_idx];
+        }
+        if (reset_active_recurrent && secure_zero) {
+            metal_volatile_zero_buf(lb.convStateShadow);
+            metal_volatile_zero_buf(lb.ssmStateShadow);
+            metal_volatile_zero_buf(lb.q4PleConvRingShadow);
+            metal_volatile_zero_buf(lb.q4PleEmbed);
         }
         prism_qsa_reset_slot_locked(lb, slot_idx, secure_zero);
     }
@@ -1603,6 +2000,9 @@ static void reset_kv_slot_locked(PrismMetalGraphModel* m, uint32_t slot_idx, int
             metal_volatile_zero_buf(m.bufFdPartO);
             metal_volatile_zero_buf(m.bufFdPartM);
             metal_volatile_zero_buf(m.bufFdPartL);
+            metal_volatile_zero_buf(m.bufVarlenFdPartO);
+            metal_volatile_zero_buf(m.bufVarlenFdPartM);
+            metal_volatile_zero_buf(m.bufVarlenFdPartL);
             metal_volatile_zero_buf(m.bufGdnQkv);
             metal_volatile_zero_buf(m.bufGdnZ);
             metal_volatile_zero_buf(m.bufGdnA);
@@ -1618,6 +2018,9 @@ static void reset_kv_slot_locked(PrismMetalGraphModel* m, uint32_t slot_idx, int
             metal_volatile_zero_buf(m.bufArgmax);
             metal_volatile_zero_buf(m.bufArgmaxScratch);
             metal_volatile_zero_buf(m.bufVerifyLogits);
+            metal_volatile_zero_buf(m.bufBatchPos);
+            metal_volatile_zero_buf(m.bufBatchSlots);
+            metal_volatile_zero_buf(m.bufBatchSampleOut);
             metal_volatile_zero_buf(m.bufHcStreams);
             metal_volatile_zero_buf(m.bufHcNormed);
             metal_volatile_zero_buf(m.bufHcLow);
@@ -1626,6 +2029,10 @@ static void reset_kv_slot_locked(PrismMetalGraphModel* m, uint32_t slot_idx, int
             metal_volatile_zero_buf(m.bufQ4PleEmbed);
             metal_volatile_zero_buf(m.bufQ4PleKey);
             metal_volatile_zero_buf(m.bufQ4PleVal);
+            metal_volatile_zero_buf(m.bufQ4PleBatchEmbed);
+            metal_volatile_zero_buf(m.bufQ4PleBatchWht);
+            metal_volatile_zero_buf(m.bufQ4PleBatchKey);
+            metal_volatile_zero_buf(m.bufQ4PleBatchVal);
             metal_volatile_zero_buf(m.bufRerankOut);
             metal_volatile_zero_buf(m.bufMoeTopIdx);
             metal_volatile_zero_buf(m.bufMoeTopW);
@@ -1634,6 +2041,9 @@ static void reset_kv_slot_locked(PrismMetalGraphModel* m, uint32_t slot_idx, int
             metal_volatile_zero_buf(m.bufMoeH1);
             metal_volatile_zero_buf(m.bufMoeRouterIn);
             metal_volatile_zero_buf(m.bufMoeRouterLogits);
+            metal_volatile_zero_buf(m.bufLookaheadTopIdx);
+            metal_volatile_zero_buf(m.bufLookaheadTopW);
+            metal_volatile_zero_buf(m.bufLookaheadLogits);
             metal_volatile_zero_buf(m.bufMoeExpertOffsets);
             metal_volatile_zero_buf(m.bufMoeSortedPairs);
             metal_volatile_zero_buf(m.bufMoeTileInfo);
@@ -1643,6 +2053,7 @@ static void reset_kv_slot_locked(PrismMetalGraphModel* m, uint32_t slot_idx, int
             metal_volatile_zero_buf(m.bufPleGate);
             metal_volatile_zero_buf(m.bufPleAct);
             metal_volatile_zero_buf(m.bufPleTokBatch);
+            metal_volatile_zero_buf(m.bufPleTokBatchB);
             metal_volatile_zero_buf(m.bufPleCtxBatch);
             metal_volatile_zero_buf(m.bufPleGateBatch);
             metal_volatile_zero_buf(m.bufPleActBatch);
@@ -1651,6 +2062,9 @@ static void reset_kv_slot_locked(PrismMetalGraphModel* m, uint32_t slot_idx, int
             metal_volatile_zero_buf(m.bufSampleMask);
             metal_volatile_zero_buf(m.bufSamplePartVals);
             metal_volatile_zero_buf(m.bufSamplePartIdx);
+            metal_volatile_zero_buf(m.bufBatchSamplePartVals);
+            metal_volatile_zero_buf(m.bufBatchSamplePartIdx);
+            metal_volatile_zero_buf(m.bufBatchSampleParams);
             metal_volatile_zero_buf(m.bufSampleOut);
             metal_volatile_zero_buf(m.bufSampleHistoryB);
             metal_volatile_zero_buf(m.bufSampleMaskB);
@@ -1667,6 +2081,9 @@ static void reset_kv_slot_locked(PrismMetalGraphModel* m, uint32_t slot_idx, int
             metal_volatile_zero_buf(m.bufQsaSelectedBits);
         }
         m.shadowCaptured = NO;
+    }
+    if (secure_zero) {
+        [m resetKvHighWaterForSlot:slot_idx];
     }
 }
 
@@ -1686,9 +2103,7 @@ int32_t prism_metal_graph_select_kv_slot(PrismMetalGraphHandle handle, uint32_t 
             m.shadowCaptured = NO;
             for (PrismMetalLayerBuffers* lb in m.layers) {
                 if (lb.hasQ4Ple) {
-                    lb.q4PleConvCursor = 0u;
-                    lb.q4PleNeedsReset = YES;
-                    lb.q4PleNextPos = 0u;
+                    [lb setQ4PleNeedsReset:YES forSlot:slot_idx];
                 }
             }
         }
@@ -1733,13 +2148,49 @@ int prism_metal_graph_set_external_moe_provider(
         if (fetch_fn == NULL) {
             m.extMoeFetchFn = NULL;
             m.extMoeReleaseFn = NULL;
+            m.extMoePrefetchAsyncFn = NULL;
+            m.extMoeProviderFlags = 0u;
             m.extMoeUserCtx = NULL;
             [m unlockModel];
             return 0;
         }
         m.extMoeFetchFn = fetch_fn;
         m.extMoeReleaseFn = release_fn;
+        m.extMoePrefetchAsyncFn = NULL;
+        m.extMoeProviderFlags = 0u;
         m.extMoeUserCtx = user_ctx;
+        [m unlockModel];
+        return 0;
+    }
+}
+
+int prism_metal_graph_set_external_moe_provider_v2(
+    uint64_t model_handle,
+    const PrismExternalMoeProviderV2Desc* desc
+) {
+    if (model_handle == 0 || !g_models || !desc ||
+        desc->struct_size < (uint32_t)sizeof(PrismExternalMoeProviderV2Desc)) {
+        return -1;
+    }
+    @autoreleasepool {
+        PrismMetalGraphModel* m = prism_metal_lookup_model(model_handle);
+        if (!m) return -1;
+        [m lockModel];
+        prism_metal_drain_pending_async_locked(m);
+        if (desc->fetch_fn == NULL) {
+            m.extMoeFetchFn = NULL;
+            m.extMoeReleaseFn = NULL;
+            m.extMoePrefetchAsyncFn = NULL;
+            m.extMoeProviderFlags = 0u;
+            m.extMoeUserCtx = NULL;
+            [m unlockModel];
+            return 0;
+        }
+        m.extMoeFetchFn = desc->fetch_fn;
+        m.extMoeReleaseFn = desc->release_fn;
+        m.extMoePrefetchAsyncFn = desc->prefetch_async_fn;
+        m.extMoeProviderFlags = desc->flags;
+        m.extMoeUserCtx = desc->user_ctx;
         [m unlockModel];
         return 0;
     }

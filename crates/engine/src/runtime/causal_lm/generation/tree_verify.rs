@@ -20,7 +20,7 @@ pub(super) struct TreeVerifyStepArgs<'a> {
     pub(super) sampled: u32,
     pub(super) pos: usize,
     pub(super) max_gen: usize,
-    pub(super) has_gdn: bool,
+    pub(super) has_shadow_state: bool,
     pub(super) has_sliding_window: bool,
     pub(super) stop_tokens: &'a StopTokenSet<'a>,
     pub(super) tokenizer: &'a HfTokenizer,
@@ -42,7 +42,7 @@ pub(super) struct LinearVerifyStepArgs<'a> {
     pub(super) draft: &'a [u32],
     pub(super) sampled: u32,
     pub(super) pos: usize,
-    pub(super) has_gdn: bool,
+    pub(super) has_shadow_state: bool,
     pub(super) stop_tokens: &'a StopTokenSet<'a>,
     pub(super) tokenizer: &'a HfTokenizer,
     pub(super) cancel: &'a AtomicBool,
@@ -66,7 +66,7 @@ where
         draft,
         sampled,
         pos,
-        has_gdn,
+        has_shadow_state,
         stop_tokens,
         tokenizer,
         cancel,
@@ -81,19 +81,19 @@ where
     let mut verify_in = Vec::with_capacity(1 + draft.len());
     verify_in.push(sampled);
     verify_in.extend_from_slice(draft);
-    if has_gdn {
+    if has_shadow_state {
         graph.capture_state_shadow()?;
     }
     let t_ver = Instant::now();
     let Ok(preds) = graph.verify_tokens(&verify_in, pos) else {
-        if has_gdn {
+        if has_shadow_state {
             let _ = graph.rollback_state_shadow();
         }
         return Ok(None);
     };
     let verify_us = t_ver.elapsed().as_micros() as u64;
     if cancel.load(Ordering::Acquire) {
-        if has_gdn {
+        if has_shadow_state {
             let _ = graph.rollback_state_shadow();
         }
         return Err(InferError::Cancelled);
@@ -103,7 +103,7 @@ where
     let mut hit_eos = false;
     for (k, &d_tok) in draft.iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
-            if has_gdn {
+            if has_shadow_state {
                 let _ = graph.rollback_state_shadow();
             }
             return Err(InferError::Cancelled);
@@ -126,7 +126,7 @@ where
         }
     }
     let rolled_back = accepted < draft.len();
-    if rolled_back && has_gdn {
+    if rolled_back && has_shadow_state {
         graph.rollback_state_shadow()?;
         for (idx, &tok) in verify_in[..1 + accepted].iter().enumerate() {
             if cancel.load(Ordering::Acquire) {
@@ -173,7 +173,7 @@ where
         sampled,
         pos,
         max_gen,
-        has_gdn,
+        has_shadow_state,
         has_sliding_window,
         stop_tokens,
         tokenizer,
@@ -212,20 +212,20 @@ where
         tree_masks[i] = tree_masks[p] | (1u64 << i);
     }
 
-    if has_gdn {
+    if has_shadow_state {
         graph.capture_state_shadow()?;
     }
     let t_ver = Instant::now();
     let Ok(preds) = graph.verify_tree_tokens(&tree_tokens, &positions, &tree_masks, pos, None)
     else {
-        if has_gdn {
+        if has_shadow_state {
             let _ = graph.rollback_state_shadow();
         }
         return Ok(None);
     };
     let verify_us = t_ver.elapsed().as_micros() as u64;
     if cancel.load(Ordering::Acquire) {
-        if has_gdn {
+        if has_shadow_state {
             let _ = graph.rollback_state_shadow();
         }
         return Err(InferError::Cancelled);
@@ -237,7 +237,7 @@ where
     let mut cur = 0usize;
     while generated_ids.len() < max_gen {
         if cancel.load(Ordering::Acquire) {
-            if has_gdn {
+            if has_shadow_state {
                 let _ = graph.rollback_state_shadow();
             }
             return Err(InferError::Cancelled);
@@ -268,7 +268,7 @@ where
     let is_contiguous = accepted_nodes.iter().enumerate().all(|(idx, &n)| idx == n);
     let rolled_back = accepted_drafts < tree.len() || !is_contiguous;
     if rolled_back {
-        if has_gdn {
+        if has_shadow_state {
             graph.rollback_state_shadow()?;
             for (idx, &node_idx) in accepted_nodes.iter().enumerate() {
                 if cancel.load(Ordering::Acquire) {
@@ -321,7 +321,7 @@ pub(super) struct SpecVerifyExecArgs<'a> {
     pub(super) sampled: u32,
     pub(super) pos: usize,
     pub(super) max_gen: usize,
-    pub(super) has_gdn: bool,
+    pub(super) has_shadow_state: bool,
     pub(super) has_sliding_window: bool,
     pub(super) stop_tokens: &'a StopTokenSet<'a>,
     pub(super) tokenizer: &'a HfTokenizer,
@@ -355,7 +355,7 @@ where
                     sampled: args.sampled,
                     pos: args.pos,
                     max_gen: args.max_gen,
-                    has_gdn: args.has_gdn,
+                    has_shadow_state: args.has_shadow_state,
                     has_sliding_window: args.has_sliding_window,
                     stop_tokens: args.stop_tokens,
                     tokenizer: args.tokenizer,
@@ -378,7 +378,7 @@ where
                     draft: linear_draft,
                     sampled: args.sampled,
                     pos: args.pos,
-                    has_gdn: args.has_gdn,
+                    has_shadow_state: args.has_shadow_state,
                     stop_tokens: args.stop_tokens,
                     tokenizer: args.tokenizer,
                     cancel: args.cancel,

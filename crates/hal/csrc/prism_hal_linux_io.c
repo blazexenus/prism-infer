@@ -53,6 +53,9 @@
 #ifndef FUSE_SUPER_MAGIC
 #define FUSE_SUPER_MAGIC 0x65735546u
 #endif
+#ifndef V9FS_MAGIC
+#define V9FS_MAGIC 0x01021997u
+#endif
 
 #define PRISM_IO_PRIO_COUNT 3u
 #define PRISM_URING_ENTRIES 1024u
@@ -524,6 +527,65 @@ static void push_priority_job_locked(PrismLinuxReadJob* job) {
     g_job_tail[tier] = job;
 }
 
+static int linux_try_strip_o_direct(int fd) {
+#ifdef O_DIRECT
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0 && (flags & O_DIRECT) != 0) {
+        if (fcntl(fd, F_SETFL, flags & ~O_DIRECT) == 0) {
+            int fadv_rc = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            (void)fadv_rc;
+            return 1;
+        }
+    }
+#else
+    (void)fd;
+#endif
+    return 0;
+}
+
+static int linux_pread_exact_cancellable(
+    int fd,
+    void* dst_ptr,
+    uint64_t byte_len,
+    uint64_t file_offset,
+    PrismIoCancelEntry* cancel_entry,
+    uint64_t* out_bytes_read
+) {
+    uint8_t* dst = (uint8_t*)dst_ptr;
+    uint64_t total = 0u;
+    int stripped_direct = 0;
+    while (total < byte_len) {
+        if (prism_io_cancel_is_requested(cancel_entry)) {
+            *out_bytes_read = 0u;
+            return PRISM_STORAGE_ERR_CANCELLED;
+        }
+        uint64_t rem = byte_len - total;
+        size_t chunk = (rem > (uint64_t)PRISM_IO_PREAD_CHUNK)
+            ? (size_t)PRISM_IO_PREAD_CHUNK
+            : (size_t)rem;
+        ssize_t n = pread(fd, dst + total, chunk, (off_t)(file_offset + total));
+        if (n > 0) {
+            total += (uint64_t)n;
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else if (!stripped_direct && (errno == EINVAL || errno == EOPNOTSUPP) &&
+                   is_aligned_storage_ptr(dst + total) &&
+                   is_aligned_storage_u64(file_offset + total) &&
+                   is_aligned_storage_u64((uint64_t)chunk) &&
+                   linux_try_strip_o_direct(fd)) {
+            stripped_direct = 1;
+            continue;
+        } else {
+            *out_bytes_read = total;
+            return PRISM_STORAGE_ERR_IO;
+        }
+    }
+    *out_bytes_read = total;
+    return PRISM_STORAGE_OK;
+}
+
 static void* linux_io_worker_main(void* arg) {
     (void)arg;
     for (;;) {
@@ -541,7 +603,7 @@ static void* linux_io_worker_main(void* arg) {
             uint64_t chunk_bytes = 0u;
             uint8_t* dst = (uint8_t*)job->dst_ptr + job->bytes_done;
             uint64_t remain = job->byte_len - job->bytes_done;
-            rc = prism_io_pread_exact_cancellable(
+            rc = linux_pread_exact_cancellable(
                 fd, dst, remain, job->file_offset + job->bytes_done, job->cancel_entry, &chunk_bytes);
             total_read = job->bytes_done + chunk_bytes;
         }
@@ -727,7 +789,7 @@ static int uring_submit_one_or_fallback(PrismUringReqCtx* ctx) {
             pthread_mutex_unlock(&g_uring_sq_lock);
             PrismUringReqCtx* taken = uring_take_active_ctx(ctx->uring_user_data);
             if (taken != NULL) {
-                uring_complete_ctx(taken, taken->bytes_done, PRISM_STORAGE_ERR_IO);
+                uring_fallback_ctx(taken);
             }
             return -2;
         }
@@ -805,6 +867,9 @@ static void uring_reap_cqes(void) {
                 continue;
             }
             if (res == -EINVAL || res == -ENOSYS || res == -EOPNOTSUPP || res == -EPERM) {
+                if ((res == -EINVAL || res == -EOPNOTSUPP) && ctx->entry != NULL && ctx->entry->fd >= 0) {
+                    (void)linux_try_strip_o_direct(ctx->entry->fd);
+                }
                 uring_fallback_ctx(ctx);
                 continue;
             }
@@ -836,7 +901,7 @@ static int linux_open_direct(const char* path_utf8, uint64_t* out_file_handle) {
     *out_file_handle = 0;
 
     int fd = open(path_utf8, O_RDONLY | O_DIRECT);
-    if (fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
+    if (fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOSYS || errno == EPERM)) {
         fd = open(path_utf8, O_RDONLY);
         if (fd >= 0) {
             int fadv_rc = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
@@ -1075,7 +1140,7 @@ static int linux_submit_batch_read(const PrismDirectReadReq* reqs, uint32_t coun
         for (uint32_t k = first_unsubmitted; k < staged_count; ++k) {
             PrismUringReqCtx* unsub = uring_take_active_ctx(staged_ctxs[k]->uring_user_data);
             if (unsub != NULL) {
-                uring_complete_ctx(unsub, unsub->bytes_done, PRISM_STORAGE_ERR_IO);
+                uring_fallback_ctx(unsub);
             }
         }
         free(staged_ctxs);
@@ -1402,6 +1467,14 @@ static int linux_probe_storage_tier(const char* path_utf8, PrismStorageProbeInfo
     }
 
     uint64_t fs_magic = (uint64_t)sfs.f_type;
+    if (fs_magic == V9FS_MAGIC) {
+        out_info->is_network_mount = 1;
+        out_info->tier_kind = PRISM_STORAGE_TIER_NETWORK_SHARE;
+        out_info->supports_direct_io = 0;
+        out_info->est_seq_read_mbps = 150.0;
+        snprintf(out_info->fs_type, sizeof(out_info->fs_type), "9p");
+        return PRISM_STORAGE_OK;
+    }
     if (fs_magic == SMB2_MAGIC_NUMBER || fs_magic == CIFS_MAGIC_NUMBER ||
         fs_magic == SMB_SUPER_MAGIC || fs_magic == NFS_SUPER_MAGIC) {
         out_info->is_network_mount = 1;

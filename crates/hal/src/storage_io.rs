@@ -2338,7 +2338,10 @@ fn validate_aligned_read(file_offset: u64, dst: &[u8]) -> Result<(), HalError> {
 fn probe_network_uri_hint(path: &Path) -> Option<StorageProbeInfo> {
     let raw = path.to_string_lossy();
     let lower = raw.to_ascii_lowercase();
-    let is_unc = raw.starts_with("\\\\") && !raw.starts_with("\\\\?\\") && !raw.starts_with("\\\\.\\");
+    let is_unc = lower.starts_with("\\\\?\\unc\\")
+        || (raw.starts_with("\\\\")
+            && !raw.starts_with("\\\\?\\")
+            && !raw.starts_with("\\\\.\\"));
     let is_net_uri = lower.starts_with("smb://")
         || lower.starts_with("cifs://")
         || lower.starts_with("nfs://")

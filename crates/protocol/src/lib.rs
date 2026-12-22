@@ -282,6 +282,14 @@ pub struct HardwareConfig {
     pub l2_kv_pinned_gb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moe_pinned_gb: Option<u64>,
+    /// Optional hard VRAM budget override in MiB (also read from `PRISM_VRAM_BUDGET_MB`).
+    /// Caps safe VRAM budget for deterministic offload testing or multi-tenant isolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_budget_mb: Option<u64>,
+    /// Optional hard host pinned-RAM budget override in MiB for MoE expert staging
+    /// (also read from `PRISM_PINNED_RAM_BUDGET_MB`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_ram_budget_mb: Option<u64>,
     #[serde(default = "default_radix_l3_nvme_dir")]
     pub radix_l3_nvme_dir: String,
     #[serde(default = "default_radix_l3_max_gb")]
@@ -305,6 +313,8 @@ impl Default for HardwareConfig {
             radix_l2_pinned_gb: default_radix_l2_pinned_gb(),
             l2_kv_pinned_gb: None,
             moe_pinned_gb: None,
+            vram_budget_mb: None,
+            pinned_ram_budget_mb: None,
             radix_l3_nvme_dir: default_radix_l3_nvme_dir(),
             radix_l3_max_gb: default_radix_l3_max_gb(),
             prism_cache_dir: default_prism_cache_dir(),
@@ -341,6 +351,34 @@ impl HardwareConfig {
             (None, None) => self
                 .radix_l2_pinned_gb
                 .saturating_sub(self.radix_l2_pinned_gb / 4),
+        }
+    }
+
+    /// Returns an optional explicit VRAM budget override in bytes from `vram_budget_mb`.
+    #[must_use]
+    pub const fn effective_vram_budget_override_bytes(&self) -> Option<u64> {
+        match self.vram_budget_mb {
+            Some(mb) => Some(mb.saturating_mul(1024 * 1024)),
+            None => None,
+        }
+    }
+
+    /// Returns an optional explicit MoE host pinned-RAM budget override in bytes from `pinned_ram_budget_mb`.
+    #[must_use]
+    pub const fn effective_pinned_ram_budget_override_bytes(&self) -> Option<u64> {
+        match self.pinned_ram_budget_mb {
+            Some(mb) => Some(mb.saturating_mul(1024 * 1024)),
+            None => None,
+        }
+    }
+
+    /// Returns the effective host pinned RAM budget in bytes reserved for MoE expert staging,
+    /// honoring byte-exact `pinned_ram_budget_mb` overrides first.
+    #[must_use]
+    pub const fn effective_moe_pinned_bytes(&self) -> u64 {
+        match self.effective_pinned_ram_budget_override_bytes() {
+            Some(bytes) => bytes,
+            None => self.effective_moe_pinned_gb().saturating_mul(1024 * 1024 * 1024),
         }
     }
 }

@@ -12,7 +12,7 @@ use prism_protocol::{AccelBackend, HardwareConfig, KvCacheDtype, ModelSpec, Quan
 pub use prism_protocol::PlacementTier;
 
 use crate::error::InferError;
-use crate::placement::arbitrator::{GlobalMemoryArbitrator, HostMemorySnapshot};
+use crate::placement::arbitrator::{GlobalMemoryArbitrator, HostMemorySnapshot, is_wsl2_runtime};
 use crate::placement::config::ModelArchConfig;
 
 const BYTES_PER_MIB: u64 = 1024 * 1024;
@@ -51,7 +51,9 @@ impl VramSafetyProfile {
         if device.backend == AccelBackend::Metal || device.is_unified_memory {
             return Self::AppleUma;
         }
-        if device.backend == AccelBackend::Cuda && cfg!(target_os = "windows") {
+        if device.backend == AccelBackend::Cuda
+            && (cfg!(target_os = "windows") || is_wsl2_runtime())
+        {
             return Self::WindowsWddm;
         }
         Self::ComputeHeadless
@@ -494,10 +496,15 @@ pub fn compute_safe_vram_budget(
         (device.available_memory_bytes as f64 * profile_ratio) as u64
     };
 
-    if explicit_cap_bytes > 0 {
+    let bounded = if explicit_cap_bytes > 0 {
         base_budget.min(explicit_cap_bytes)
     } else {
         base_budget
+    };
+    if let Some(override_bytes) = hw.effective_vram_budget_override_bytes() {
+        bounded.min(override_bytes)
+    } else {
+        bounded
     }
 }
 
@@ -975,7 +982,7 @@ pub fn solve_placement_with_env(
         split_backbone_and_expert_bytes(arch, weight_bytes, effective_bpp);
     let active_bytes = active_bytes_per_token(arch, backbone_bytes, routed_expert_bytes);
 
-    let configured_moe_pinned_bytes = hw.effective_moe_pinned_gb().saturating_mul(BYTES_PER_GIB);
+    let configured_moe_pinned_bytes = hw.effective_moe_pinned_bytes();
     let os_capped_moe_bytes = if host_memory.total_ram_bytes > 0 {
         GlobalMemoryArbitrator::compute_pinned_ceiling_bytes(
             configured_moe_pinned_bytes,
@@ -1303,7 +1310,11 @@ fn resolve_storage_tier_for_placement(
     }
     let raw_path = spec.path.trim();
     let lower = raw_path.to_ascii_lowercase();
-    if raw_path.starts_with("\\\\")
+    let is_unc_network = lower.starts_with("\\\\?\\unc\\")
+        || (raw_path.starts_with("\\\\")
+            && !raw_path.starts_with("\\\\?\\")
+            && !raw_path.starts_with("\\\\.\\"));
+    if is_unc_network
         || lower.starts_with("smb://")
         || lower.starts_with("cifs://")
         || lower.starts_with("nfs://")
@@ -1317,8 +1328,7 @@ fn resolve_storage_tier_for_placement(
             && Path::new(l3_dir).exists()
             && let Ok(probe) = AsyncStorageEngine::probe_path_tier(Path::new(l3_dir))
         {
-            let verified = probe.tier_kind != StorageTierKind::Unknown;
-            return (probe.tier_kind, verified);
+            return (probe.tier_kind, true);
         }
         return (StorageTierKind::Unknown, false);
     }
@@ -1332,11 +1342,8 @@ fn resolve_storage_tier_for_placement(
         return (StorageTierKind::Unknown, false);
     }
     match AsyncStorageEngine::probe_path_tier(candidate) {
-        Ok(probe) => {
-            let verified = probe.tier_kind != StorageTierKind::Unknown;
-            (probe.tier_kind, verified)
-        }
-        Err(_) => (StorageTierKind::Unknown, false),
+        Ok(probe) => (probe.tier_kind, true),
+        Err(_) => (StorageTierKind::Unknown, true),
     }
 }
 
@@ -1788,6 +1795,29 @@ mod tests {
                 assert_eq!(layout.scale_bytes_per_head, exp_scale);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn real_existing_path_always_marks_storage_verified_and_synthetic_path_stays_unverified()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_, mut spec, _) = make_110b_moe()?;
+        let hw = HardwareConfig::default();
+
+        // Synthetic non-existent path stays unverified (`AllowedUnprobedSynthetic` allowed).
+        spec.path = "/nonexistent-prism-synthetic-root/model.gguf".to_owned();
+        let (syn_tier, syn_verified) =
+            super::resolve_storage_tier_for_placement(&spec, &hw, None);
+        assert_eq!(syn_tier, StorageTierKind::Unknown);
+        assert!(!syn_verified);
+
+        // Real existing path always returns `verified = true` so even Unknown tiers cannot bypass guardrails.
+        let tmp = tempfile::tempdir()?;
+        let real_file = tmp.path().join("model.gguf");
+        std::fs::write(&real_file, b"stub")?;
+        spec.path = real_file.to_string_lossy().into_owned();
+        let (_, real_verified) = super::resolve_storage_tier_for_placement(&spec, &hw, None);
+        assert!(real_verified);
         Ok(())
     }
 }

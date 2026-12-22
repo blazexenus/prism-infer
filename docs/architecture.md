@@ -60,9 +60,9 @@ flowchart TB
 
 `crates/hal` 对外暴露统一的 ABI `210` 执行接口，按平台分发至内建后端或动态插件（编译与加载方法见 [HAL 动态插件指南](guides/hal-plugins.md)）：
 
-- **Apple Silicon（Metal）**：内建 Metal 4 后端并在 M1–M4 上自动回退 Metal 3，覆盖 GGUF、Safetensors、FP8/NVFP4、MoE、GDN、Gemma 4、批量投机验证以及多槽位 GPU KV 前缀池。
-- **NVIDIA CUDA**：通过动态插件（`cuda13` / `cuda12`）按宿主驱动自动选择，覆盖 `sm_75` 到 `sm_120`，支持 CUDA Graph、FlashDecoding 与 `int8` / `fp16` / `fp8` KV 缓存。
-- **Vulkan（实验性）**：动态插件，无需安装 Vulkan SDK；当前面向稠密全注意力模型，MoE / GDN / PLE 会回退到 CPU。
+- **Apple Silicon（Metal）**：内建 Metal 4 后端并在 M1–M4 上自动回退 Metal 3，覆盖 GGUF、Safetensors、FP8/NVFP4、MoE（含 Over-Memory Tiered MoE 异步前瞻预取）、GDN、Gemma 4、Qwen4、批量投机验证、Phase 2 Continuous Varlen Batching（最高 64 并发序列、CoW PagedKV、Tiled FA2/Split-K）以及 Resident GPU Bidirectional Encoder。
+- **NVIDIA CUDA**：通过动态插件（`cuda13` / `cuda12`）按宿主驱动自动选择，默认覆盖 `sm_75` 到 `sm_120a`（含 `compute_120` PTX），支持 CUDA Graph、FlashDecoding / Tiled FA2/Split-K、Phase 2 Continuous Varlen Batching（最高 64 并发序列、CoW PagedKV）、Resident GPU Bidirectional Encoder、Over-Memory Tiered MoE 异步前瞻预取与 `int8` / `fp16` / `fp8` KV 缓存。
+- **Vulkan（实用化裁剪版）**：动态插件，无需安装 Vulkan SDK；当前面向稠密全注意力模型，MoE / GDN / PLE / QSA 会回退到 CPU。
 - **CPU**：内建向量化后端，运行时按本机指令集自动分派（`AVX-512 VNNI`、`AVX2`、`ARM64 NEON`）。
 
-> **v0.2+ 边界**：ROCm / Ascend / NPU 插件、多卡张量并行、`subprocess_shm` 子进程工作器、Vulkan MoE/GDN/PLE 与多序列 `B > 1` 并发 GPU 解码批处理仍在后续规划中。
+> **v0.2+ 边界**：ROCm / Ascend / NPU 插件、多卡张量并行、`subprocess_shm` 子进程工作器与 Vulkan MoE/GDN/PLE 仍在后续规划中。

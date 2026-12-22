@@ -48,6 +48,18 @@ pub const DEFAULT_GROUP_SIZE: usize = 64;
 
 const HEADER_BYTES: usize = 64;
 const DESCRIPTOR_BYTES: usize = 128;
+/// Maximum tensor rank supported in `.prism` 128-byte descriptors:
+/// dims `0..4` live at bytes `24..56`, extended dims `4..7` reuse reserved bytes `104..128`.
+pub const MAX_PRISM_TENSOR_RANK: usize = 7;
+
+#[inline]
+const fn descriptor_dim_offset(dim_idx: usize) -> usize {
+    if dim_idx < 4 {
+        24 + dim_idx * 8
+    } else {
+        104 + (dim_idx - 4) * 8
+    }
+}
 const MAX_META_JSON_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_NAMES_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -596,6 +608,16 @@ fn pack_model_dir_to_prism_inner(
         )));
     }
     let total_tensors = tensor_names.len();
+    for name in &tensor_names {
+        if let Some(tmeta) = store.meta(name)
+            && (tmeta.shape.is_empty() || tmeta.shape.len() > MAX_PRISM_TENSOR_RANK)
+        {
+            return Err(InferError::InvalidArtifact(format!(
+                ".prism supports tensor rank 1..={MAX_PRISM_TENSOR_RANK}, got {:?} for '{name}'",
+                tmeta.shape
+            )));
+        }
+    }
     let total_bytes: u64 = tensor_names
         .iter()
         .filter_map(|name| store.meta(name))
@@ -917,14 +939,14 @@ impl PrismReader {
             }
             let encoding = PrismTensorEncoding::from_code(read_u32_le(rec, 16))?;
             let rank = read_u32_le(rec, 20) as usize;
-            if rank == 0 || rank > 4 {
+            if rank == 0 || rank > MAX_PRISM_TENSOR_RANK {
                 return Err(InferError::InvalidArtifact(format!(
                     ".prism tensor '{name}' invalid rank {rank}"
                 )));
             }
             let mut shape = Vec::with_capacity(rank);
             for d in 0..rank {
-                let dim_u64 = read_u64_le(rec, 24 + d * 8);
+                let dim_u64 = read_u64_le(rec, descriptor_dim_offset(d));
                 let dim = usize::try_from(dim_u64).map_err(|_| {
                     InferError::InvalidArtifact(format!(".prism dim overflow on '{name}'"))
                 })?;
@@ -1862,9 +1884,9 @@ impl StreamingPrismWriter {
     }
 
     fn record_descriptor(&mut self, spec: DescriptorSpec<'_>) -> Result<(), InferError> {
-        if spec.shape.is_empty() || spec.shape.len() > 4 {
+        if spec.shape.is_empty() || spec.shape.len() > MAX_PRISM_TENSOR_RANK {
             return Err(InferError::InvalidArtifact(format!(
-                ".prism supports tensor rank 1..=4, got {:?}",
+                ".prism supports tensor rank 1..={MAX_PRISM_TENSOR_RANK}, got {:?}",
                 spec.shape
             )));
         }
@@ -1876,7 +1898,7 @@ impl StreamingPrismWriter {
         rec[16..20].copy_from_slice(&spec.encoding.to_code().to_le_bytes());
         rec[20..24].copy_from_slice(&(spec.shape.len() as u32).to_le_bytes());
         for (d, &dim) in spec.shape.iter().enumerate() {
-            let off = 24 + d * 8;
+            let off = descriptor_dim_offset(d);
             rec[off..off + 8].copy_from_slice(&(dim as u64).to_le_bytes());
         }
         rec[56..60].copy_from_slice(&(spec.group_size as u32).to_le_bytes());
@@ -1994,6 +2016,14 @@ fn should_quantize_2d_linear(name: &str, shape: &[usize], quant: QuantizationMod
         || lower.contains("conv")
         || lower.contains("a_log")
         || lower.contains("ple_embed")
+        || lower.contains(".ple.")
+        || lower.starts_with("ple.")
+        || lower.contains("hyper_connection")
+        || lower.contains("index_qk_proj")
+        || lower.starts_with("visual.")
+        || lower.contains(".visual.")
+        || lower.contains("vision_tower")
+        || lower.contains("audio_tower")
         || lower.contains("ngram")
     {
         return false;

@@ -46,7 +46,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::InferError;
 use crate::frontend::StructuredGrammarPlan;
-use crate::loader::gguf::GgufStore;
+use crate::loader::gguf::{GgmlRawView, GgufStore};
 use crate::placement::config::ModelArchConfig;
 use crate::placement::solver::{
     PlacementDecision, resolve_kv_layout_for_dtype, solve_placement,
@@ -65,10 +65,14 @@ use self::frontier_wiring::{
     FrontierRuntimeState, reconcile_frontier_placement_backend, uses_frontier_cpu_path_for_backend,
 };
 use self::generation::async_decode::MetalWave4Runtime;
+use self::generation::batch_decode::BatchDecodeCoordinator;
 use self::generation::interleave::MetalExecutionCoordinator;
+use self::generation::metal_retrieval::{
+    EmbedBatchCoordinator, RerankBatchCoordinator,
+};
 use self::grammar::build_tok_env;
 use self::loader::{LoadModelPartsInput, load_model_parts};
-use self::metal_bridge::{MetalGraphBuildInputs, try_build_metal_graph};
+use self::metal_bridge::{BuiltMetalGraph, MetalGraphBuildInputs, try_build_metal_graph};
 use self::qwen4::Qwen4ModelState;
 use self::types::{
     CausalLayer, Gemma4PleModel, LayerAttention, MlpBlock, ModelInitParts, NvmeExpertPager,
@@ -81,7 +85,14 @@ pub use self::generation::async_decode::{
     SwappedMetalSlotMeta, evict_metal_slot_to_l2_l3, restore_metal_slot_from_l2_l3,
     run_metal_async_decode_step,
 };
+pub use self::generation::batch_decode::{BatchedDecodeStats, OwnedSampleParams};
 pub use self::generation::interleave::{BatchRuntimeStats, StepPriority};
+pub use self::generation::metal_retrieval::{EmbedBatchStats, RerankBatchStats};
+pub use self::generation::varlen_batch::{
+    VarlenBatchBackend, VarlenBatchCoordinator, VarlenBatchStats, VarlenStepOutcome,
+    VarlenStepTicket, VarlenTicketKind,
+};
+pub use self::metal_bridge::Phase2RuntimeStatus;
 pub use self::qwen4::{
     MtpDraftShadow, QsaIndexerShadow, QsaIndexerState, Qwen4MtpHead, Qwen4PleShadow,
     Qwen4PleState, Qwen4QsaIndexer,
@@ -165,17 +176,25 @@ pub struct CausalLmModel {
     pub gen_defaults: GenerationConfigDefaults,
     device: HalDevice,
     embed_tokens: Vec<f32>,
+    /// Zero-copy GGUF embedding row view retained only when `embed_tokens` was skipped on CPU
+    /// and multimodal MRoPE needs occasional single-row lookups (`token_scaled_embed`).
+    embed_ggml_row_source: Option<GgmlRawView>,
     embed_resident: Option<HalResidentBuffer>,
     layers: Vec<CausalLayer>,
     gdn_layer_count: usize,
+    has_qsa_layers: bool,
     final_norm: Vec<f32>,
     lm_head: Option<LinearLayer>,
+    /// Pre-extracted `(yes_id, no_id, yes_row, no_row)` rows (~8–24 KB) retained for tied-embedding
+    /// reranker scoring after the full multi-GiB CPU `embed_tokens` table is freed post-GPU-upload.
+    rerank_yes_no_tied: Option<(usize, usize, Vec<f32>, Vec<f32>)>,
     gemma4_ple: Option<Gemma4PleModel>,
     qwen4: Option<Qwen4ModelState>,
     frontier: FrontierRuntimeState,
     pub(super) multimodal: MultimodalRegistry,
     nvme_pager: Option<Arc<NvmeExpertPager>>,
     metal_graph: Option<MetalCausalGraph>,
+    phase2_status: Phase2RuntimeStatus,
     max_context_len: usize,
     pub(super) gemm_crossover: usize,
     pub(super) prefill_us_per_tok: f64,
@@ -191,6 +210,14 @@ pub struct CausalLmModel {
     metal_wave4: Mutex<MetalWave4Runtime>,
     /// Multi-slot lease, step-level priority arbitration, and live continuous batch planner coordinator.
     step_coordinator: MetalExecutionCoordinator,
+    /// Leader-Follower batched decode rendezvous for multi-slot `forward_batch_tokens`.
+    batch_decode: BatchDecodeCoordinator,
+    /// Unified token-budget mixed Prefill + Decode coordinator for Phase 2 `forward_varlen_batch`.
+    varlen_batch: VarlenBatchCoordinator,
+    /// Leader-Follower concurrent embedding micro-batcher for `prefill_last_hidden_batch`.
+    embed_batch: EmbedBatchCoordinator,
+    /// Leader-Follower concurrent rerank micro-batcher (`prefill_last_hidden_batch` / shared prefix).
+    rerank_batch: RerankBatchCoordinator,
     tok_env: TokEnv,
     grammar_factory: OnceLock<Result<Arc<ParserFactory>, String>>,
     step_boundary_yield_hook: OnceLock<StepBoundaryYieldHook>,
@@ -449,9 +476,33 @@ impl CausalLmModel {
     pub fn effective_batch_slots(&self) -> usize {
         const DEFAULT_CPU_BATCH_SLOTS: usize = 8;
         match &self.metal_graph {
-            Some(graph) => (graph.kv_slot_count() as usize).max(1),
+            Some(graph) => {
+                if self.phase2_status.paged_kv_enabled && self.phase2_status.max_paged_seqs > 0 {
+                    (self.phase2_status.max_paged_seqs as usize).max(1)
+                } else {
+                    (graph.kv_slot_count() as usize).max(1)
+                }
+            }
             None => self.max_in_flight_requests().clamp(1, DEFAULT_CPU_BATCH_SLOTS),
         }
+    }
+
+    /// Returns reported Phase 2 Paged KV, Varlen batching, and Weight Repack status.
+    #[must_use]
+    pub const fn phase2_status(&self) -> Phase2RuntimeStatus {
+        self.phase2_status
+    }
+
+    /// Returns cumulative mixed prefill+decode varlen batch coordinator counters.
+    #[must_use]
+    pub fn varlen_batch_stats(&self) -> VarlenBatchStats {
+        self.varlen_batch.stats()
+    }
+
+    /// Returns live `GranulePagedKvAllocator` stats from the Metal execution coordinator.
+    #[must_use]
+    pub fn paged_kv_stats(&self) -> Option<crate::scheduler::kv_pool::PagedKvStats> {
+        self.step_coordinator.paged_kv_stats()
     }
 
     /// Creates a `B >= 1` continuous batch planner configured from this model's slot count and prefill profile.
@@ -475,6 +526,33 @@ impl CausalLmModel {
     #[must_use]
     pub fn batch_runtime_stats(&self) -> BatchRuntimeStats {
         self.step_coordinator.snapshot_stats()
+    }
+
+    /// Returns cumulative multi-slot batched decode execution counters
+    /// (aggregating both legacy `forward_batch_tokens` and Phase 2 `forward_varlen_batch`).
+    #[must_use]
+    pub fn batched_decode_stats(&self) -> BatchedDecodeStats {
+        let mut stats = self.batch_decode.stats();
+        let varlen = self.varlen_batch.stats();
+        if varlen.decode_tokens_total > 0 {
+            stats.batched_steps_total = stats
+                .batched_steps_total
+                .saturating_add(varlen.varlen_steps_total);
+            stats.batched_tokens_total = stats
+                .batched_tokens_total
+                .saturating_add(varlen.decode_tokens_total);
+        }
+        stats
+    }
+
+    /// Returns cumulative concurrent embedding micro-batch execution counters.
+    #[must_use]
+    pub fn embed_batch_stats(&self) -> EmbedBatchStats {
+        self.embed_batch.stats()
+    }
+
+    pub fn rerank_batch_stats(&self) -> RerankBatchStats {
+        self.rerank_batch.stats()
     }
 
     /// Synchronizes the read-mostly shadow prefix snapshot from the locked GPU prefix pool.
@@ -537,7 +615,15 @@ impl CausalLmModel {
     pub(super) fn token_scaled_embed(&self, token_id: u32, out: &mut [f32]) {
         let h = self.arch.hidden_size;
         let tid = (token_id as usize).min(self.arch.vocab_size.saturating_sub(1));
-        out[..h].copy_from_slice(&self.embed_tokens[tid * h..(tid + 1) * h]);
+        if (tid + 1).saturating_mul(h) <= self.embed_tokens.len() {
+            out[..h].copy_from_slice(&self.embed_tokens[tid * h..(tid + 1) * h]);
+        } else if let Some(view) = self.embed_ggml_row_source.as_ref()
+            && dequantize_ggml_view_row_into(view, tid, &mut out[..h])
+        {
+            // Dequantized single row directly into `out[..h]`.
+        } else {
+            out[..h].fill(0.0);
+        }
         let scale = self.arch.embed_scale();
         if (scale - 1.0).abs() > 1e-6 {
             for v in &mut out[..h] {
@@ -562,12 +648,6 @@ impl CausalLmModel {
         } = ctx;
         let draft_limit = Self::parse_draft_limit(&spec.mtp_steps)?;
         let weight_fingerprint = compute_weight_fingerprint(&parts, spec, prism_fp, model_dir, prism_path);
-        let embed_resident =
-            if parts.lm_head.is_none() && parts.embed_tokens.len() >= 8 * 1024 * 1024 {
-                device.register_f32_buffer(&parts.embed_tokens)
-            } else {
-                None
-            };
 
         let max_context_len = resolve_effective_max_context(
             device,
@@ -617,13 +697,20 @@ impl CausalLmModel {
                 &parts.frontier,
                 device.backend(),
             );
-        let metal_graph = if skip_metal_graph {
+        let built_graph: Option<BuiltMetalGraph> = if skip_metal_graph {
+            tracing::warn!(
+                model_id = %parts.model_id,
+                backend = ?device.backend(),
+                has_nvme_paged_layers,
+                "skip_metal_graph triggered before try_build_metal_graph; falling back to CPU"
+            );
             None
         } else {
             try_build_metal_graph(MetalGraphBuildInputs {
                 device,
                 arch: &parts.arch,
                 embed_tokens: &parts.embed_tokens,
+                embed_ggml_view: parts.embed_ggml_view.as_ref(),
                 final_norm: &parts.final_norm,
                 lm_head: parts.lm_head.as_ref(),
                 gemma4_ple: parts.gemma4_ple.as_ref(),
@@ -635,11 +722,97 @@ impl CausalLmModel {
                 max_seq_len: max_context_len,
             })
         };
-        // Release duplicate CPU layer weights once MetalCausalGraph owns resident GPU buffers
-        // (prevents 2x UMA memory pressure / swap on 27B-35B W8 models).
+        let (metal_graph, phase2_status) = match built_graph {
+            Some(BuiltMetalGraph { graph, phase2 }) => (Some(graph), phase2),
+            None => (None, Phase2RuntimeStatus::default()),
+        };
+        if metal_graph.is_none()
+            && parts.embed_tokens.is_empty()
+            && let Some(view) = parts.embed_ggml_view.as_ref()
+        {
+            parts.embed_tokens = dequantize_ggml_view_to_f32(view)?;
+        }
+        if metal_graph.is_none() {
+            for layer in &mut parts.layers {
+                layer.for_each_linear_mut(|lin| lin.register_resident_if_eligible(device));
+            }
+            if let Some(head) = parts.lm_head.as_mut() {
+                head.register_resident_if_eligible(device);
+            }
+            if let Some(ple) = parts.gemma4_ple.as_mut() {
+                ple.per_layer_model_projection
+                    .register_resident_if_eligible(device);
+            }
+        }
+        let has_qsa_layers = parts
+            .layers
+            .iter()
+            .any(|l| matches!(&l.attn, LayerAttention::FullAttn(a) if a.qsa_indexer.is_some()));
+        // Release duplicate CPU weights once MetalCausalGraph owns resident GPU buffers
+        // (eliminates 2x UMA/host memory pressure on 27B–122B models and unmaps GGUF shards).
+        let keep_cpu_embed = parts.multimodal.has_any()
+            || parts.qwen4.as_ref().is_some_and(|q| q.mtp_head.is_some())
+            || parts.frontier.dspark_drafter.is_some();
+        let mut rerank_yes_no_tied = None;
+        let mut embed_ggml_row_source = None;
         if metal_graph.is_some() {
             parts.layers.clear();
+            if let Some(head) = parts.lm_head.as_mut() {
+                head.release_resident();
+            }
+            if parts.lm_head.is_none() && (!keep_cpu_embed || parts.embed_tokens.is_empty()) {
+                let h = parts.arch.hidden_size;
+                let vocab = parts.arch.vocab_size;
+                let lookup_id = |word: &str| -> Option<usize> {
+                    parts
+                        .tokenizer
+                        .token_id(word)
+                        .or_else(|| parts.tokenizer.encode(word, false).first().copied())
+                        .map(|id| id as usize)
+                        .filter(|&id| id < vocab)
+                };
+                if let (Some(yes_id), Some(no_id)) = (lookup_id("yes"), lookup_id("no")) {
+                    if (yes_id + 1).saturating_mul(h) <= parts.embed_tokens.len()
+                        && (no_id + 1).saturating_mul(h) <= parts.embed_tokens.len()
+                    {
+                        rerank_yes_no_tied = Some((
+                            yes_id,
+                            no_id,
+                            parts.embed_tokens[yes_id * h..(yes_id + 1) * h].to_vec(),
+                            parts.embed_tokens[no_id * h..(no_id + 1) * h].to_vec(),
+                        ));
+                    } else if let Some(view) = parts.embed_ggml_view.as_ref()
+                        && let (Some(yes_row), Some(no_row)) = (
+                            dequantize_ggml_view_row(view, yes_id),
+                            dequantize_ggml_view_row(view, no_id),
+                        )
+                    {
+                        rerank_yes_no_tied = Some((yes_id, no_id, yes_row, no_row));
+                    }
+                }
+            }
+            if keep_cpu_embed && parts.embed_tokens.is_empty() && parts.multimodal.has_any() {
+                embed_ggml_row_source = parts.embed_ggml_view.take();
+            }
+            if !keep_cpu_embed {
+                parts.embed_tokens.clear();
+                parts.embed_tokens.shrink_to_fit();
+                if parts.nvme_pager.is_some() {
+                    // Drops GgmlRawView's Arc<ReadOnlyMmap> so large GGUF shards unmap cleanly.
+                    parts.lm_head = None;
+                }
+            }
         }
+        // Drop temporary zero-copy GGUF embedding view so it never stays resident unnecessarily.
+        parts.embed_ggml_view = None;
+        let embed_resident = if metal_graph.is_none()
+            && parts.lm_head.is_none()
+            && parts.embed_tokens.len() >= 8 * 1024 * 1024
+        {
+            device.register_f32_buffer(&parts.embed_tokens)
+        } else {
+            None
+        };
         let actual_backend = if metal_graph.is_some() {
             device.backend()
         } else {
@@ -659,6 +832,17 @@ impl CausalLmModel {
             .map_or(1, |g| g.kv_slot_count() as usize);
 
         let prefix_slot_count = kv_slots.max(1);
+        let num_layers = parts.arch.num_hidden_layers.max(1);
+        let kv_dim = parts
+            .arch
+            .num_key_value_heads
+            .saturating_mul(parts.arch.head_dim)
+            .max(1);
+        let coord_max_seqs = if phase2_status.paged_kv_enabled && phase2_status.max_paged_seqs > 0 {
+            phase2_status.max_paged_seqs as usize
+        } else {
+            prefix_slot_count
+        };
 
         Ok(Self {
             model_id: parts.model_id,
@@ -667,17 +851,21 @@ impl CausalLmModel {
             gen_defaults,
             device: device.clone(),
             embed_tokens: parts.embed_tokens,
+            embed_ggml_row_source,
             embed_resident,
             layers: parts.layers,
             gdn_layer_count: parts.gdn_layer_count,
+            has_qsa_layers,
             final_norm: parts.final_norm,
             lm_head: parts.lm_head,
+            rerank_yes_no_tied,
             gemma4_ple: parts.gemma4_ple,
             qwen4: parts.qwen4,
             frontier: parts.frontier,
             multimodal: parts.multimodal,
             nvme_pager: parts.nvme_pager,
             metal_graph,
+            phase2_status,
             max_context_len,
             gemm_crossover,
             prefill_us_per_tok,
@@ -688,7 +876,19 @@ impl CausalLmModel {
             metal_kv_prefix: Mutex::new(GpuKvPrefixPool::new(prefix_slot_count)),
             metal_prefix_snapshot: RwLock::new(vec![None; prefix_slot_count]),
             metal_wave4: Mutex::new(MetalWave4Runtime::new()),
-            step_coordinator: MetalExecutionCoordinator::new(prefix_slot_count),
+            step_coordinator: MetalExecutionCoordinator::new_with_paged_kv(
+                coord_max_seqs,
+                num_layers,
+                kv_dim,
+                phase2_status.paged_kv_enabled,
+                phase2_status.paged_kv_num_blocks as usize,
+            ),
+            batch_decode: BatchDecodeCoordinator::new(),
+            varlen_batch: VarlenBatchCoordinator::new(
+                phase2_status.paged_kv_enabled && phase2_status.varlen_batch_supported,
+            ),
+            embed_batch: EmbedBatchCoordinator::new(),
+            rerank_batch: RerankBatchCoordinator::new(),
             tok_env: parts.tok_env,
             grammar_factory: OnceLock::new(),
             step_boundary_yield_hook: OnceLock::new(),
@@ -887,17 +1087,102 @@ impl CausalLmModel {
         let mut emb = if let Some(graph) = &self.metal_graph
             && ids.len() <= graph.max_seq_len()
         {
-            let h = self.arch.hidden_size;
-            self.run_metal_oneshot_slot(graph, "__embed__", &ids, no_disk_cache, |g| {
-                let mut hidden = vec![0.0f32; h];
-                g.prefill_last_hidden(&ids, 0, &mut hidden)?;
-                Ok(hidden)
-            })?
+            if self.gdn_layer_count == 0
+                && self.gemma4_ple.is_none()
+                && self.qwen4.is_none()
+            {
+                self.embed_metal_microbatched(graph, &ids, no_disk_cache)?
+            } else {
+                let h = self.arch.hidden_size;
+                self.run_metal_oneshot_slot(graph, "__embed__", &ids, no_disk_cache, |g| {
+                    let mut hidden = vec![0.0f32; h];
+                    g.prefill_last_hidden(&ids, 0, &mut hidden)?;
+                    Ok(hidden)
+                })?
+            }
         } else {
             self.forward_last_hidden(&ids)?
         };
         l2_normalize_slice(&mut emb);
         Ok((emb, ids.len()))
+    }
+
+    /// Computes normalized last-token embeddings for a batch of texts, packing GPU-eligible
+    /// sequences into chunked `prefill_last_hidden_batch` passes (up to 64 sequences/chunk).
+    pub fn embed_batch_last_hidden(
+        &self,
+        texts: &[String],
+    ) -> Result<Vec<(Vec<f32>, usize)>, InferError> {
+        self.embed_batch_last_hidden_with_policy(texts, false)
+    }
+
+    pub fn embed_batch_last_hidden_with_policy(
+        &self,
+        texts: &[String],
+        no_disk_cache: bool,
+    ) -> Result<Vec<(Vec<f32>, usize)>, InferError> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if texts.len() == 1 {
+            return self
+                .embed_last_token_with_policy(&texts[0], no_disk_cache)
+                .map(|res| vec![res]);
+        }
+        let max_ctx = self.effective_max_context_len();
+        let bos = self.arch.bos_token_id.unwrap_or(0);
+        let mut tokenized = Vec::with_capacity(texts.len());
+        for text in texts {
+            HfTokenizer::validate_input_len(text)?;
+            let mut ids = self.tokenizer.encode(text, false);
+            if ids.is_empty() {
+                ids.push(bos);
+            }
+            if ids.len() > max_ctx {
+                return Err(InferError::ContextLengthExceeded {
+                    prompt_tokens: ids.len(),
+                    max_model_len: max_ctx,
+                });
+            }
+            tokenized.push(ids);
+        }
+
+        if let Some(graph) = &self.metal_graph
+            && self.gdn_layer_count == 0
+            && self.gemma4_ple.is_none()
+            && self.qwen4.is_none()
+            && tokenized.iter().all(|ids| ids.len() <= graph.max_seq_len())
+        {
+            let hiddens = self.embed_metal_batch_chunked(graph, &tokenized, no_disk_cache)?;
+            let out = hiddens
+                .into_iter()
+                .zip(tokenized.iter())
+                .map(|(mut emb, ids)| {
+                    l2_normalize_slice(&mut emb);
+                    (emb, ids.len())
+                })
+                .collect();
+            return Ok(out);
+        }
+
+        let mut out = Vec::with_capacity(tokenized.len());
+        for ids in tokenized {
+            let mut emb = if let Some(graph) = &self.metal_graph
+                && ids.len() <= graph.max_seq_len()
+            {
+                let h = self.arch.hidden_size;
+                self.run_metal_oneshot_slot(graph, "__embed__", &ids, no_disk_cache, |g| {
+                    let mut hidden = vec![0.0f32; h];
+                    g.prefill_last_hidden(&ids, 0, &mut hidden)?;
+                    Ok(hidden)
+                })?
+            } else {
+                self.forward_last_hidden(&ids)?
+            };
+            l2_normalize_slice(&mut emb);
+            out.push((emb, ids.len()));
+        }
+        Ok(out)
     }
 
     /// Computes relevance probability in `[0, 1]` for `(query, document)` using
@@ -951,7 +1236,8 @@ impl CausalLmModel {
 
         if let Some(graph) = &self.metal_graph
             && self.gdn_layer_count == 0
-            && self.lm_head.is_none()
+            && self.gemma4_ple.is_none()
+            && self.qwen4.is_none()
             && !has_swa
         {
             let prefix = format!(
@@ -980,18 +1266,53 @@ impl CausalLmModel {
                         });
                     }
                 }
-                return self.rerank_batch_metal_shared_prefix(
-                    self::generation::metal_retrieval::MetalRerankBatchArgs {
-                        graph,
+                // Multi-document requests (`encoded_docs.len() > 1`) already share the long
+                // system+instruct+query prefix KV inside a single `prefill_rerank_batch` pass;
+                // flattening them across concurrent requests duplicates the shared prefix per
+                // document and hurts throughput. Reserve cross-request coalescing for single-doc
+                // concurrent requests where no intra-request prefix reuse is sacrificed.
+                let _rerank_guard = self.rerank_batch.enter();
+                if self.rerank_batch.in_flight() <= 1
+                    || encoded_docs.len() > 1
+                    || total_prompt_tokens > max_allowed
+                {
+                    return self.rerank_batch_metal_shared_prefix(
+                        self::generation::metal_retrieval::MetalRerankBatchArgs {
+                            graph,
+                            prefix_ids,
+                            encoded_docs: &encoded_docs,
+                            total_prompt_tokens,
+                            max_allowed,
+                            no_disk_cache,
+                            yes_id,
+                            no_id,
+                        },
+                    );
+                }
+                let full_prompts: Vec<Vec<u32>> = encoded_docs
+                    .iter()
+                    .map(|doc_ids| {
+                        let mut full = Vec::with_capacity(prefix_ids.len() + doc_ids.len());
+                        full.extend_from_slice(&prefix_ids);
+                        full.extend_from_slice(doc_ids);
+                        full
+                    })
+                    .collect();
+                let scores = self.rerank_batch.submit_and_wait(
+                    self,
+                    graph,
+                    self::generation::metal_retrieval::RerankBatchSubmitArgs {
                         prefix_ids,
-                        encoded_docs: &encoded_docs,
+                        encoded_docs,
+                        full_prompts,
                         total_prompt_tokens,
                         max_allowed,
                         no_disk_cache,
                         yes_id,
                         no_id,
                     },
-                );
+                )?;
+                return Ok((scores, total_prompt_tokens));
             }
         }
 
@@ -1014,20 +1335,19 @@ impl CausalLmModel {
             if let Some(graph) = &self.metal_graph
                 && ids.len() <= graph.max_seq_len()
             {
-                if self.lm_head.is_none() {
-                    let h = self.arch.hidden_size;
-                    let hidden = self.run_metal_oneshot_slot(
-                        graph,
-                        "__rerank_fb__",
-                        &ids,
-                        no_disk_cache,
-                        |g| {
-                            let mut buf = vec![0.0f32; h];
-                            g.prefill_last_hidden(&ids, 0, &mut buf)?;
-                            Ok(buf)
-                        },
-                    )?;
-                    scores.push(self.score_yes_no_tied_hidden(&hidden, yes_id, no_id));
+                let h = self.arch.hidden_size;
+                if let Ok(hidden) = self.run_metal_oneshot_slot(
+                    graph,
+                    "__rerank_fb__",
+                    &ids,
+                    no_disk_cache,
+                    |g| {
+                        let mut buf = vec![0.0f32; h];
+                        g.prefill_last_hidden(&ids, 0, &mut buf)?;
+                        Ok(buf)
+                    },
+                ) {
+                    scores.push(self.score_yes_no_hidden(&hidden, yes_id, no_id)?);
                     continue;
                 }
                 self.run_metal_oneshot_slot(graph, "__rerank_fb__", &ids, no_disk_cache, |g| {
@@ -1036,34 +1356,61 @@ impl CausalLmModel {
                 })?;
             } else {
                 let norm_last = self.forward_last_hidden(&ids)?;
-                if self.lm_head.is_none() {
-                    scores.push(self.score_yes_no_tied_hidden(&norm_last, yes_id, no_id));
-                    continue;
-                }
-                self.project_vocab_logits(&norm_last, &mut logits)?;
+                scores.push(self.score_yes_no_hidden(&norm_last, yes_id, no_id)?);
+                continue;
             }
             scores.push(rerank_yes_no_probability(logits[yes_id], logits[no_id]));
         }
         Ok((scores, total_prompt_tokens))
     }
 
-    fn score_yes_no_tied_hidden(&self, hidden: &[f32], yes_id: usize, no_id: usize) -> f32 {
-        let h = self.arch.hidden_size;
-        let yes_row = &self.embed_tokens[yes_id * h..(yes_id + 1) * h];
-        let no_row = &self.embed_tokens[no_id * h..(no_id + 1) * h];
-        let mut yes_logit = 0.0f32;
-        let mut no_logit = 0.0f32;
-        for ((&x, &wy), &wn) in hidden.iter().zip(yes_row.iter()).zip(no_row.iter()) {
-            yes_logit += x * wy;
-            no_logit += x * wn;
-        }
+    fn score_yes_no_hidden(
+        &self,
+        hidden: &[f32],
+        yes_id: usize,
+        no_id: usize,
+    ) -> Result<f32, InferError> {
+        let (mut yes_logit, mut no_logit) = if let Some(head) = &self.lm_head {
+            let pair = head.dot_selected_rows(&self.device, &[yes_id, no_id], hidden)?;
+            (pair[0], pair[1])
+        } else if let Some((cy, cn, ref yes_row, ref no_row)) = self.rerank_yes_no_tied
+            && cy == yes_id
+            && cn == no_id
+        {
+            let mut yl = 0.0f32;
+            let mut nl = 0.0f32;
+            for ((&x, &wy), &wn) in hidden.iter().zip(yes_row.iter()).zip(no_row.iter()) {
+                yl += x * wy;
+                nl += x * wn;
+            }
+            (yl, nl)
+        } else {
+            let h = self.arch.hidden_size;
+            if (yes_id + 1).saturating_mul(h) > self.embed_tokens.len()
+                || (no_id + 1).saturating_mul(h) > self.embed_tokens.len()
+            {
+                return Err(InferError::InvalidRequest(
+                    "rerank scoring unavailable: CPU embedding table released on offload model"
+                        .to_owned(),
+                ));
+            }
+            let yes_row = &self.embed_tokens[yes_id * h..(yes_id + 1) * h];
+            let no_row = &self.embed_tokens[no_id * h..(no_id + 1) * h];
+            let mut yl = 0.0f32;
+            let mut nl = 0.0f32;
+            for ((&x, &wy), &wn) in hidden.iter().zip(yes_row.iter()).zip(no_row.iter()) {
+                yl += x * wy;
+                nl += x * wn;
+            }
+            (yl, nl)
+        };
         if let Some(cap) = self.arch.final_logit_softcapping
             && cap > 0.0
         {
             yes_logit = cap * (yes_logit / cap).tanh();
             no_logit = cap * (no_logit / cap).tanh();
         }
-        rerank_yes_no_probability(yes_logit, no_logit)
+        Ok(rerank_yes_no_probability(yes_logit, no_logit))
     }
 
     fn resolve_yes_no_ids(&self) -> Result<(usize, usize), InferError> {
@@ -1211,6 +1558,66 @@ fn hash_sampled_bytes(hasher: &mut Sha256, bytes: &[u8]) {
 fn hash_f32_slice_sample(hasher: &mut Sha256, vals: &[f32]) {
     hasher.update((vals.len() as u64).to_le_bytes());
     hash_sampled_bytes(hasher, bytemuck::cast_slice(vals));
+}
+
+fn dequantize_ggml_view_row_into(view: &GgmlRawView, row_idx: usize, out: &mut [f32]) -> bool {
+    if row_idx >= view.out_dim || out.len() != view.in_dim {
+        return false;
+    }
+    let Ok(row_bytes) = view.kind.row_bytes(view.in_dim) else {
+        return false;
+    };
+    let Some(start) = row_idx.checked_mul(row_bytes) else {
+        return false;
+    };
+    let Some(end) = start.checked_add(row_bytes) else {
+        return false;
+    };
+    let raw = view.as_bytes();
+    if end > raw.len() {
+        return false;
+    }
+    prism_hal::dequant_ggml_row(view.kind, view.in_dim, &raw[start..end], out).is_ok()
+}
+
+fn dequantize_ggml_view_row(view: &GgmlRawView, row_idx: usize) -> Option<Vec<f32>> {
+    let mut row = vec![0.0f32; view.in_dim];
+    dequantize_ggml_view_row_into(view, row_idx, &mut row).then_some(row)
+}
+
+fn dequantize_ggml_view_to_f32(view: &GgmlRawView) -> Result<Vec<f32>, InferError> {
+    let row_bytes = view.kind.row_bytes(view.in_dim).map_err(|err| {
+        InferError::InvalidArtifact(format!("invalid GGML embedding row layout: {err}"))
+    })?;
+    let total_elems = view.out_dim.checked_mul(view.in_dim).ok_or_else(|| {
+        InferError::InvalidArtifact("GGML embedding element count overflow".to_owned())
+    })?;
+    let raw = view.as_bytes();
+    let mut out = vec![0.0f32; total_elems];
+    for r in 0..view.out_dim {
+        let start = r.checked_mul(row_bytes).ok_or_else(|| {
+            InferError::InvalidArtifact("GGML embedding byte offset overflow".to_owned())
+        })?;
+        let end = start.checked_add(row_bytes).ok_or_else(|| {
+            InferError::InvalidArtifact("GGML embedding byte range overflow".to_owned())
+        })?;
+        if end > raw.len() {
+            return Err(InferError::InvalidArtifact(format!(
+                "GGML embedding row {r} exceeds view length {}",
+                raw.len()
+            )));
+        }
+        prism_hal::dequant_ggml_row(
+            view.kind,
+            view.in_dim,
+            &raw[start..end],
+            &mut out[r * view.in_dim..(r + 1) * view.in_dim],
+        )
+        .map_err(|err| {
+            InferError::InvalidArtifact(format!("GGML embedding row {r} dequant failed: {err}"))
+        })?;
+    }
+    Ok(out)
 }
 
 const NVME_FP_SAMPLE_BYTES: usize = 256;
@@ -1478,7 +1885,18 @@ fn compute_weight_fingerprint(
         hasher.update(fp.as_bytes());
     }
 
-    hash_f32_slice_sample(&mut hasher, &parts.embed_tokens);
+    if !parts.embed_tokens.is_empty() {
+        hash_f32_slice_sample(&mut hasher, &parts.embed_tokens);
+    } else if let Some(view) = parts.embed_ggml_view.as_ref() {
+        hasher.update(b"ggml_embed\0");
+        hasher.update(view.kind.ggml_type_id().to_le_bytes());
+        hasher.update((view.out_dim as u64).to_le_bytes());
+        hasher.update((view.in_dim as u64).to_le_bytes());
+        hasher.update((view.byte_len as u64).to_le_bytes());
+        hash_sampled_bytes(&mut hasher, view.as_bytes());
+    } else {
+        hash_f32_slice_sample(&mut hasher, &parts.embed_tokens);
+    }
     hash_f32_slice_sample(&mut hasher, &parts.final_norm);
     for (idx, layer) in parts.layers.iter().enumerate() {
         hasher.update((idx as u64).to_le_bytes());

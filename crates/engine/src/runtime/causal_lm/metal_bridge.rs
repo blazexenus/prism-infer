@@ -7,19 +7,23 @@ use std::sync::Arc;
 
 use prism_hal::metal_graph::{
     ExternalExpertBatch, ExternalExpertSlice, ExternalMoeProvider, METAL_ACT_GEGLU,
-    METAL_ACT_SWIGLU, METAL_ATTN_FLAG_GDN_TILED_KH, METAL_ATTN_FLAG_GPT_OSS_SWIGLU,
+    METAL_ACT_SWIGLU, METAL_ATTN_FLAG_GDN_TILED_KH, METAL_ATTN_FLAG_GGML_EMBED_TABLE,
+    METAL_ATTN_FLAG_GPT_OSS_SWIGLU,
     METAL_ATTN_FLAG_INTERLEAVED_ROPE, METAL_ATTN_FLAG_MOE_NO_NORM_TOPK, METAL_MOE_GEMMA4_PARALLEL,
     METAL_MOE_NONE, METAL_MOE_SIGMOID_BIAS_NOAUX_TC, METAL_MOE_SPARSE_SOFTMAX,
     METAL_MOE_SQRTSOFTPLUS, METAL_PARTIAL_ROTARY_NOPE, METAL_QUANT_FP8_E4M3, METAL_QUANT_FP8_UE8M0,
     METAL_QUANT_GGML, METAL_QUANT_NVFP4_E2M1, METAL_QUANT_W4_HADAMARD_128, METAL_QUANT_W8,
     MetalCausalGraph, MetalGdnLayerRef, MetalGemma4MoeRef, MetalGemma4PleLayerRef,
     MetalGraphConfig, MetalGraphLayerRef, MetalLayerKindRef, MetalLayerPhase2cExt,
-    MetalQsaLayerRef, MetalQwen4LayerRef, MetalQwen4PleRef, MetalWeightRef, PRISM_KV_DTYPE_FP8,
-    PRISM_KV_DTYPE_FP16, PRISM_KV_DTYPE_INT8,
+    MetalQsaLayerRef, MetalQwen4LayerRef, MetalQwen4PleRef, MetalWeightRef,
+    PRISM_KV_BLOCK_SIZE, PRISM_KV_DTYPE_FP8, PRISM_KV_DTYPE_FP16, PRISM_KV_DTYPE_INT8,
+    PRISM_MAX_PAGED_SEQS, PRISM_MAX_VARLEN_TOKENS, PRISM_PHASE2_FLAG_WEIGHT_REPACK_AUTO,
+    PRISM_PHASE2_FLAG_WEIGHT_REPACK_OFF, Phase2Config,
 };
 use prism_hal::{GgmlQuantKind, HalDevice, HalError};
 use prism_protocol::{AccelBackend, KvCacheDtype, QuantizationMode};
 
+use crate::loader::gguf::GgmlRawView;
 use crate::placement::config::{ModelArchConfig, MoeRoutingKind};
 use crate::loader::prism_pack::{
     QuantizedW4Matrix, QuantizedW8Matrix, adaptive_hadamard_block, quantize_matrix_w4_hadamard,
@@ -35,7 +39,31 @@ use super::types::{
     NvmePagedMoeMeta,
 };
 
-use self::kv_slot_budget::resolve_metal_kv_slot_count;
+use self::kv_slot_budget::{
+    PagedKvBlockBudgetInput, PagedKvSlotLedgerInput, estimate_resident_weight_bytes,
+    resolve_metal_kv_slot_count_for_paged, resolve_metal_paged_kv_block_count_with_budget,
+    resolve_metal_paged_max_seqs, resolve_weight_repack_off_from_env,
+};
+
+/// Reported Phase 2 Paged KV / Varlen Batch / Weight Repack runtime state for [`super::CausalLmModel`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Phase2RuntimeStatus {
+    pub paged_kv_enabled: bool,
+    pub paged_kv_block_size: u32,
+    pub paged_kv_num_blocks: u32,
+    pub max_paged_seqs: u32,
+    pub varlen_batch_supported: bool,
+    pub weight_repack_active: bool,
+    pub weight_repack_off_requested: bool,
+    pub configured_flags: u32,
+    pub repacked_layer_count: u32,
+    pub repacked_bytes: u64,
+}
+
+pub(super) struct BuiltMetalGraph {
+    pub(super) graph: MetalCausalGraph,
+    pub(super) phase2: Phase2RuntimeStatus,
+}
 use self::moe_pack::{build_rope_tables, pack_all_moe_layers};
 
 pub(super) struct WeightMetaSummary {
@@ -122,19 +150,81 @@ fn linear_weight_ref(
     }
 }
 
-fn qwen4_ple_weight_ref(layer: &LinearLayer) -> Option<MetalWeightRef<'_>> {
-    let (w_ref, meta) = linear_weight_ref(layer, false)?;
-    if matches!(
-        meta.quant_mode,
-        METAL_QUANT_W4_HADAMARD_128 | METAL_QUANT_W8
-    ) {
-        Some(w_ref)
-    } else {
+enum Qwen4PleStagedWeight<'a> {
+    Borrowed(MetalWeightRef<'a>),
+    PackedW8(QuantizedW8Matrix),
+}
+
+impl Qwen4PleStagedWeight<'_> {
+    fn as_ref(&self) -> MetalWeightRef<'_> {
+        match self {
+            Self::Borrowed(w) => *w,
+            Self::PackedW8(mat) => MetalWeightRef::W8(&mat.weights_q8, &mat.scales),
+        }
+    }
+}
+
+fn stage_qwen4_ple_weight<'a>(
+    device: &HalDevice,
+    layer: &'a LinearLayer,
+    group_size: usize,
+    max_wht_block: usize,
+) -> Option<Qwen4PleStagedWeight<'a>> {
+    if layer.bias.is_some() || layer.out_dim() == 0 || layer.in_dim() == 0 {
         tracing::warn!(
-            quant_mode = meta.quant_mode,
-            "Qwen4 PLE GPU projection supports only W4Hadamard/W8Hadamard; falling back to CPU"
+            has_bias = layer.bias.is_some(),
+            out_dim = layer.out_dim(),
+            in_dim = layer.in_dim(),
+            "Qwen4 PLE GPU projection requires non-empty bias-free weight; falling back to CPU"
         );
-        None
+        return None;
+    }
+    let expected_wht = adaptive_hadamard_block(layer.in_dim(), max_wht_block);
+    match &layer.storage {
+        LinearStorage::W8Hadamard { mat, .. }
+            if mat.group_size == group_size && mat.wht_block_size == expected_wht =>
+        {
+            return Some(Qwen4PleStagedWeight::Borrowed(MetalWeightRef::W8(
+                &mat.weights_q8,
+                &mat.scales,
+            )));
+        }
+        LinearStorage::W4Hadamard { mat, .. }
+            if mat.group_size == group_size && mat.wht_block_size == expected_wht =>
+        {
+            return Some(Qwen4PleStagedWeight::Borrowed(MetalWeightRef::W4(
+                &mat.weights_q4_packed,
+                &mat.scales,
+            )));
+        }
+        _ => {}
+    }
+    let weights_f32 = match layer.dequantize_to_f32(device) {
+        Ok(w) => w,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Qwen4 PLE GPU projection dequantization failed; falling back to CPU"
+            );
+            return None;
+        }
+    };
+    match quantize_matrix_w8_hadamard(
+        device,
+        layer.out_dim(),
+        layer.in_dim(),
+        &weights_f32,
+        group_size,
+        max_wht_block,
+    ) {
+        Ok(mat) => Some(Qwen4PleStagedWeight::PackedW8(mat)),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Qwen4 PLE GPU projection W8 packing failed; falling back to CPU"
+            );
+            None
+        }
     }
 }
 
@@ -330,12 +420,31 @@ impl ExternalMoeProvider for NvmeTieredExternalMoeProvider {
             up_kind: layer_meta.up_kind,
         }))
     }
+
+    fn prefetch_experts_async(
+        &self,
+        layer_idx: usize,
+        expert_ids: &[u32],
+        is_speculative: bool,
+    ) {
+        if expert_ids.is_empty() || self.pager.mmap_fallback.is_some() {
+            return;
+        }
+        if self.layers.get(layer_idx).copied().flatten().is_none() {
+            return;
+        }
+        // Non-blocking `try_lock`: never stall the GPU/main execution path if the pool lock is contended.
+        if let Ok(mut pool) = self.pager.pool.try_lock() {
+            let _ = pool.prefetch_explicit_experts(layer_idx, expert_ids, is_speculative);
+        }
+    }
 }
 
 pub(super) struct MetalGraphBuildInputs<'a> {
     pub(super) device: &'a HalDevice,
     pub(super) arch: &'a ModelArchConfig,
     pub(super) embed_tokens: &'a [f32],
+    pub(super) embed_ggml_view: Option<&'a GgmlRawView>,
     pub(super) final_norm: &'a [f32],
     pub(super) lm_head: Option<&'a LinearLayer>,
     pub(super) gemma4_ple: Option<&'a Gemma4PleModel>,
@@ -345,6 +454,61 @@ pub(super) struct MetalGraphBuildInputs<'a> {
     pub(super) quant: QuantizationMode,
     pub(super) kv_cache_dtype: KvCacheDtype,
     pub(super) max_seq_len: usize,
+}
+
+const fn is_cuda_native_quant_ggml(kind: GgmlQuantKind) -> bool {
+    matches!(
+        kind,
+        GgmlQuantKind::Q40
+            | GgmlQuantKind::Q41
+            | GgmlQuantKind::Q50
+            | GgmlQuantKind::Q51
+            | GgmlQuantKind::Q80
+            | GgmlQuantKind::Q2K
+            | GgmlQuantKind::Q3K
+            | GgmlQuantKind::Q4K
+            | GgmlQuantKind::Q5K
+            | GgmlQuantKind::Q6K
+            | GgmlQuantKind::Iq2Xxs
+            | GgmlQuantKind::Iq2Xs
+            | GgmlQuantKind::Iq3Xxs
+            | GgmlQuantKind::Iq1S
+            | GgmlQuantKind::Iq4Nl
+            | GgmlQuantKind::Iq3S
+            | GgmlQuantKind::Iq2S
+            | GgmlQuantKind::Iq4Xs
+            | GgmlQuantKind::Iq1M
+            | GgmlQuantKind::Tq10
+            | GgmlQuantKind::Tq20
+            | GgmlQuantKind::Mxfp4
+    )
+}
+
+fn select_tied_embed_ggml_for_cuda<'a>(
+    backend: AccelBackend,
+    arch: &ModelArchConfig,
+    tied_embed_ggml: Option<&'a GgmlRawView>,
+    est_weight_bytes: u64,
+    embed_tokens_len: usize,
+    safe_budget: u64,
+) -> Option<&'a GgmlRawView> {
+    if backend != AccelBackend::Cuda || safe_budget == 0 {
+        return None;
+    }
+    let view = tied_embed_ggml?;
+    let embed_f16_bytes = (embed_tokens_len as u64).saturating_mul(2);
+    let vram_tight =
+        est_weight_bytes.saturating_add(embed_f16_bytes) > safe_budget.saturating_mul(75) / 100;
+    if !vram_tight
+        || view.out_dim != arch.vocab_size
+        || view.in_dim != arch.hidden_size
+        || !view.in_dim.is_multiple_of(view.kind.block_elems())
+        || !is_cuda_native_quant_ggml(view.kind)
+        || (view.byte_len as u64) >= embed_f16_bytes
+    {
+        return None;
+    }
+    Some(view)
 }
 
 struct SparseMoePreflight<'a> {
@@ -544,21 +708,22 @@ fn collect_nvme_moe_dims(layers: &[CausalLayer]) -> Option<(u32, u32, u32)> {
     (num_experts > 0).then_some((num_experts, top_k, inter_dim))
 }
 
-pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option<MetalCausalGraph> {
+pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option<BuiltMetalGraph> {
     let MetalGraphBuildInputs {
-        device,
-        arch,
-        embed_tokens,
-        final_norm,
-        lm_head,
-        gemma4_ple,
-        qwen4,
-        layers,
-        nvme_pager,
-        quant,
-        kv_cache_dtype,
-        max_seq_len,
-    } = inputs;
+            device,
+            arch,
+            embed_tokens,
+            embed_ggml_view,
+            final_norm,
+            lm_head,
+            gemma4_ple,
+            qwen4,
+            layers,
+            nvme_pager,
+            quant,
+            kv_cache_dtype,
+            max_seq_len,
+        } = inputs;
     let is_qwen4_hc = arch.is_qwen4 && qwen4.is_some();
     if !matches!(
         device.backend(),
@@ -571,6 +736,11 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
         || arch.head_dim > 512
         || !arch.head_dim.is_multiple_of(2)
     {
+        tracing::warn!(
+            backend = ?device.backend(),
+            head_dim = arch.head_dim,
+            "try_build_metal_graph rejected at backend/frontier/head_dim gate"
+        );
         return None;
     }
 
@@ -649,20 +819,21 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
 
     // Preflight read-only compatibility check across all layers BEFORE mutating any resident buffers
     // or packing MoE experts, so returning `None` never leaves `layers` partially drained.
-    for l in layers.iter() {
+    for (preflight_idx, l) in layers.iter().enumerate() {
         let check_dense = |d: &DenseMlp| -> Option<()> {
             linear_weight_ref(&d.gate_proj, false)?;
             linear_weight_ref(&d.up_proj, false)?;
             linear_weight_ref(&d.down_proj, false)?;
             Some(())
         };
-        match &l.mlp {
-            MlpBlock::Dense(d) => check_dense(d)?,
+        let mlp_ok = match &l.mlp {
+            MlpBlock::Dense(d) => check_dense(d),
             MlpBlock::Gemma4ParallelMoe(m) => {
                 if !matches!(m.router_proj.storage, LinearStorage::F32 { .. }) {
-                    return None;
+                    None
+                } else {
+                    check_dense(&m.dense)
                 }
-                check_dense(&m.dense)?;
             }
             MlpBlock::FusedSparseMoe(m) => validate_sparse_moe_preflight(SparseMoePreflight {
                 backend: device.backend(),
@@ -674,7 +845,7 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                 shared_expert_gate: m.shared_expert_gate.as_ref(),
                 nvme_paged: m.nvme_paged.as_ref(),
                 top_k: m.top_k,
-            })?,
+            }),
             MlpBlock::SparseMoe(m) => validate_sparse_moe_preflight(SparseMoePreflight {
                 backend: device.backend(),
                 arch,
@@ -685,10 +856,14 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                 shared_expert_gate: m.shared_expert_gate.as_ref(),
                 nvme_paged: m.nvme_paged.as_ref(),
                 top_k: m.top_k,
-            })?,
+            }),
+        };
+        if mlp_ok.is_none() {
+            tracing::warn!(layer_idx = preflight_idx, "try_build_metal_graph MLP preflight rejected");
+            return None;
         }
-        match &l.attn {
-            LayerAttention::FullAttn(attn) => {
+        let attn_ok: Option<()> = match &l.attn {
+            LayerAttention::FullAttn(attn) => (|| {
                 if attn.attn_output_gate != arch.attn_output_gate
                     || !attn.rope_theta.is_finite()
                     || !attn.rope_scale.is_finite()
@@ -734,24 +909,36 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                     }
                     check_qsa_indexer_weights(qsa, arch.hidden_size, &mut |_| Some(()))?;
                 }
-            }
-            LayerAttention::LinearGdn(gdn) => {
+                Some(())
+            })(),
+            LayerAttention::LinearGdn(gdn) => (|| {
                 linear_weight_ref(&gdn.in_proj_qkv, false)?;
                 linear_weight_ref(&gdn.in_proj_z, false)?;
                 linear_weight_ref(&gdn.in_proj_a, false)?;
                 linear_weight_ref(&gdn.in_proj_b, false)?;
                 linear_weight_ref(&gdn.out_proj, false)?;
-            }
-            LayerAttention::Mla(_) | LayerAttention::Mamba2(_) => return None,
+                Some(())
+            })(),
+            LayerAttention::Mla(_) | LayerAttention::Mamba2(_) => None,
+        };
+        if attn_ok.is_none() {
+            tracing::warn!(layer_idx = preflight_idx, "try_build_metal_graph Attention preflight rejected");
+            return None;
         }
     }
 
     let (moe_num_experts, moe_top_k, moe_inter_dim, packed_moe_layers, packed_metas) =
         if has_nvme_paged {
-            let (ne, tk, mi) = collect_nvme_moe_dims(layers)?;
+            let Some((ne, tk, mi)) = collect_nvme_moe_dims(layers) else {
+                tracing::warn!("try_build_metal_graph collect_nvme_moe_dims rejected");
+                return None;
+            };
             (ne, tk, mi, (0..layers.len()).map(|_| None).collect(), Vec::new())
         } else {
-            let packed_moe = pack_all_moe_layers(layers)?;
+            let Some(packed_moe) = pack_all_moe_layers(layers) else {
+                tracing::warn!("try_build_metal_graph pack_all_moe_layers rejected");
+                return None;
+            };
             (
                 packed_moe.num_experts,
                 packed_moe.top_k,
@@ -772,78 +959,16 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
         Vec::new()
     };
 
-    // On discrete-VRAM CUDA/Vulkan GPUs (e.g. 16 GB WDDM), release per-layer resident buffers
-    // before Full-GPU graph allocates VRAM so peak load memory stays 1x (not 2x),
-    // leaving full headroom for native KV8 context and graph buffers.
-    if matches!(device.backend(), AccelBackend::Cuda | AccelBackend::Vulkan) {
+    // Release per-layer resident GPU buffers on Metal/CUDA/Vulkan BEFORE building the
+    // resident graph so load-time peak memory stays 1x (not 2x) on both discrete VRAM
+    // and Apple Silicon UMA.
+    if matches!(
+        device.backend(),
+        AccelBackend::Metal | AccelBackend::Cuda | AccelBackend::Vulkan
+    ) {
         for l in layers.iter_mut() {
-            match &mut l.attn {
-                LayerAttention::FullAttn(a) => {
-                    a.q_proj.release_resident();
-                    if let Some(k) = a.k_proj.as_mut() {
-                        k.release_resident();
-                    }
-                    if let Some(v) = a.v_proj.as_mut() {
-                        v.release_resident();
-                    }
-                    a.o_proj.release_resident();
-                    if let Some(qsa) = a.qsa_indexer.as_deref_mut() {
-                        qsa.release_resident();
-                    }
+                    l.for_each_linear_mut(LinearLayer::release_resident);
                 }
-                LayerAttention::LinearGdn(g) => {
-                    g.in_proj_qkv.release_resident();
-                    g.in_proj_z.release_resident();
-                    g.in_proj_a.release_resident();
-                    g.in_proj_b.release_resident();
-                    g.out_proj.release_resident();
-                }
-                LayerAttention::Mla(_) | LayerAttention::Mamba2(_) => {}
-            }
-            match &mut l.mlp {
-                MlpBlock::Dense(d) => {
-                    d.gate_proj.release_resident();
-                    d.up_proj.release_resident();
-                    d.down_proj.release_resident();
-                }
-                MlpBlock::Gemma4ParallelMoe(moe) => {
-                    moe.dense.gate_proj.release_resident();
-                    moe.dense.up_proj.release_resident();
-                    moe.dense.down_proj.release_resident();
-                    for exp in &mut moe.experts {
-                        exp.gate_up_proj.release_resident();
-                        exp.down_proj.release_resident();
-                    }
-                }
-                MlpBlock::FusedSparseMoe(moe) => {
-                    if let Some(sh) = moe.shared_expert.as_mut() {
-                        sh.gate_proj.release_resident();
-                        sh.up_proj.release_resident();
-                        sh.down_proj.release_resident();
-                    }
-                    for exp in &mut moe.experts {
-                        exp.gate_up_proj.release_resident();
-                        exp.down_proj.release_resident();
-                    }
-                }
-                MlpBlock::SparseMoe(moe) => {
-                    if let Some(sh) = moe.shared_expert.as_mut() {
-                        sh.gate_proj.release_resident();
-                        sh.up_proj.release_resident();
-                        sh.down_proj.release_resident();
-                    }
-                    for exp in &mut moe.experts {
-                        exp.gate_proj.release_resident();
-                        exp.up_proj.release_resident();
-                        exp.down_proj.release_resident();
-                    }
-                }
-            }
-            if let Some(ple) = l.gemma4_ple.as_mut() {
-                ple.per_layer_input_gate.release_resident();
-                ple.per_layer_projection.release_resident();
-            }
-        }
     }
 
     let mut layer_refs = Vec::with_capacity(layers.len());
@@ -890,8 +1015,29 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
         }
         Some(())
     };
-    for meta in packed_metas {
-        track_meta(meta)?;
+    for (mi, meta) in packed_metas.into_iter().enumerate() {
+        if track_meta(meta).is_none() {
+            tracing::warn!(meta_idx = mi, "try_build_metal_graph track_meta(packed_metas) rejected");
+            return None;
+        }
+    }
+
+    let mut staged_gemma4_ple: Vec<Option<(QsaStagedWeight<'_>, QsaStagedWeight<'_>)>> =
+        Vec::with_capacity(layers.len());
+    for l in layers.iter() {
+        if let Some(lple) = &l.gemma4_ple {
+            let pg = stage_qsa_weight(&lple.per_layer_input_gate)?;
+            if let Some((_, pg_m)) = linear_weight_ref(&lple.per_layer_input_gate, false) {
+                track_meta(pg_m)?;
+            }
+            let pp = stage_qsa_weight(&lple.per_layer_projection)?;
+            if let Some((_, pp_m)) = linear_weight_ref(&lple.per_layer_projection, false) {
+                track_meta(pp_m)?;
+            }
+            staged_gemma4_ple.push(Some((pg, pp)));
+        } else {
+            staged_gemma4_ple.push(None);
+        }
     }
 
     for (idx, l) in layers.iter().enumerate() {
@@ -1060,7 +1206,7 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                 })
             }
             (MlpBlock::FusedSparseMoe(moe), packed_opt) => {
-                let (gm, ext_meta) = wire_sparse_moe_layer(
+                let Some((gm, ext_meta)) = wire_sparse_moe_layer(
                     SparseMoeLayerWiring {
                         backend: device.backend(),
                         hidden_size: arch.hidden_size,
@@ -1072,12 +1218,15 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                         uniform_expert_scale: &uniform_expert_scale,
                     },
                     &mut layer_ext,
-                )?;
+                ) else {
+                    tracing::warn!(layer_idx = idx, "try_build_metal_graph wire_sparse_moe_layer(Fused) rejected");
+                    return None;
+                };
                 ext_provider_meta = ext_meta;
                 gm
             }
             (MlpBlock::SparseMoe(moe), packed_opt) => {
-                let (gm, ext_meta) = wire_sparse_moe_layer(
+                let Some((gm, ext_meta)) = wire_sparse_moe_layer(
                     SparseMoeLayerWiring {
                         backend: device.backend(),
                         hidden_size: arch.hidden_size,
@@ -1089,7 +1238,10 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                         uniform_expert_scale: &uniform_expert_scale,
                     },
                     &mut layer_ext,
-                )?;
+                ) else {
+                    tracing::warn!(layer_idx = idx, "try_build_metal_graph wire_sparse_moe_layer(Sparse) rejected");
+                    return None;
+                };
                 ext_provider_meta = ext_meta;
                 gm
             }
@@ -1098,18 +1250,13 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
         layer_exts.push(layer_ext);
         provider_layers.push(ext_provider_meta);
 
-        let gemma4_ple_layer = if let Some(lple) = &l.gemma4_ple {
-            let (pg_ref, pg_m) = linear_weight_ref(&lple.per_layer_input_gate, false)?;
-            track_meta(pg_m)?;
-            let (pp_ref, pp_m) = linear_weight_ref(&lple.per_layer_projection, false)?;
-            track_meta(pp_m)?;
-            Some(MetalGemma4PleLayerRef {
-                gate: pg_ref,
-                proj: pp_ref,
+        let gemma4_ple_layer = match (&l.gemma4_ple, &staged_gemma4_ple[idx]) {
+            (Some(lple), Some((pg, pp))) => Some(MetalGemma4PleLayerRef {
+                gate: pg.as_ref(),
+                proj: pp.as_ref(),
                 post_norm: &lple.post_per_layer_input_norm,
-            })
-        } else {
-            None
+            }),
+            _ => None,
         };
         let kv_source_layer = match &l.attn {
             LayerAttention::FullAttn(a) => a.kv_source_layer.map_or(-1, |s| s as i32),
@@ -1150,67 +1297,129 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
         None => (None, None),
     };
     if let Some(meta) = explicit_lm_meta {
-        track_meta(meta)?;
-    }
-    let (tied_w8, tied_w4): (Option<QuantizedW8Matrix>, Option<QuantizedW4Matrix>) =
-        if lm_head.is_none() && arch.vocab_size >= 1024 {
-            let gs = group_size.unwrap_or(64);
-            let wht = adaptive_hadamard_block(arch.hidden_size, max_wht_block);
-            if any_w4 && wht > 1 {
-                let w4 = match quantize_matrix_w4_hadamard(
-                    device,
-                    arch.vocab_size,
-                    arch.hidden_size,
-                    embed_tokens,
-                    gs,
-                    wht,
-                ) {
-                    Ok(m) => Some(m),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "tied lm_head W4 quantization failed; falling back to FP16 tied head");
-                        None
-                    }
-                };
-                (None, w4)
-            } else if device.backend() == AccelBackend::Vulkan
-                || (device.backend() == AccelBackend::Metal && arch.vocab_size >= 32768 && wht == 1)
-            {
-                // Metal quantizes unrotated tied embed_tokens directly on GPU; Vulkan Graph reuses `embed_f16` (ABI_F16).
-                (None, None)
-            } else {
-                let w8 = match quantize_matrix_w8_hadamard(
-                    device,
-                    arch.vocab_size,
-                    arch.hidden_size,
-                    embed_tokens,
-                    gs,
-                    wht,
-                ) {
-                    Ok(m) => Some(m),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "tied lm_head W8 quantization failed; falling back to FP16 tied head");
-                        None
-                    }
-                };
-                (w8, None)
-            }
-        } else {
-            (None, None)
-        };
-    let lm_head_ref = explicit_lm_ref
-        .or_else(|| {
-            tied_w4
-                .as_ref()
-                .map(|m| MetalWeightRef::W4(&m.weights_q4_packed, &m.scales))
+            track_meta(meta)?;
+        }
+    let direct_ggml_embed_view = if embed_tokens.is_empty() && device.supports_ggml_embed_lookup() {
+        embed_ggml_view.filter(|view| {
+            view.out_dim == arch.vocab_size
+                && view.in_dim == arch.hidden_size
+                && view.in_dim.is_multiple_of(view.kind.block_elems())
+                && prism_hal::supports_ggml_embed_type(view.kind)
         })
-        .or_else(|| {
-            tied_w8
-                .as_ref()
-                .map(|m| MetalWeightRef::W8(&m.weights_q8, &m.scales))
-        });
+    } else {
+        None
+    };
+    if embed_tokens.is_empty() && direct_ggml_embed_view.is_none() {
+        tracing::warn!(
+            backend = ?device.backend(),
+            "try_build_metal_graph rejected: empty embed_tokens without supported direct GGML embedding view"
+        );
+        return None;
+    }
+
+    let info = device.info();
+    let safe_budget = if info.safe_mem_budget_bytes > 0 {
+        info.safe_mem_budget_bytes
+    } else {
+        info.total_memory_bytes
+    };
+    let est_weight_bytes = estimate_resident_weight_bytes(layers);
+    let tied_ggml_lm_view = if lm_head.is_none() {
+        if let Some(view) = direct_ggml_embed_view {
+            // Direct GGML tied embedding: upload raw GGML once as VRAM `lm_head_w` and
+            // reuse it for GPU embedding lookup (`reuse_lm_head = true`, zero extra VRAM).
+            Some(view)
+        } else {
+            select_tied_embed_ggml_for_cuda(
+                device.backend(),
+                arch,
+                embed_ggml_view,
+                est_weight_bytes,
+                embed_tokens.len(),
+                safe_budget,
+            )
+        }
+    } else {
+        None
+    };
+        if let Some(view) = tied_ggml_lm_view {
+            track_meta(WeightMetaSummary {
+                group_size: None,
+                wht_block_size: None,
+                in_dim: view.in_dim,
+                is_w4: false,
+                quant_mode: METAL_QUANT_GGML,
+            })?;
+        }
+    let (tied_w8, tied_w4): (Option<QuantizedW8Matrix>, Option<QuantizedW4Matrix>) =
+        if lm_head.is_none() && tied_ggml_lm_view.is_none() && arch.vocab_size >= 1024 {
+                    let gs = group_size.unwrap_or(64);
+                    let wht = adaptive_hadamard_block(arch.hidden_size, max_wht_block);
+                    if any_w4 && wht > 1 {
+                        let w4 = match quantize_matrix_w4_hadamard(
+                            device,
+                            arch.vocab_size,
+                            arch.hidden_size,
+                            embed_tokens,
+                            gs,
+                            wht,
+                        ) {
+                            Ok(m) => Some(m),
+                            Err(err) => {
+                                tracing::warn!(error = %err, "tied lm_head W4 quantization failed; falling back to FP16 tied head");
+                                None
+                            }
+                        };
+                        (None, w4)
+                    } else if device.backend() == AccelBackend::Vulkan
+                        || (matches!(device.backend(), AccelBackend::Metal | AccelBackend::Cuda)
+                            && arch.vocab_size >= 32768
+                            && wht == 1)
+                    {
+                        // Metal & CUDA quantize unrotated tied embed_tokens directly when VRAM headroom allows,
+                        // or reuse `embed_f16` (avoiding 1.4+ GiB RAM/VRAM waste on 262k-vocab offloaded models).
+                        (None, None)
+                    } else {
+                        let w8 = match quantize_matrix_w8_hadamard(
+                            device,
+                            arch.vocab_size,
+                            arch.hidden_size,
+                            embed_tokens,
+                            gs,
+                            wht,
+                        ) {
+                            Ok(m) => Some(m),
+                            Err(err) => {
+                                tracing::warn!(error = %err, "tied lm_head W8 quantization failed; falling back to FP16 tied head");
+                                None
+                            }
+                        };
+                        (w8, None)
+                    }
+                } else {
+                    (None, None)
+                };
+    let lm_head_ref = explicit_lm_ref
+            .or_else(|| {
+                tied_ggml_lm_view.map(|view| MetalWeightRef::Ggml {
+                    kind: view.kind,
+                    weights: view.as_bytes(),
+                })
+            })
+            .or_else(|| {
+                tied_w4
+                    .as_ref()
+                    .map(|m| MetalWeightRef::W4(&m.weights_q4_packed, &m.scales))
+            })
+            .or_else(|| {
+                tied_w8
+                    .as_ref()
+                    .map(|m| MetalWeightRef::W8(&m.weights_q8, &m.scales))
+            });
 
     for (in_dim, actual_wht) in wht_metas {
         if adaptive_hadamard_block(in_dim, max_wht_block) != actual_wht {
+            tracing::warn!(in_dim, actual_wht, max_wht_block, "try_build_metal_graph wht_metas mismatch");
             return None;
         }
     }
@@ -1242,21 +1451,73 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
         KvCacheDtype::Fp16 => PRISM_KV_DTYPE_FP16,
         KvCacheDtype::Fp8 => PRISM_KV_DTYPE_FP8,
     };
-    let slots_compatible =
-        device.supports_multi_slot_kv_graph() && gdn_dims.is_none() && qwen4.is_none();
-    let info = device.info();
-    let safe_budget = if info.safe_mem_budget_bytes > 0 {
-        info.safe_mem_budget_bytes
+    // Multi-slot KV, GDN recurrent (`convState`/`ssmState`), and QSA indexer caches
+    // (`qsaTokenKeys`/`qsaBlockKeys`/`qsaSeqLen`) are per-slot isolated in Metal & CUDA HAL
+    // (`activeKvSlot`), while Qwen4 HC buffers (`bufHcStreams`/`bufHcNormed`/`bufHcLow`/`bufHcInject`)
+    // are intra-step scratch overwritten on every forward pass. Only single-slot Qwen4 PLE
+    let slots_compatible = device.supports_multi_slot_kv_graph();
+    // `safe_budget` resolved above before `tied_ggml_lm_view` selection.
+    let has_qsa = layers
+        .iter()
+        .any(|l| matches!(&l.attn, LayerAttention::FullAttn(a) if a.qsa_indexer.is_some()));
+    let paged_kv_candidate = !has_qsa && slots_compatible;
+    let embed_gpu_bytes = if let Some(view) = direct_ggml_embed_view {
+        // Tied direct GGML reuses `lm_head_w` (0 extra bytes); untied uploads one raw GGML copy.
+        if lm_head.is_none() {
+            0u64
+        } else {
+            view.byte_len as u64
+        }
     } else {
-        info.total_memory_bytes
+        (embed_tokens.len() as u64).saturating_mul(2)
     };
-    let kv_slot_count = resolve_metal_kv_slot_count(
+    let (lm_head_bytes, lm_head_q6k_bytes): (u64, u64) = match lm_head_ref {
+        Some(MetalWeightRef::Ggml { kind, weights }) => {
+            let b = weights.len() as u64;
+            (b, if kind == GgmlQuantKind::Q6K { b } else { 0 })
+        }
+        Some(MetalWeightRef::W4(w, s)) => ((w.len() + s.len() * 2) as u64, 0),
+        Some(MetalWeightRef::W8(w, s)) => ((w.len() + s.len() * 2) as u64, 0),
+        Some(MetalWeightRef::Fp8 { weights, scales, .. })
+        | Some(MetalWeightRef::Nvfp4 { weights, scales }) => {
+            ((weights.len() + scales.len() * 2) as u64, 0)
+        }
+        None => (0, 0),
+    };
+    let embed_q6k_bytes = direct_ggml_embed_view.map_or(0u64, |view| {
+        if lm_head.is_some() && view.kind == GgmlQuantKind::Q6K {
+            view.byte_len as u64
+        } else {
+            0
+        }
+    });
+    let extra_weight_bytes = embed_gpu_bytes.saturating_add(lm_head_bytes);
+    let extra_q6k_weight_bytes = embed_q6k_bytes.saturating_add(lm_head_q6k_bytes);
+
+    let kv_slot_count = resolve_metal_kv_slot_count_for_paged(&PagedKvSlotLedgerInput {
         arch,
         layers,
         kv_cache_dtype,
         max_seq_len,
         safe_budget,
         slots_compatible,
+        paged_kv_candidate,
+        extra_weight_bytes,
+        extra_q6k_weight_bytes,
+        is_unified_memory: info.is_unified_memory,
+        has_external_tiered_moe: has_nvme_paged,
+    });
+    let paged_kv_num_blocks = resolve_metal_paged_kv_block_count_with_budget(
+        &PagedKvBlockBudgetInput {
+            layers,
+            kv_cache_dtype,
+            max_seq_len,
+            safe_budget,
+            slots_compatible,
+            extra_weight_bytes,
+            is_unified_memory: info.is_unified_memory,
+            has_external_tiered_moe: has_nvme_paged,
+        },
     );
 
     let rope_tables = build_rope_tables(arch, layers, max_seq_len.max(1));
@@ -1312,6 +1573,9 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
             if arch.is_gpt_oss {
                 flags |= METAL_ATTN_FLAG_GPT_OSS_SWIGLU;
             }
+            if direct_ggml_embed_view.is_some() {
+                flags |= METAL_ATTN_FLAG_GGML_EMBED_TABLE;
+            }
             flags
         },
         moe_num_experts,
@@ -1356,6 +1620,14 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                 || e.moe_up_ggml_type.is_some()
                 || e.moe_down_ggml_type.is_some()
         });
+    tracing::info!(
+        backend = ?device.backend(),
+        layers = layers.len(),
+        moe_num_experts,
+        has_nvme_paged,
+        use_ext_api,
+        "try_build_metal_graph invoking MetalCausalGraph::create_for_device"
+    );
     let create_res = if use_ext_api {
         MetalCausalGraph::create_for_device_with_ext(
             device,
@@ -1378,6 +1650,40 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
     };
     let built = match create_res {
         Ok(g) => {
+            // Attach direct GGML embedding table BEFORE `configure_metal_phase2_runtime`
+            // so CUDA weight repacking sees `embed_ggml_reuses_lm_head` and preserves `lm_head_w`.
+            if let Some(view) = direct_ggml_embed_view {
+                let reuse_lm_head = lm_head.is_none();
+                let raw_opt = (!reuse_lm_head).then_some(view.as_bytes());
+                match g.attach_embed_ggml(raw_opt, view.kind.ggml_type_id(), reuse_lm_head) {
+                    Ok(true) => {
+                        tracing::info!(
+                            ggml_type = view.kind.ggml_type_id(),
+                            kind = ?view.kind,
+                            reuse_lm_head,
+                            bytes = view.byte_len,
+                            "direct GPU GGML embedding table attached (zero embed_f16)"
+                        );
+                    }
+                    Ok(false) => {
+                        tracing::warn!(
+                            ggml_type = view.kind.ggml_type_id(),
+                            reuse_lm_head,
+                            "GPU backend declined attach_embed_ggml; falling back to CPU"
+                        );
+                        return None;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            ggml_type = view.kind.ggml_type_id(),
+                            reuse_lm_head,
+                            "attach_embed_ggml failed; falling back to CPU"
+                        );
+                        return None;
+                    }
+                }
+            }
             if has_nvme_paged {
                 let pager = nvme_pager?;
                 if !g.supports_external_moe() {
@@ -1399,14 +1705,46 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                 }
             }
             if let Some(ple) = gemma4_ple {
-                let (mp_ref, _) = linear_weight_ref(&ple.per_layer_model_projection, false)?;
-                g.attach_ple(mp_ref, &ple.per_layer_projection_norm).ok()?;
+                let staged_mp = stage_qsa_weight(&ple.per_layer_model_projection)?;
+                g.attach_ple(staged_mp.as_ref(), &ple.per_layer_projection_norm).ok()?;
+                if let Some((bytes, ggml_type)) = ple.embed_tokens_per_layer.raw_gpu_table_bytes() {
+                    let rows = ple.embed_tokens_per_layer.rows();
+                    match g.attach_ple_table(bytes, rows, ggml_type, ple.embed_scale()) {
+                        Ok(attached) => {
+                            tracing::info!(
+                                gpu_ple_table = attached,
+                                ggml_type,
+                                rows,
+                                bytes = bytes.len(),
+                                "PLE table GPU residency check"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                ggml_type,
+                                rows,
+                                bytes = bytes.len(),
+                                "PLE table GPU residency attach failed; keeping host fallback"
+                            );
+                        }
+                    }
+                }
             }
             if let Some(q4) = qwen4 {
                 fn f32_slice(l: &LinearLayer) -> Option<&[f32]> {
                     match &l.storage {
                         LinearStorage::F32 { weights, .. } => Some(weights.as_slice()),
                         _ => None,
+                    }
+                }
+                fn f32_slice_or_warn<'a>(l: &'a LinearLayer, tag: &str) -> Option<&'a [f32]> {
+                    match &l.storage {
+                        LinearStorage::F32 { weights, .. } => Some(weights.as_slice()),
+                        _ => {
+                            tracing::warn!(tag, "Qwen4 HC weight is not F32; falling back to CPU");
+                            None
+                        }
                     }
                 }
                 let mut q4_layer_refs = Vec::with_capacity(layers.len());
@@ -1417,62 +1755,94 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                         MlpBlock::FusedSparseMoe(m) => {
                             m.shared_expert_gate.as_ref().and_then(f32_slice)
                         }
+                        MlpBlock::SparseMoe(m) => {
+                            m.shared_expert_gate.as_ref().and_then(f32_slice)
+                        }
                         _ => None,
                     };
                     q4_layer_refs.push(MetalQwen4LayerRef {
                         attn_hc_norm: &ahc.hc_norm,
-                        attn_hc_down: f32_slice(&ahc.input_mix_down)?,
-                        attn_hc_up: f32_slice(&ahc.input_mix_up)?,
-                        attn_hc_inject: f32_slice(ahc.block_inject.as_ref()?)?,
+                        attn_hc_down: f32_slice_or_warn(&ahc.input_mix_down, "attn_hc_down")?,
+                        attn_hc_up: f32_slice_or_warn(&ahc.input_mix_up, "attn_hc_up")?,
+                        attn_hc_inject: f32_slice_or_warn(ahc.block_inject.as_ref()?, "attn_hc_inject")?,
                         mlp_hc_norm: &mhc.hc_norm,
-                        mlp_hc_down: f32_slice(&mhc.input_mix_down)?,
-                        mlp_hc_up: f32_slice(&mhc.input_mix_up)?,
-                        mlp_hc_inject: f32_slice(mhc.block_inject.as_ref()?)?,
+                        mlp_hc_down: f32_slice_or_warn(&mhc.input_mix_down, "mlp_hc_down")?,
+                        mlp_hc_up: f32_slice_or_warn(&mhc.input_mix_up, "mlp_hc_up")?,
+                        mlp_hc_inject: f32_slice_or_warn(mhc.block_inject.as_ref()?, "mlp_hc_inject")?,
                         shared_expert_gate: sg,
                     });
                 }
-                let q4_ple_ref = if let Some(ple) = q4.ple_layers.first() {
-                    let kr = qwen4_ple_weight_ref(&ple.key_proj)?;
-                    let vr = qwen4_ple_weight_ref(&ple.value_proj)?;
-                    Some(MetalQwen4PleRef {
-                        layer_idx: ple.layer_idx,
-                        embed_dim: ple.ple_embed_dim,
-                        conv_kernel: ple.conv_kernel,
-                        conv_dilation: ple.conv_dilation,
-                        key_proj: kr,
-                        value_proj: vr,
-                        norm_key: &ple.norm_key,
-                        norm_query: &ple.norm_query,
-                        norm_conv: &ple.norm_conv,
-                        conv1d_weight: &ple.conv1d_weight,
-                    })
+                let q4_ple_staged = if let Some(ple) = q4.ple_layers.first() {
+                    let kr = stage_qwen4_ple_weight(
+                        device,
+                        &ple.key_proj,
+                        cfg.group_size,
+                        cfg.wht_block_size,
+                    )?;
+                    let vr = stage_qwen4_ple_weight(
+                        device,
+                        &ple.value_proj,
+                        cfg.group_size,
+                        cfg.wht_block_size,
+                    )?;
+                    Some((ple, kr, vr))
                 } else {
                     None
                 };
-                g.attach_qwen4(
+                let q4_ple_ref = q4_ple_staged.as_ref().map(|(ple, kr, vr)| MetalQwen4PleRef {
+                    layer_idx: ple.layer_idx,
+                    embed_dim: ple.ple_embed_dim,
+                    conv_kernel: ple.conv_kernel,
+                    conv_dilation: ple.conv_dilation,
+                    key_proj: kr.as_ref(),
+                    value_proj: vr.as_ref(),
+                    norm_key: &ple.norm_key,
+                    norm_query: &ple.norm_query,
+                    norm_conv: &ple.norm_conv,
+                    conv1d_weight: &ple.conv1d_weight,
+                });
+                if let Err(err) = g.attach_qwen4(
                     &q4.final_mixer.hc_norm,
                     f32_slice(&q4.final_mixer.input_mix_down)?,
                     f32_slice(&q4.final_mixer.input_mix_up)?,
                     &q4_layer_refs,
                     q4_ple_ref,
-                )
-                .ok()?;
+                ) {
+                    tracing::warn!(error = %err, "attach_qwen4 failed; falling back to CPU");
+                    return None;
+                }
                 for ple in q4.ple_layers.iter().skip(1) {
-                    let kr = qwen4_ple_weight_ref(&ple.key_proj)?;
-                    let vr = qwen4_ple_weight_ref(&ple.value_proj)?;
-                    g.attach_qwen4_extra_ple(MetalQwen4PleRef {
+                    let kr = stage_qwen4_ple_weight(
+                        device,
+                        &ple.key_proj,
+                        cfg.group_size,
+                        cfg.wht_block_size,
+                    )?;
+                    let vr = stage_qwen4_ple_weight(
+                        device,
+                        &ple.value_proj,
+                        cfg.group_size,
+                        cfg.wht_block_size,
+                    )?;
+                    if let Err(err) = g.attach_qwen4_extra_ple(MetalQwen4PleRef {
                         layer_idx: ple.layer_idx,
                         embed_dim: ple.ple_embed_dim,
                         conv_kernel: ple.conv_kernel,
                         conv_dilation: ple.conv_dilation,
-                        key_proj: kr,
-                        value_proj: vr,
+                        key_proj: kr.as_ref(),
+                        value_proj: vr.as_ref(),
                         norm_key: &ple.norm_key,
                         norm_query: &ple.norm_query,
                         norm_conv: &ple.norm_conv,
                         conv1d_weight: &ple.conv1d_weight,
-                    })
-                    .ok()?;
+                    }) {
+                        tracing::warn!(
+                            layer_idx = ple.layer_idx,
+                            error = %err,
+                            "attach_qwen4_extra_ple failed; falling back to CPU"
+                        );
+                        return None;
+                    }
                 }
             }
             for (idx, l) in layers.iter().enumerate() {
@@ -1482,9 +1852,22 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                     tracing::warn!(layer_idx = idx, "backend missing QSA support; falling back to CPU");
                     return None;
                 }
-                let (sq, sk) = (stage_qsa_weight(qsa.q_proj())?, stage_qsa_weight(qsa.k_proj())?);
+                let Some(sq) = stage_qsa_weight(qsa.q_proj()) else {
+                    tracing::warn!(layer_idx = idx, "stage_qsa_weight(q_proj) failed; fallback to CPU");
+                    return None;
+                };
+                let Some(sk) = stage_qsa_weight(qsa.k_proj()) else {
+                    tracing::warn!(layer_idx = idx, "stage_qsa_weight(k_proj) failed; fallback to CPU");
+                    return None;
+                };
                 let sw = match qsa.weights_proj() {
-                    Some(wp) => Some(stage_qsa_weight(wp)?),
+                    Some(wp) => match stage_qsa_weight(wp) {
+                        Some(w) => Some(w),
+                        None => {
+                            tracing::warn!(layer_idx = idx, "stage_qsa_weight(weights_proj) failed; fallback to CPU");
+                            return None;
+                        }
+                    },
                     None => None,
                 };
                 let qsa_ref = MetalQsaLayerRef {
@@ -1500,19 +1883,41 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
                     return None;
                 }
             }
+            let has_slot_bound_state = has_qsa
+                || gdn_dims.is_some()
+                || qwen4.is_some_and(|q| !q.ple_layers.is_empty());
+            // QSA models use single-slot prefill (writing static kCache/vCache) and decode via
+            // static-KV multi-slot `forward_varlen_batch`. External tiered NVMe MoE models retain
+            // Paged KV when `!has_qsa && paged_kv_num_blocks > 0`, while keeping `repack_off = true`
+            // (passed via `force_repack_off = has_nvme_paged`) to avoid duplicate repacked weight buffers.
+            let effective_paged_blocks = if has_qsa {
+                0
+            } else {
+                paged_kv_num_blocks
+            };
+            let phase2 = configure_metal_phase2_runtime(
+                &g,
+                cfg.kv_slot_count,
+                effective_paged_blocks,
+                has_slot_bound_state,
+                has_nvme_paged,
+            );
             tracing::info!(
                 layers = arch.num_hidden_layers,
                 max_seq = cfg.max_seq_len,
                 wht_block = max_wht_block,
                 quant_mode = cfg.quant_mode,
                 gdn_layers = gdn_dims.is_some(),
-                qsa_layers = layers
-                    .iter()
-                    .any(|l| matches!(&l.attn, LayerAttention::FullAttn(a) if a.qsa_indexer.is_some())),
+                qsa_layers = has_qsa,
                 external_tiered_moe = has_nvme_paged,
+                paged_kv_enabled = phase2.paged_kv_enabled,
+                paged_kv_blocks = phase2.paged_kv_num_blocks,
+                max_paged_seqs = phase2.max_paged_seqs,
+                varlen_batch_supported = phase2.varlen_batch_supported,
+                weight_repack_active = phase2.weight_repack_active,
                 "Full-GPU MetalCausalGraph resident decoder initialized"
             );
-            Some(g)
+            Some(BuiltMetalGraph { graph: g, phase2 })
         }
         Err(e) => {
             tracing::warn!(error = %e, "MetalCausalGraph unavailable; falling back to hybrid CPU/Metal path");
@@ -1521,17 +1926,117 @@ pub(super) fn try_build_metal_graph(inputs: MetalGraphBuildInputs<'_>) -> Option
     };
     drop(layer_exts);
     drop(layer_refs);
-    if built.is_some() && moe_num_experts > 0 {
-        for l in layers.iter_mut() {
-            match &mut l.mlp {
-                MlpBlock::Gemma4ParallelMoe(moe) => moe.experts.clear(),
-                MlpBlock::FusedSparseMoe(moe) => moe.experts.clear(),
-                MlpBlock::SparseMoe(moe) => moe.experts.clear(),
-                MlpBlock::Dense(_) => {}
+    if built.is_some() {
+            for l in layers.iter() {
+                l.for_each_linear(LinearLayer::advise_dontneed);
+            }
+            if let Some(head) = lm_head {
+                head.advise_dontneed();
+            }
+            if let Some(view) = embed_ggml_view {
+                view.advise_dontneed();
+            }
+            if let Some(ple) = gemma4_ple {
+                ple.per_layer_model_projection.advise_dontneed();
+            }
+            if moe_num_experts > 0 {
+                for l in layers.iter_mut() {
+                    match &mut l.mlp {
+                        MlpBlock::Gemma4ParallelMoe(moe) => moe.experts.clear(),
+                        MlpBlock::FusedSparseMoe(moe) => moe.experts.clear(),
+                        MlpBlock::SparseMoe(moe) => moe.experts.clear(),
+                        MlpBlock::Dense(_) => {}
+                    }
+                }
             }
         }
-    }
     built
+}
+
+
+fn configure_metal_phase2_runtime(
+    graph: &MetalCausalGraph,
+    fallback_kv_slots: u32,
+    planned_num_blocks: u32,
+    clamp_to_kv_slots: bool,
+    force_repack_off: bool,
+) -> Phase2RuntimeStatus {
+    let repack_off = force_repack_off || resolve_weight_repack_off_from_env();
+    let flags = if repack_off {
+        PRISM_PHASE2_FLAG_WEIGHT_REPACK_OFF
+    } else {
+        PRISM_PHASE2_FLAG_WEIGHT_REPACK_AUTO
+    };
+    let cfg = Phase2Config {
+        flags,
+        paged_kv_block_size: if planned_num_blocks > 0 {
+            PRISM_KV_BLOCK_SIZE
+        } else {
+            0
+        },
+        paged_kv_num_blocks: planned_num_blocks,
+        max_varlen_tokens: PRISM_MAX_VARLEN_TOKENS,
+        max_paged_seqs: PRISM_MAX_PAGED_SEQS,
+        repack_vram_budget_ratio: if repack_off { 0.0 } else { 0.60 },
+    };
+    let mut paged_kv_enabled = false;
+    let mut effective_blocks = planned_num_blocks;
+    let mut varlen_batch_supported = false;
+    let mut weight_repack_active = false;
+    let mut configured_flags = flags;
+    let mut repacked_layer_count = 0u32;
+    let mut repacked_bytes = 0u64;
+    let mut phase2_ran = false;
+    match graph.configure_phase2(cfg) {
+        Ok(status) => {
+            phase2_ran = true;
+            paged_kv_enabled = status.paged_kv_enabled;
+            if status.paged_kv_num_blocks > 0 {
+                effective_blocks = status.paged_kv_num_blocks;
+            }
+            varlen_batch_supported = status.varlen_batch_supported;
+            weight_repack_active = status.weight_repack_active;
+            configured_flags = status.active_flags;
+            repacked_layer_count = status.repacked_layer_count;
+            repacked_bytes = status.repacked_bytes;
+        }
+        Err(HalError::Unavailable(reason)) => {
+            tracing::debug!(%reason, "Phase 2 GPU extensions unavailable; using static multi-slot fallback");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "configure_phase2 failed; continuing without Phase 2 extensions");
+        }
+    }
+    if !phase2_ran && planned_num_blocks > 0 {
+        paged_kv_enabled = match graph.enable_paged_kv(PRISM_KV_BLOCK_SIZE, planned_num_blocks) {
+            Ok(enabled) => enabled,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    planned_num_blocks,
+                    "enable_paged_kv failed; keeping static multi-slot KV"
+                );
+                false
+            }
+        };
+    }
+    let mut max_paged_seqs =
+        resolve_metal_paged_max_seqs(effective_blocks, paged_kv_enabled, fallback_kv_slots);
+    if clamp_to_kv_slots {
+        max_paged_seqs = max_paged_seqs.min(fallback_kv_slots.max(1));
+    }
+    Phase2RuntimeStatus {
+        paged_kv_enabled,
+        paged_kv_block_size: PRISM_KV_BLOCK_SIZE,
+        paged_kv_num_blocks: effective_blocks,
+        max_paged_seqs,
+        varlen_batch_supported,
+        weight_repack_active,
+        weight_repack_off_requested: repack_off,
+        configured_flags,
+        repacked_layer_count,
+        repacked_bytes,
+    }
 }
 
 #[cfg(test)]
@@ -1886,4 +2391,259 @@ mod tests {
         assert!(provider.fetch_experts(0, &[99]).is_err());
         Ok(())
     }
+
+    #[test]
+    fn stage_qwen4_ple_weight_adapts_f32_fp8_nvfp4_ggml_and_preserves_w8_w4_fast_path()
+        -> Result<(), Box<dyn std::error::Error>> {
+            use prism_hal::{GgmlQuantKind, HalDevice, ReadOnlyMmap, W8GemvShape};
+            use prism_protocol::{AccelBackend, QuantizationMode};
+    
+            use super::{Qwen4PleStagedWeight, stage_qwen4_ple_weight};
+            use crate::loader::gguf::GgmlRawView;
+            use crate::runtime::linear::{LinearLayer, LinearStorage, NativeQuantMatrix};
+    
+            let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+            let out_dim = 8usize;
+            let in_dim = 64usize;
+            let weights: Vec<f32> = (0..out_dim * in_dim)
+                .map(|i| (((i * 17 + 3) % 23) as f32 - 11.0) * 0.04)
+                .collect();
+            let x: Vec<f32> = (0..in_dim)
+                .map(|i| (((i * 13 + 7) % 19) as f32 - 9.0) * 0.1)
+                .collect();
+    
+            // 1. W8Hadamard & W4Hadamard matching group_size/wht take zero-copy Borrowed fast path.
+            let w8_layer = LinearLayer::from_f32(
+                &dev,
+                out_dim,
+                in_dim,
+                weights.clone(),
+                None,
+                QuantizationMode::W8HadamardAuto,
+            )?;
+            assert!(matches!(
+                stage_qwen4_ple_weight(&dev, &w8_layer, 64, 128),
+                Some(Qwen4PleStagedWeight::Borrowed(_))
+            ));
+            let w4_layer = LinearLayer::from_f32(
+                &dev,
+                out_dim,
+                in_dim,
+                weights.clone(),
+                None,
+                QuantizationMode::W4Hadamard,
+            )?;
+            assert!(matches!(
+                stage_qwen4_ple_weight(&dev, &w4_layer, 64, 128),
+                Some(Qwen4PleStagedWeight::Borrowed(_))
+            ));
+            // Mismatched WHT block triggers safe repack to W8 rather than returning None.
+            assert!(matches!(
+                stage_qwen4_ple_weight(&dev, &w8_layer, 64, 1),
+                Some(Qwen4PleStagedWeight::PackedW8(_))
+            ));
+    
+            // 2. F32, FP8, NVFP4, and GGML (Q8_0) all pack cleanly into W8 with matching output.
+            let f32_layer = LinearLayer::from_f32(
+                &dev,
+                out_dim,
+                in_dim,
+                weights.clone(),
+                None,
+                QuantizationMode::Float,
+            )?;
+            let fp8_layer = LinearLayer {
+                storage: LinearStorage::Fp8 {
+                    mat: Box::new(NativeQuantMatrix {
+                        out_dim,
+                        in_dim,
+                        group_size: 64,
+                        ue8m0: false,
+                        weights: vec![0x38u8; out_dim * in_dim], // 1.0 in FP8 E4M3
+                        scales: (0..out_dim).map(|r| 0.05 * (r as f32 + 1.0)).collect(),
+                    }),
+                    resident_w: None,
+                    resident_s: None,
+                },
+                bias: None,
+            };
+            let nvfp4_layer = LinearLayer {
+                storage: LinearStorage::Nvfp4 {
+                    mat: Box::new(NativeQuantMatrix {
+                        out_dim,
+                        in_dim,
+                        group_size: 16,
+                        ue8m0: false,
+                        weights: vec![0x92u8; out_dim * (in_dim / 2)], // (1.0, -0.5) pairs in E2M1
+                        scales: vec![0.25f32; out_dim * (in_dim / 16)],
+                    }),
+                    resident_w: None,
+                    resident_s: None,
+                },
+                bias: None,
+            };
+    
+            // Construct a valid GGML Q8_0 buffer (34 bytes per 32-element block: f16 scale + 32 i8).
+            let tmp = tempfile::tempdir()?;
+            let ggml_path = tmp.path().join("q8_0.bin");
+            let mut q8_bytes = Vec::with_capacity(out_dim * 2 * 34);
+            for r in 0..out_dim {
+                for blk in 0..2 {
+                    let d = half::f16::from_f32(0.02 * (r as f32 + 1.0));
+                    q8_bytes.extend_from_slice(&d.to_le_bytes());
+                    for j in 0..32usize {
+                        let q = (((r * 3 + blk * 5 + j) % 15) as i8) - 7;
+                        q8_bytes.push(q as u8);
+                    }
+                }
+            }
+            std::fs::write(&ggml_path, &q8_bytes)?;
+            let mmap = Arc::new(ReadOnlyMmap::open(&ggml_path)?);
+            let ggml_layer = LinearLayer::from_ggml_view(
+                &dev,
+                GgmlRawView {
+                    mmap,
+                    byte_offset: 0,
+                    byte_len: q8_bytes.len(),
+                    kind: GgmlQuantKind::Q80,
+                    out_dim,
+                    in_dim,
+                },
+                None,
+            );
+    
+            for (tag, layer, gs) in [
+                ("f32", &f32_layer, 64usize),
+                ("fp8", &fp8_layer, 64usize),
+                ("nvfp4", &nvfp4_layer, 16usize),
+                ("ggml_q8_0", &ggml_layer, 64usize),
+            ] {
+                let staged = stage_qwen4_ple_weight(&dev, layer, gs, 1)
+                    .ok_or_else(|| format!("{tag}: stage_qwen4_ple_weight returned None"))?;
+                let Qwen4PleStagedWeight::PackedW8(mat) = staged else {
+                    return Err(format!("{tag}: expected PackedW8 variant").into());
+                };
+                let mut ref_y = vec![0.0f32; out_dim];
+                layer.forward_vec(&dev, &x, &mut ref_y)?;
+                let mut packed_y = vec![0.0f32; out_dim];
+                dev.gemv_w8a32(
+                    W8GemvShape {
+                        out_dim: mat.out_dim,
+                        in_dim: mat.in_dim,
+                        group_size: mat.group_size,
+                    },
+                    &x,
+                    &mat.weights_q8,
+                    &mat.scales,
+                    &mut packed_y,
+                )?;
+                for (r, (&a, &b)) in ref_y.iter().zip(&packed_y).enumerate() {
+                    assert!(
+                        (a - b).abs() < 2e-2,
+                        "{tag} row {r} mismatch: ref={a} packed={b}"
+                    );
+                }
+            }
+            Ok(())
+        }
+    
+        #[test]
+        fn select_tied_embed_ggml_for_cuda_respects_vram_shape_and_format_gates()
+        -> Result<(), Box<dyn std::error::Error>> {
+            use std::sync::Arc;
+    
+            use prism_hal::{GgmlQuantKind, ReadOnlyMmap};
+            use prism_protocol::AccelBackend;
+    
+            use super::select_tied_embed_ggml_for_cuda;
+            use crate::loader::gguf::GgmlRawView;
+            use crate::placement::config::ModelArchConfig;
+    
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("dummy_embd.bin");
+            std::fs::write(&path, vec![0u8; 4096])?;
+            let mmap = Arc::new(ReadOnlyMmap::open(&path)?);
+    
+            let arch = ModelArchConfig {
+                vocab_size: 262_144,
+                hidden_size: 5_376,
+                ..Default::default()
+            };
+            let embed_len = arch.vocab_size * arch.hidden_size;
+            let embed_f16_bytes = (embed_len as u64) * 2;
+            let q4k_bytes = arch.vocab_size * (arch.hidden_size / 256) * 144;
+            let view_q4k = GgmlRawView {
+                kind: GgmlQuantKind::Q4K,
+                out_dim: arch.vocab_size,
+                in_dim: arch.hidden_size,
+                mmap: Arc::clone(&mmap),
+                byte_offset: 0,
+                byte_len: q4k_bytes,
+            };
+    
+            let safe_budget = 14_u64 * 1024 * 1024 * 1024;
+            let tight_weights = 12_u64 * 1024 * 1024 * 1024;
+            let loose_weights = 4_u64 * 1024 * 1024 * 1024;
+    
+            // Accepted on Cuda under VRAM pressure with Q4_K matching vocab/hidden.
+            assert!(select_tied_embed_ggml_for_cuda(
+                AccelBackend::Cuda,
+                &arch,
+                Some(&view_q4k),
+                tight_weights,
+                embed_len,
+                safe_budget,
+            )
+            .is_some());
+    
+            // Rejected on Metal / Cpu or when VRAM is not tight.
+            assert!(select_tied_embed_ggml_for_cuda(
+                AccelBackend::Metal,
+                &arch,
+                Some(&view_q4k),
+                tight_weights,
+                embed_len,
+                safe_budget,
+            )
+            .is_none());
+            assert!(select_tied_embed_ggml_for_cuda(
+                AccelBackend::Cuda,
+                &arch,
+                Some(&view_q4k),
+                loose_weights,
+                embed_len,
+                safe_budget,
+            )
+            .is_none());
+    
+            // Rejected for uncompressed F32 / F16 / BF16 or mismatched dims.
+            let view_f16 = GgmlRawView {
+                kind: GgmlQuantKind::F16,
+                byte_len: embed_f16_bytes as usize,
+                ..view_q4k.clone()
+            };
+            assert!(select_tied_embed_ggml_for_cuda(
+                AccelBackend::Cuda,
+                &arch,
+                Some(&view_f16),
+                tight_weights,
+                embed_len,
+                safe_budget,
+            )
+            .is_none());
+            let view_bad_dims = GgmlRawView {
+                out_dim: arch.vocab_size - 1,
+                ..view_q4k
+            };
+            assert!(select_tied_embed_ggml_for_cuda(
+                AccelBackend::Cuda,
+                &arch,
+                Some(&view_bad_dims),
+                tight_weights,
+                embed_len,
+                safe_budget,
+            )
+            .is_none());
+            Ok(())
+        }
 }

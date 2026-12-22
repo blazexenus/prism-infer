@@ -253,10 +253,15 @@ static inline void prism_ext_moe_free_model_state(PrismMetalGraphModel* m) {
     }
     m.extPoolBuf = nil;
     m.bufExtDescs = nil;
+    m.bufLookaheadTopIdx = nil;
+    m.bufLookaheadTopW = nil;
+    m.bufLookaheadLogits = nil;
     m.extPoolNumSlots = 0u;
     m.extDescsCap = 0u;
     m.extMoeFetchFn = NULL;
     m.extMoeReleaseFn = NULL;
+    m.extMoePrefetchAsyncFn = NULL;
+    m.extMoeProviderFlags = 0u;
     m.extMoeUserCtx = NULL;
 }
 
@@ -293,15 +298,31 @@ static inline int prism_ext_moe_alloc_pool(
     if (slot_bytes == 0u) return 0;
 
     uint64_t rec_ws = (uint64_t)[dev recommendedMaxWorkingSetSize];
-    uint64_t gib18 = 18ULL * 1024ULL * 1024ULL * 1024ULL;
-    uint64_t ws_cap = (rec_ws > 0ULL) ? ((rec_ws * 35ULL) / 100ULL) : gib18;
+    uint64_t cur_alloc = (uint64_t)[dev currentAllocatedSize];
+    // Respect already-allocated dense/KV buffers and keep >= 25% of working set free for
+    // macOS desktop/system headroom (default cap 10 GiB; override via PRISM_EXT_MOE_POOL_MIB).
+    uint64_t default_cap = 10ULL * 1024ULL * 1024ULL * 1024ULL;
+    const char* env_mib = getenv("PRISM_EXT_MOE_POOL_MIB");
+    if (env_mib && env_mib[0] != '\0') {
+        unsigned long long mib = strtoull(env_mib, NULL, 10);
+        if (mib >= 256ULL) {
+            default_cap = (uint64_t)mib * 1024ULL * 1024ULL;
+        }
+    }
+    uint64_t os_headroom = (rec_ws > 0ULL) ? (rec_ws / 4ULL) : (4ULL * 1024ULL * 1024ULL * 1024ULL);
+    uint64_t avail_ws = (rec_ws > cur_alloc + os_headroom)
+        ? (rec_ws - cur_alloc - os_headroom)
+        : (uint64_t)slot_bytes * (uint64_t)top_k;
+    uint64_t ws_cap = (rec_ws > 0ULL) ? ((avail_ws * 60ULL) / 100ULL) : default_cap;
     uint64_t max_buf = (uint64_t)[dev maxBufferLength];
     uint64_t guard = 64ULL * 1024ULL * 1024ULL;
     uint64_t buf_cap = (max_buf > guard) ? (max_buf - guard) : max_buf;
     uint64_t cap_bytes = ws_cap;
-    if (gib18 < cap_bytes) cap_bytes = gib18;
+    if (default_cap < cap_bytes) cap_bytes = default_cap;
     if (buf_cap > 0ULL && buf_cap < cap_bytes) cap_bytes = buf_cap;
-    if (cap_bytes < (uint64_t)slot_bytes * (uint64_t)top_k) return 0;
+    uint64_t min_pool = (uint64_t)slot_bytes * (uint64_t)top_k;
+    if (cap_bytes < min_pool) cap_bytes = min_pool;
+    if (buf_cap > 0ULL && cap_bytes > buf_cap) return 0;
 
     uint64_t model_need = (total_model_experts > cap_bytes / (uint64_t)slot_bytes)
         ? cap_bytes
@@ -373,7 +394,14 @@ static inline int prism_ext_moe_alloc_pool(
     uint32_t init_descs = (top_k * 8u > 64u) ? (top_k * 8u) : 64u;
     id<MTLBuffer> desc_buf = [dev newBufferWithLength:(size_t)init_descs * sizeof(C_MetalExtSlotDesc)
                                              options:MTLResourceStorageModeShared];
-    if (!desc_buf) {
+    size_t ne_la = (m.cfg.moe_num_experts > 0u) ? (size_t)m.cfg.moe_num_experts : 1u;
+    id<MTLBuffer> la_idx = [dev newBufferWithLength:(size_t)top_k * sizeof(uint32_t)
+                                           options:MTLResourceStorageModeShared];
+    id<MTLBuffer> la_w = [dev newBufferWithLength:(size_t)top_k * sizeof(float)
+                                         options:MTLResourceStorageModeShared];
+    id<MTLBuffer> la_log = [dev newBufferWithLength:ne_la * sizeof(float)
+                                           options:MTLResourceStorageModeShared];
+    if (!desc_buf || !la_idx || !la_w || !la_log) {
         m.extMoeState = st;
         prism_ext_moe_free_model_state(m);
         return 0;
@@ -387,6 +415,9 @@ static inline int prism_ext_moe_alloc_pool(
     m.extSlotTotalBytes = slot_bytes;
     m.bufExtDescs = desc_buf;
     m.extDescsCap = init_descs;
+    m.bufLookaheadTopIdx = la_idx;
+    m.bufLookaheadTopW = la_w;
+    m.bufLookaheadLogits = la_log;
     m.extMoeState = st;
     m.hasExtTieredMoe = YES;
 
@@ -565,7 +596,9 @@ static inline int prism_ext_moe_fetch_and_populate_wave(
     return 0;
 }
 
-static inline int exec_external_tiered_moe_encode(
+static inline int exec_external_tiered_moe_after_router(
+    id<MTLCommandBuffer> cmd_router,
+    id<MTLCommandBuffer> cmd_shared,
     id<MTLCommandBuffer> __strong * io_cmd,
     id<MTLComputeCommandEncoder> __strong * io_enc,
     PrismMetalGraphModel* m,
@@ -574,14 +607,24 @@ static inline int exec_external_tiered_moe_encode(
     id<MTLBuffer> moe_gu_in,
     id<MTLBuffer> out_buf,
     uint32_t eff_act,
-    uint32_t batch_size
+    uint32_t batch_size,
+    int has_lookahead
 ) {
-    if (!io_cmd || !io_enc || !*io_cmd || !*io_enc || !m || !lb) return -1;
-    if (!m.hasExtTieredMoe || !m.extPoolBuf || !m.extMoeState || m.extPoolNumSlots == 0u || !m.extMoeFetchFn ||
-        !g_p_moe_ext_gate_up_ggml || !g_p_moe_ext_down_reduce_ggml) {
-        [*io_enc endEncoding];
-        *io_enc = nil;
-        *io_cmd = nil;
+    if (!cmd_router || !io_cmd || !io_enc || !m || !lb) {
+        if (cmd_router) [cmd_router waitUntilCompleted];
+        if (cmd_shared) [cmd_shared waitUntilCompleted];
+        return -1;
+    }
+
+    [cmd_router waitUntilCompleted];
+    if ([cmd_router status] != MTLCommandBufferStatusCompleted) {
+        if (cmd_shared) [cmd_shared waitUntilCompleted];
+        return -1;
+    }
+
+    id<MTLCommandQueue> q = [cmd_router commandQueue];
+    if (!q) {
+        if (cmd_shared) [cmd_shared waitUntilCompleted];
         return -1;
     }
 
@@ -590,33 +633,19 @@ static inline int exec_external_tiered_moe_encode(
     uint32_t mi = c.moe_inter_dim;
     uint32_t tk = c.moe_top_k;
     uint32_t ne = c.moe_num_experts;
-    if (h == 0u || mi == 0u || tk == 0u || ne == 0u || batch_size == 0u || m.extPoolNumSlots < tk) {
-        [*io_enc endEncoding];
-        *io_enc = nil;
-        *io_cmd = nil;
-        return -1;
-    }
-
-    [*io_enc endEncoding];
-    *io_enc = nil;
-    [*io_cmd commit];
-    [*io_cmd waitUntilCompleted];
-    if ([*io_cmd status] != MTLCommandBufferStatusCompleted) {
-        *io_cmd = nil;
-        return -1;
-    }
-
-    id<MTLCommandQueue> q = [*io_cmd commandQueue];
-    *io_cmd = nil;
-    if (!q) return -1;
-
     PrismMetalExtMoeState* st = (PrismMetalExtMoeState*)m.extMoeState;
     size_t total_pairs = (size_t)batch_size * (size_t)tk;
     const uint32_t* h_top_idx = (const uint32_t*)[m.bufMoeTopIdx contents];
-    if (!h_top_idx || st->scratch_pairs_cap < total_pairs) return -1;
+    if (!st || !h_top_idx || st->scratch_pairs_cap < total_pairs) {
+        if (cmd_shared) [cmd_shared waitUntilCompleted];
+        return -1;
+    }
 
     for (size_t i = 0u; i < total_pairs; ++i) {
-        if (h_top_idx[i] >= ne) return -1;
+        if (h_top_idx[i] >= ne) {
+            if (cmd_shared) [cmd_shared waitUntilCompleted];
+            return -1;
+        }
         st->h_pair_done[i] = 0u;
     }
 
@@ -626,9 +655,15 @@ static inline int exec_external_tiered_moe_encode(
     uint32_t wave_idx = 0u;
 
     id<MTLCommandBuffer> next_cmd = [q commandBufferWithUnretainedReferences];
-    if (!next_cmd) return -1;
+    if (!next_cmd) {
+        if (cmd_shared) [cmd_shared waitUntilCompleted];
+        return -1;
+    }
     id<MTLComputeCommandEncoder> next_enc = [next_cmd computeCommandEncoder];
-    if (!next_enc) return -1;
+    if (!next_enc) {
+        if (cmd_shared) [cmd_shared waitUntilCompleted];
+        return -1;
+    }
 
     while (remaining > 0u) {
         uint64_t cur_pin = ++st->step_seq;
@@ -659,6 +694,7 @@ static inline int exec_external_tiered_moe_encode(
                 int32_t victim = prism_ext_lru_pick_unpinned_tail(st, cur_pin);
                 if (victim < 0) {
                     [next_enc endEncoding];
+                    if (cmd_shared) [cmd_shared waitUntilCompleted];
                     return -1;
                 }
                 if (st->lru_keys[victim] != UINT64_MAX) {
@@ -678,8 +714,40 @@ static inline int exec_external_tiered_moe_encode(
             }
         }
 
+        if (m.extMoePrefetchAsyncFn != NULL) {
+            if (miss_cnt > 0u) {
+                (void)m.extMoePrefetchAsyncFn(m.extMoeUserCtx, layer_idx, st->h_miss_eids, miss_cnt, 0u);
+            }
+            if (wave_idx == 0u && has_lookahead && lb.nextExtMoeLayerIdx != UINT32_MAX &&
+                lb.nextExtMoeLayerIdx < c.num_layers && m.bufLookaheadTopIdx != nil) {
+                const uint32_t* h_la_idx = (const uint32_t*)[m.bufLookaheadTopIdx contents];
+                uint32_t la_ids[16];
+                uint32_t n_la = 0u;
+                uint32_t la_limit = (tk < 16u) ? tk : 16u;
+                uint32_t next_l = lb.nextExtMoeLayerIdx;
+                if (h_la_idx) {
+                    for (uint32_t k = 0u; k < la_limit; ++k) {
+                        uint32_t eid = h_la_idx[k];
+                        if (eid >= ne) continue;
+                        int dup = 0;
+                        for (uint32_t j = 0u; j < n_la; ++j) {
+                            if (la_ids[j] == eid) { dup = 1; break; }
+                        }
+                        if (dup) continue;
+                        uint64_t la_key = (((uint64_t)next_l) << 32) | (uint64_t)eid;
+                        if (prism_ext_hash_find(st, la_key) >= 0) continue;
+                        la_ids[n_la++] = eid;
+                    }
+                }
+                if (n_la > 0u) {
+                    (void)m.extMoePrefetchAsyncFn(m.extMoeUserCtx, next_l, la_ids, n_la, 1u);
+                }
+            }
+        }
+
         if (wave_unique == 0u || prism_ext_moe_fetch_and_populate_wave(m, lb, st, layer_idx, miss_cnt) != 0) {
             [next_enc endEncoding];
+            if (cmd_shared) [cmd_shared waitUntilCompleted];
             return -1;
         }
 
@@ -708,6 +776,7 @@ static inline int exec_external_tiered_moe_encode(
         void* dev_descs = [m.bufExtDescs contents];
         if (!dev_descs || [m.bufExtDescs length] < total_pairs * sizeof(C_MetalExtSlotDesc)) {
             [next_enc endEncoding];
+            if (cmd_shared) [cmd_shared waitUntilCompleted];
             return -1;
         }
         memcpy(dev_descs, st->h_descs, total_pairs * sizeof(C_MetalExtSlotDesc));
@@ -754,6 +823,7 @@ static inline int exec_external_tiered_moe_encode(
             [next_enc endEncoding];
             [next_cmd commit];
             [next_cmd waitUntilCompleted];
+            cmd_shared = nil;
             if ([next_cmd status] != MTLCommandBufferStatusCompleted) {
                 return -1;
             }
@@ -768,6 +838,44 @@ static inline int exec_external_tiered_moe_encode(
     *io_cmd = next_cmd;
     *io_enc = next_enc;
     return 0;
+}
+
+static inline int exec_external_tiered_moe_encode(
+    id<MTLCommandBuffer> __strong * io_cmd,
+    id<MTLComputeCommandEncoder> __strong * io_enc,
+    PrismMetalGraphModel* m,
+    PrismMetalLayerBuffers* lb,
+    uint32_t layer_idx,
+    id<MTLBuffer> moe_gu_in,
+    id<MTLBuffer> out_buf,
+    uint32_t eff_act,
+    uint32_t batch_size
+) {
+    if (!io_cmd || !io_enc || !*io_cmd || !*io_enc || !m || !lb) return -1;
+    if (!m.hasExtTieredMoe || !m.extPoolBuf || !m.extMoeState || m.extPoolNumSlots == 0u || !m.extMoeFetchFn ||
+        !g_p_moe_ext_gate_up_ggml || !g_p_moe_ext_down_reduce_ggml) {
+        [*io_enc endEncoding];
+        *io_enc = nil;
+        *io_cmd = nil;
+        return -1;
+    }
+
+    PrismMetalModelConfig c = m.cfg;
+    if (c.hidden_size == 0u || c.moe_inter_dim == 0u || c.moe_top_k == 0u || c.moe_num_experts == 0u ||
+        batch_size == 0u || m.extPoolNumSlots < c.moe_top_k) {
+        [*io_enc endEncoding];
+        *io_enc = nil;
+        *io_cmd = nil;
+        return -1;
+    }
+
+    id<MTLCommandBuffer> cmd_router = *io_cmd;
+    [*io_enc endEncoding];
+    *io_enc = nil;
+    *io_cmd = nil;
+    [cmd_router commit];
+    return exec_external_tiered_moe_after_router(
+        cmd_router, nil, io_cmd, io_enc, m, lb, layer_idx, moe_gu_in, out_buf, eff_act, batch_size, 0);
 }
 
 #endif /* PRISM_HAL_METAL_RUNTIME_EXT_MOE_H */

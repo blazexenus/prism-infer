@@ -3,7 +3,7 @@
 //! - Track 2: Safetensors `.prism v3` (`NvmeExpertBacking::open_prism_v3`) over `ExpertLayoutTable`.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use prism_hal::{AsyncStorageEngine, HalDevice};
 use prism_protocol::AccelBackend;
@@ -18,15 +18,48 @@ use crate::scheduler::expert_cache::tiered::{NvmeExpertBacking, TieredExpertPool
 use super::super::types::{NvmeExpertPager, NvmeMmapFallback};
 use super::moe::NvmeGgufExpertCollector;
 
+fn parse_nvme_ram_budget_override_bytes(raw: Option<&str>) -> Option<u64> {
+    const MIB: u64 = 1024 * 1024;
+    let mb = raw?.trim().parse::<u64>().ok()?;
+    (mb > 0).then(|| mb.saturating_mul(MIB))
+}
+
+fn resolve_nvme_ram_budget_override_from_env() -> Option<u64> {
+    // Cached process-level override (`PRISM_NVME_RAM_BUDGET_MB`).
+    // `clippy.toml` disallows `std::env::var` in library crates; `OnceLock` ensures at most one scan.
+    static CACHED: OnceLock<Option<u64>> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let val = std::env::vars_os().find_map(|(k, v)| {
+            (k == "PRISM_NVME_RAM_BUDGET_MB").then(|| v.to_string_lossy().into_owned())
+        });
+        parse_nvme_ram_budget_override_bytes(val.as_deref())
+    })
+}
+
 fn resolve_nvme_ram_budget_bytes_with_host(
     backend: AccelBackend,
     placement: &PlacementDecision,
     bytes_per_expert: u64,
     host_mem: HostMemorySnapshot,
+    env_override_bytes: Option<u64>,
 ) -> usize {
-    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
     const DEFAULT_NVME_LRU_BYTES: u64 = 8 * GIB;
     const METAL_UMA_NVME_RAM_CAP_BYTES: u64 = 4 * GIB;
+    const CUDA_WINDOWS_NVME_RAM_CAP_BYTES: u64 = 2_560 * MIB; // 2.5 GiB
+    const CUDA_LINUX_NVME_RAM_CAP_BYTES: u64 = 4 * GIB;
+
+    let top_k = placement
+        .expert_prefetch_plan
+        .as_ref()
+        .map_or(8, |p| p.active_experts_per_layer)
+        .max(8);
+    let min_read_through = (top_k as u64).saturating_mul(bytes_per_expert.max(1));
+
+    if let Some(override_bytes) = env_override_bytes {
+        return usize::try_from(override_bytes.max(min_read_through)).unwrap_or(usize::MAX);
+    }
 
     let plan_budget = placement
         .expert_prefetch_plan
@@ -38,9 +71,10 @@ fn resolve_nvme_ram_budget_bytes_with_host(
     let residency_budget = (placement.residency.pinned_ram_bytes > 0)
         .then_some(placement.residency.pinned_ram_bytes);
 
-    let requested = plan_budget
-        .or(residency_budget)
-        .or(pinned_budget)
+    let requested = [plan_budget, residency_budget, pinned_budget]
+        .into_iter()
+        .flatten()
+        .max()
         .unwrap_or(DEFAULT_NVME_LRU_BYTES);
 
     let safe_ceiling = if host_mem.total_ram_bytes > 0 {
@@ -55,18 +89,30 @@ fn resolve_nvme_ram_budget_bytes_with_host(
     };
 
     // On Apple Silicon UMA, MetalCausalGraph owns an up-to-18 GiB shared GPU expert LRU pool.
-    // Cap NvmeExpertPager's CPU RAM LRU to 4 GiB (while fitting at least max(top_k, 8) experts)
-    // so it acts strictly as a Direct-IO read-through L2 buffer without doubling UMA residency.
+    // On CUDA, CudaGraphModel owns an external GPU VRAM LRU expert pool.
+    // Cap NvmeExpertPager's CPU RAM LRU so it acts strictly as a bounded Direct-IO read-through
+    // L2 buffer without double-hoarding host RAM (Windows/WSL2 CUDA <= 2.5 GiB, native Linux CUDA <= 4 GiB,
+    // and <= free_ram / 4, while always fitting at least max(top_k, 8) experts).
+    // Note: `HostMemorySnapshot::probe()` sets `is_windows = true` on both Windows and WSL2 (`/dev/dxg`).
     let effective_ceiling = if backend == AccelBackend::Metal {
-        let top_k = placement
-            .expert_prefetch_plan
-            .as_ref()
-            .map_or(8, |p| p.active_experts_per_layer)
-            .max(8);
-        let min_read_through = (top_k as u64).saturating_mul(bytes_per_expert.max(1));
         let metal_cap = METAL_UMA_NVME_RAM_CAP_BYTES.max(min_read_through);
         safe_ceiling
             .min(metal_cap)
+            .max(min_read_through.min(requested))
+    } else if backend == AccelBackend::Cuda {
+        let platform_cap = if host_mem.is_windows {
+            CUDA_WINDOWS_NVME_RAM_CAP_BYTES
+        } else {
+            CUDA_LINUX_NVME_RAM_CAP_BYTES
+        };
+        let free_quarter_cap = if host_mem.total_ram_bytes > 0 && host_mem.free_ram_bytes > 0 {
+            host_mem.free_ram_bytes / 4
+        } else {
+            platform_cap
+        };
+        let cuda_cap = platform_cap.min(free_quarter_cap).max(min_read_through);
+        safe_ceiling
+            .min(cuda_cap)
             .max(min_read_through.min(requested))
     } else {
         safe_ceiling
@@ -85,6 +131,7 @@ fn resolve_nvme_ram_budget_bytes(
         placement,
         bytes_per_expert,
         HostMemorySnapshot::probe(),
+        resolve_nvme_ram_budget_override_from_env(),
     )
 }
 
@@ -341,16 +388,18 @@ mod tests {
     }
 
     #[test]
-    fn metal_uma_nvme_ram_budget_caps_at_4gib_while_preserving_cuda_and_cpu_budgets()
+    fn nvme_ram_budget_caps_metal_and_cuda_while_preserving_cpu_and_env_override()
     -> Result<(), Box<dyn std::error::Error>> {
-        use prism_protocol::HardwareConfig;
+        use prism_protocol::{HardwareConfig, ModelSpec};
 
-        use super::resolve_nvme_ram_budget_bytes_with_host;
+        use super::{
+            parse_nvme_ram_budget_override_bytes, resolve_nvme_ram_budget_bytes_with_host,
+        };
         use crate::placement::arbitrator::HostMemorySnapshot;
         use crate::placement::solver::solve_placement;
-        use prism_protocol::ModelSpec;
 
-        const GIB: usize = 1024 * 1024 * 1024;
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
         let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
         let arch = ModelArchConfig::from_json_str(
             r#"{
@@ -392,44 +441,106 @@ mod tests {
             plan.lru_cache_budget_bytes = (20 * GIB) as u64;
             plan.active_experts_per_layer = 4;
         }
-        let host_64g = HostMemorySnapshot {
+        let host_linux_64g = HostMemorySnapshot {
             total_ram_bytes: (64 * GIB) as u64,
             free_ram_bytes: (48 * GIB) as u64,
             is_windows: false,
         };
+        let host_win_32g = HostMemorySnapshot {
+            total_ram_bytes: (32 * GIB) as u64,
+            free_ram_bytes: (20 * GIB) as u64,
+            is_windows: true,
+        };
+        let host_win_tight_ram = HostMemorySnapshot {
+            total_ram_bytes: (16 * GIB) as u64,
+            free_ram_bytes: (6 * GIB) as u64,
+            is_windows: true,
+        };
 
+        // Metal UMA stays capped at 4 GiB.
         let metal_budget = resolve_nvme_ram_budget_bytes_with_host(
             AccelBackend::Metal,
             &placement,
-            16 * 1024 * 1024,
-            host_64g,
+            (16 * MIB) as u64,
+            host_linux_64g,
+            None,
         );
         assert_eq!(metal_budget, 4 * GIB);
 
         // Giant experts where max(top_k, 8) * bytes_per_expert > 4 GiB must still fit >= 8 experts.
-        let giant_expert_bytes = (768 * 1024 * 1024) as u64;
+        let giant_expert_bytes = (768 * MIB) as u64;
         let metal_giant = resolve_nvme_ram_budget_bytes_with_host(
             AccelBackend::Metal,
             &placement,
             giant_expert_bytes,
-            host_64g,
+            host_linux_64g,
+            None,
         );
         assert_eq!(metal_giant, 8 * giant_expert_bytes as usize);
 
-        // CUDA and CPU retain the full 20 GiB requested budget (within 24 GiB host cap).
-        let cuda_budget = resolve_nvme_ram_budget_bytes_with_host(
+        // CUDA caps default host RAM LRU to 4 GiB on Linux and 2.5 GiB on Windows (<= free_ram / 4).
+        let cuda_linux_budget = resolve_nvme_ram_budget_bytes_with_host(
             AccelBackend::Cuda,
             &placement,
-            16 * 1024 * 1024,
-            host_64g,
+            (16 * MIB) as u64,
+            host_linux_64g,
+            None,
         );
+        assert_eq!(cuda_linux_budget, 4 * GIB);
+
+        let cuda_win_budget = resolve_nvme_ram_budget_bytes_with_host(
+            AccelBackend::Cuda,
+            &placement,
+            (16 * MIB) as u64,
+            host_win_32g,
+            None,
+        );
+        assert_eq!(cuda_win_budget, 2_560 * MIB);
+
+        // Tight free RAM on Windows clamps CUDA LRU to free_ram / 4 (1.5 GiB < 2.5 GiB).
+        let cuda_win_tight = resolve_nvme_ram_budget_bytes_with_host(
+            AccelBackend::Cuda,
+            &placement,
+            (16 * MIB) as u64,
+            host_win_tight_ram,
+            None,
+        );
+        assert_eq!(cuda_win_tight, 1_536 * MIB);
+
+        // Giant experts on CUDA still satisfy min_read_through = max(top_k, 8) * bytes_per_expert.
+        let cuda_giant = resolve_nvme_ram_budget_bytes_with_host(
+            AccelBackend::Cuda,
+            &placement,
+            giant_expert_bytes,
+            host_linux_64g,
+            None,
+        );
+        assert_eq!(cuda_giant, 8 * giant_expert_bytes as usize);
+
+        // Explicit PRISM_NVME_RAM_BUDGET_MB override bypasses default CUDA cap.
+        assert_eq!(
+            parse_nvme_ram_budget_override_bytes(Some("6144")),
+            Some(6_144 * MIB as u64)
+        );
+        assert_eq!(parse_nvme_ram_budget_override_bytes(Some("0")), None);
+        assert_eq!(parse_nvme_ram_budget_override_bytes(Some("invalid")), None);
+        let cuda_override = resolve_nvme_ram_budget_bytes_with_host(
+            AccelBackend::Cuda,
+            &placement,
+            (16 * MIB) as u64,
+            host_win_32g,
+            Some(6_144 * MIB as u64),
+        );
+        assert_eq!(cuda_override, 6_144 * MIB);
+
+        // CPU retains the full 20 GiB requested budget (within 24 GiB host cap).
         let cpu_budget = resolve_nvme_ram_budget_bytes_with_host(
             AccelBackend::Cpu,
             &placement,
-            16 * 1024 * 1024,
-            host_64g,
+            (16 * MIB) as u64,
+            host_linux_64g,
+            None,
         );
-        assert_eq!(cuda_budget, 20 * GIB);
         assert_eq!(cpu_budget, 20 * GIB);
         Ok(())
     }

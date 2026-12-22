@@ -380,7 +380,10 @@ fn metal_graph_multi_slot_kv_and_kv_cache_dtypes_preserve_tenant_isolation()
             .as_ref()
             .ok_or("expected MetalCausalGraph on Apple Silicon")?;
         assert_eq!(graph.kv_cache_dtype(), raw_dtype);
-        assert_eq!(graph.kv_slot_count(), 4);
+        assert_eq!(
+            graph.kv_slot_count(),
+            prism_hal::metal_graph::PRISM_MAX_KV_SLOTS
+        );
 
         let radix = RadixPrefixCache::new(dev.clone(), 16, None);
         let env_a = EngineSubmitEnvelope {

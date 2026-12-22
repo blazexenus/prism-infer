@@ -258,10 +258,8 @@ static inline void prism_async_zero_range(
     if (!raw) return;
     size_t rem = buf_len - byte_off;
     size_t n = (len < rem) ? len : rem;
-    volatile uint8_t* p = (volatile uint8_t*)raw + byte_off;
-    for (size_t i = 0u; i < n; ++i) {
-        p[i] = 0u;
-    }
+    uint8_t* p = (uint8_t*)raw + byte_off;
+    (void)memset_s(p, (rsize_t)n, 0, (rsize_t)n);
 }
 
 static void zero_kv_token_pos_locked(
@@ -443,9 +441,12 @@ static int32_t kv_transfer_blocks(
                 max_tok_end = (uint32_t)te;
             }
         }
-        if (!is_export && max_tok_end > 0u && !prism_metal_ensure_kv_capacity(m, max_tok_end)) {
-            [m unlockModel];
-            return -1;
+        if (!is_export && max_tok_end > 0u) {
+            if (!prism_metal_ensure_kv_capacity(m, max_tok_end)) {
+                [m unlockModel];
+                return -1;
+            }
+            [m recordKvHighWater:max_tok_end forSlot:slot_idx];
         }
         uint32_t kv_dtype = m.cfg.kv_cache_dtype;
         int is_int8 = (kv_dtype == PRISM_KV_DTYPE_INT8);
@@ -560,12 +561,12 @@ static uint64_t gdn_state_bytes_locked(PrismMetalGraphModel* m, int* out_valid) 
         if (lb.layerKind != PRISM_METAL_LAYER_LINEAR_GDN) {
             continue;
         }
-        if (!lb.convState || !lb.ssmState) {
+        if (!lb.convState || !lb.ssmState || lb.convSlotBytes == 0u || lb.ssmSlotBytes == 0u) {
             valid = 0;
             break;
         }
-        total += (uint64_t)[lb.convState length];
-        total += (uint64_t)[lb.ssmState length];
+        total += (uint64_t)lb.convSlotBytes;
+        total += (uint64_t)lb.ssmSlotBytes;
     }
     if (out_valid) {
         *out_valid = valid;
@@ -605,17 +606,23 @@ static int32_t gdn_transfer_state(
             if (lb.layerKind != PRISM_METAL_LAYER_LINEAR_GDN) {
                 continue;
             }
-            size_t conv_len = (size_t)[lb.convState length];
-            size_t ssm_len = (size_t)[lb.ssmState length];
+            size_t conv_len = lb.convSlotBytes;
+            size_t ssm_len = lb.ssmSlotBytes;
+            size_t conv_off = (size_t)m.activeKvSlot * conv_len;
+            size_t ssm_off = (size_t)m.activeKvSlot * ssm_len;
+            if (conv_off + conv_len > [lb.convState length] || ssm_off + ssm_len > [lb.ssmState length]) {
+                [m unlockModel];
+                return -1;
+            }
             if (is_snapshot) {
-                memcpy(out_buf + cursor, [lb.convState contents], conv_len);
+                memcpy(out_buf + cursor, (const uint8_t*)[lb.convState contents] + conv_off, conv_len);
                 cursor += conv_len;
-                memcpy(out_buf + cursor, [lb.ssmState contents], ssm_len);
+                memcpy(out_buf + cursor, (const uint8_t*)[lb.ssmState contents] + ssm_off, ssm_len);
                 cursor += ssm_len;
             } else {
-                memcpy([lb.convState contents], in_buf + cursor, conv_len);
+                memcpy((uint8_t*)[lb.convState contents] + conv_off, in_buf + cursor, conv_len);
                 cursor += conv_len;
-                memcpy([lb.ssmState contents], in_buf + cursor, ssm_len);
+                memcpy((uint8_t*)[lb.ssmState contents] + ssm_off, in_buf + cursor, ssm_len);
                 cursor += ssm_len;
             }
         }

@@ -274,7 +274,7 @@ impl HfTokenizer {
             "qwen2" => Some(
                 r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
             ),
-            "qwen35" => Some(
+            "qwen35" | "qwen4" | "qwen4exp" => Some(
                 r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
             ),
             "llama-bpe" | "llama3" | "smaug-bpe" | "dbrx" | "falcon3" => Some(
@@ -1227,7 +1227,7 @@ mod tests {
     fn qwen_gguf_preserves_reasoning_boundaries_and_single_digits() -> Result<(), Box<dyn std::error::Error>> {
         let vocab = ["Ċ", "ĊĊ", "1", "2", "12", "<think>", "</think>"].iter()
             .enumerate().map(|(i, t)| (t.to_string(), i as u32)).collect();
-        for pre in ["qwen2", "qwen35"] {
+        for pre in ["qwen2", "qwen35", "qwen4", "qwen4exp"] {
             let pat = super::HfTokenizer::gguf_bpe_pre_pattern(pre)
                 .ok_or_else(|| format!("missing pattern for {pre}"))?;
             let tok = super::HfTokenizer::gguf_native_bpe(

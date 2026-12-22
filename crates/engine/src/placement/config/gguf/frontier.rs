@@ -204,24 +204,51 @@ pub(super) fn parse_gguf_frontier_config(
     let hc_lowrank = meta_usize(
         store,
         arch,
-        &["hc_lowrank", "hc.lowrank", "hyper_connection.lowrank"],
+        &[
+            "hc_lowrank",
+            "hc.lowrank",
+            "hyper_connection.lowrank",
+            "hyper_connection.low_rank",
+        ],
     )
     .or_else(|| is_qwen4.then(|| infer_qwen4_hc_lowrank(store)).flatten())
     .unwrap_or(0);
     let mut ple_layer_ids = meta_u32_vec(store, arch, &["ple_layer_ids", "ple.layer_ids"]);
     if ple_layer_ids.is_empty() && is_qwen4 {
+        let zero_based = meta_u32_vec(store, arch, &["ple.layers"]);
+        if !zero_based.is_empty() {
+            ple_layer_ids = zero_based.into_iter().map(|i| i.saturating_add(1)).collect();
+        }
+    }
+    if ple_layer_ids.is_empty() && is_qwen4 {
         for idx in 0..num_layers {
-            let prefix = format!("blk.{idx}.ple.");
-            if store.tensors.keys().any(|k| k.starts_with(&prefix)) {
+            let dot_pfx = format!("blk.{idx}.ple.");
+            let us_pfx = format!("blk.{idx}.ple_");
+            if store
+                .tensors
+                .keys()
+                .any(|k| k.starts_with(&dot_pfx) || k.starts_with(&us_pfx))
+            {
                 ple_layer_ids.push(idx + 1);
             }
         }
     }
+    let ngram_size_meta = meta_usize(store, arch, &["ngram_size", "ple.ngram_size"]);
+    let heads_per_ngram_meta = meta_usize(store, arch, &["heads_per_ngram", "ple.heads_per_ngram"]);
     let ple_embed_dim = meta_usize(
         store,
         arch,
         &["ple_embed_dim", "ple.embed_dim", "ple.head_dim", "ple_head_dim"],
     )
+    .or_else(|| {
+        if !is_qwen4 {
+            return None;
+        }
+        let per_head = meta_usize(store, arch, &["embedding_length_per_layer_input"])?;
+        let ng = ngram_size_meta.unwrap_or(3).max(2);
+        let hpn = heads_per_ngram_meta.unwrap_or(8).max(1);
+        per_head.checked_mul((ng - 1) * hpn)
+    })
     .or_else(|| is_qwen4.then(|| infer_qwen4_ple_embed_dim(store, num_layers)).flatten())
     .unwrap_or(0);
     let has_qwen4_ple = is_qwen4 && (!ple_layer_ids.is_empty() || ple_embed_dim > 0);
@@ -231,10 +258,8 @@ pub(super) fn parse_gguf_frontier_config(
         &["ple_conv_kernel_size", "ple.conv_kernel_size", "ple.conv_kernel"],
     )
     .unwrap_or(if has_qwen4_ple { 4 } else { 0 });
-    let ngram_size = meta_usize(store, arch, &["ngram_size", "ple.ngram_size"])
-        .unwrap_or(if has_qwen4_ple { 3 } else { 0 });
-    let heads_per_ngram = meta_usize(store, arch, &["heads_per_ngram", "ple.heads_per_ngram"])
-        .unwrap_or(if has_qwen4_ple { 8 } else { 0 });
+    let ngram_size = ngram_size_meta.unwrap_or(if has_qwen4_ple { 3 } else { 0 });
+    let heads_per_ngram = heads_per_ngram_meta.unwrap_or(if has_qwen4_ple { 8 } else { 0 });
     let ngram_vocab_size_base = meta_usize(
         store,
         arch,
@@ -253,6 +278,8 @@ pub(super) fn parse_gguf_frontier_config(
     let split_ngram_parts =
         meta_usize(store, arch, &["split_ngram_parts", "ple.split_ngram_parts"]).unwrap_or(0);
 
+    let raw_compress_ratios =
+        meta_u32_vec(store, arch, &["attention.compress_ratios", "compress_ratios"]);
     let indexer_budget = meta_usize(
         store,
         arch,
@@ -260,6 +287,7 @@ pub(super) fn parse_gguf_frontier_config(
             "indexer_budget",
             "attention.indexer_budget",
             "attention.indexer.budget",
+            "attention.indexer.top_k",
             "indexer.budget",
             "attention.index_topk",
         ],
@@ -277,6 +305,11 @@ pub(super) fn parse_gguf_frontier_config(
             "indexer.kpool",
         ],
     )
+    .or_else(|| {
+        is_qwen4
+            .then(|| raw_compress_ratios.iter().copied().find(|&r| r > 0))
+            .flatten()
+    })
     .unwrap_or(0);
     let indexer_n_heads = meta_usize(
         store,
@@ -311,6 +344,7 @@ pub(super) fn parse_gguf_frontier_config(
             "attention.indexer_head_dim",
             "attention.indexer_head_size",
             "attention.indexer_key_length",
+            "attention.indexer.key_length",
             "attention.indexer.head_dim",
             "indexer.head_dim",
             "indexer.head_size",
@@ -362,8 +396,11 @@ pub(super) fn parse_gguf_frontier_config(
         meta_usize(store, arch, &["attention.index_head_dim", "index_head_dim"]).unwrap_or(0);
     let index_topk =
         meta_usize(store, arch, &["attention.index_topk", "index_topk"]).unwrap_or(0);
-    let compress_ratios =
-        meta_u32_vec(store, arch, &["attention.compress_ratios", "compress_ratios"]);
+    let compress_ratios = if is_qwen4 && kv_lora_rank == 0 {
+        Vec::new()
+    } else {
+        raw_compress_ratios
+    };
 
     // 3. mHC + Engram + DSpark
     let mhc_streams = meta_usize(store, arch, &["mhc_streams", "mhc.streams"]).unwrap_or(0);

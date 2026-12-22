@@ -42,7 +42,7 @@ jobs:
         with:
           key: version-check-xtask
 
-      - name: Validate VERSION, Cargo.toml, tag, and label
+      - name: Validate VERSION, manifests, tag, and label
         id: meta
         run: cargo xtask verify-version
         env:
@@ -333,7 +333,9 @@ jobs:
               -v "$PWD:/workspace" \
               -w /workspace \
               "$image" \
-              nvcc -O3 -shared --cudart static -Xcompiler -fPIC \
+              nvcc -std=c++17 -O3 -shared --cudart static \
+                -Xcompiler -fPIC \
+                -Xcompiler "-include crates/hal/csrc/cuda/cuda_glibc_compat.h" \
                 -Icrates/hal/csrc -Icrates/hal/csrc/cuda \
                 -gencode arch=compute_75,code=sm_75 \
                 -gencode arch=compute_80,code=sm_80 \
@@ -344,7 +346,7 @@ jobs:
                 -gencode arch=compute_120,code=compute_120 \
                 -gencode arch=compute_120a,code=sm_120a \
                 crates/hal/csrc/prism_hal_cuda_plugin.cu \
-                -ldl -o "target/hal/${out_name}"
+                -ldl -lpthread -o "target/hal/${out_name}"
             docker rmi "$image" || true
             docker system prune -af || true
           }

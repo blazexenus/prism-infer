@@ -526,7 +526,8 @@ mod tests {
         assert_eq!(occ_probe.status, "in_use");
         drop(occupied);
 
-        let free_probe = probe_listen_port(&occ_addr);
+        // Probe an OS-assigned ephemeral port to avoid TOCTOU races with concurrent test listeners.
+        let free_probe = probe_listen_port("127.0.0.1:0");
         assert!(free_probe.available);
         assert!(!free_probe.in_use);
         assert_eq!(free_probe.status, "available");

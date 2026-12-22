@@ -73,6 +73,9 @@ fn rm_security_blocks_traversal_nested_and_requires_yes_noninteractive()
         hal_plugin_dir: None,
         exe_dir: None,
         env_hal_dir: None,
+        env_vram_budget_mb: None,
+        env_pinned_ram_budget_mb: None,
+        env_allow_degraded_offload: false,
         hf_token: None,
         modelscope_token: None,
     };

@@ -114,6 +114,13 @@ fn build_cli_context(cli: &Cli) -> CliContext {
         hal_plugin_dir: cli.hal_plugin_dir.clone(),
         exe_dir: current_exe_dir(),
         env_hal_dir: read_non_empty_env("PRISM_HAL_DIR").map(PathBuf::from),
+        env_vram_budget_mb: read_non_empty_env("PRISM_VRAM_BUDGET_MB")
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0),
+        env_pinned_ram_budget_mb: read_non_empty_env("PRISM_PINNED_RAM_BUDGET_MB")
+            .and_then(|raw| raw.trim().parse::<u64>().ok()),
+        env_allow_degraded_offload: read_non_empty_env("PRISM_ALLOW_DEGRADED_OFFLOAD")
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE")),
         hf_token: read_non_empty_env("HF_TOKEN"),
         modelscope_token: read_non_empty_env("MODELSCOPE_API_TOKEN"),
     }
@@ -291,8 +298,36 @@ async fn execute_serve(
         );
     }
 
-    let pool = Arc::new(ModelPool::with_run_mode(device, plan.hardware, plan.run_mode));
-    for (spec, prism_override) in plan.models {
+    let mut hardware_cfg = plan.hardware;
+    if hardware_cfg.vram_budget_mb.is_none()
+        && let Some(mb) = read_non_empty_env("PRISM_VRAM_BUDGET_MB")
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+    {
+        hardware_cfg.vram_budget_mb = Some(mb);
+    }
+    if hardware_cfg.pinned_ram_budget_mb.is_none()
+        && let Some(mb) = read_non_empty_env("PRISM_PINNED_RAM_BUDGET_MB")
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+    {
+        hardware_cfg.pinned_ram_budget_mb = Some(mb);
+    }
+
+    let allow_degraded_offload = read_non_empty_env("PRISM_ALLOW_DEGRADED_OFFLOAD")
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+    let effective_run_mode = if allow_degraded_offload {
+        prism_protocol::RunMode::OfflineBatch
+    } else {
+        plan.run_mode
+    };
+    let pool = Arc::new(ModelPool::with_run_mode(
+        device,
+        hardware_cfg,
+        effective_run_mode,
+    ));
+    for (mut spec, prism_override) in plan.models {
+        if allow_degraded_offload {
+            spec.hard_fuse_tpot_ms = spec.hard_fuse_tpot_ms.max(2_000);
+        }
         let state = pool.load_model(spec, prism_override.as_deref());
         tracing::info!(
             model_id = %state.model_id,
@@ -561,9 +596,35 @@ mod tests {
         assert!(matches!(
             bench.command,
             Commands::Bench(ref b)
-                if b.task == BenchTask::Embedding
+                if b.target.as_deref() == Some("m1")
+                    && b.task == BenchTask::Embedding
                     && b.format == BenchOutputFormat::Csv
                     && (b.mix_cancel_rate - 0.25).abs() < 1e-6
+        ));
+        let bench_msg = Cli::try_parse_from([
+            "prism", "bench", "m1", "--task", "messages", "--prediction", "fn main() {}",
+            "--output", "/tmp/bench.json",
+        ])?;
+        assert!(matches!(
+            bench_msg.command,
+            Commands::Bench(ref b)
+                if b.target.as_deref() == Some("m1")
+                    && b.task == BenchTask::Messages
+                    && b.prediction.as_deref() == Some("fn main() {}")
+                    && b.output.as_deref() == Some(std::path::Path::new("/tmp/bench.json"))
+        ));
+        let bench_floor = Cli::try_parse_from([
+            "prism", "bench", "--mode", "decode-floor", "--backend", "cpu", "--format", "json",
+            "--output", "/tmp/floor.json",
+        ])?;
+        assert!(matches!(
+            bench_floor.command,
+            Commands::Bench(ref b)
+                if b.target.is_none()
+                    && b.mode == prism_server::adapter::cli::bench::BenchMode::DecodeFloor
+                    && b.backend == "cpu"
+                    && b.format == BenchOutputFormat::Json
+                    && b.output.as_deref() == Some(std::path::Path::new("/tmp/floor.json"))
         ));
         assert!(Cli::try_parse_from(["prism", "embed", "m1", "hi"]).is_ok());
         assert!(Cli::try_parse_from(["prism", "rerank", "m1", "--query", "q", "d1"]).is_ok());

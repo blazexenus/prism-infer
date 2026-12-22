@@ -9,7 +9,8 @@ pub mod telemetry;
 pub use core::*;
 pub use dispatch::*;
 pub use kv_pool::{
-    BlockTable, GranulePagedKvAllocator, PagedKvLayout, PagedKvStats, ZERO_PADDING_BLOCK_ID,
+    BlockTable, CowPrefixStats, GranulePagedKvAllocator, PagedKvLayout, PagedKvStats,
+    ZERO_PADDING_BLOCK_ID, compute_prefix_block_hashes,
 };
 
 #[cfg(test)]

@@ -38,7 +38,7 @@ static int ensure_sample_buffers_locked(
     return 1;
 }
 
-static void encode_sample_logits(
+static inline void encode_sample_logits(
     id<MTLComputeCommandEncoder> enc,
     PrismMetalGraphModel* m,
     id<MTLBuffer> logits_buf,

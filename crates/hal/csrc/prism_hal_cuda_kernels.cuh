@@ -5,23 +5,46 @@
 #ifndef PRISM_HAL_CUDA_KERNELS_CUH
 #define PRISM_HAL_CUDA_KERNELS_CUH
 
+#define PRISM_GEMM_F32_TILE 32u
+
 __global__ static void k_gemm_f32(
     size_t m, size_t n, size_t k,
     const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ c,
     int trans_b
 ) {
-    size_t col = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    size_t row = (size_t)blockIdx.y * blockDim.y + threadIdx.y;
-    if (row >= m || col >= n) return;
-    const float* a_row = a + row * k;
+    __shared__ float s_a[PRISM_GEMM_F32_TILE][PRISM_GEMM_F32_TILE + 1u];
+    __shared__ float s_b[PRISM_GEMM_F32_TILE][PRISM_GEMM_F32_TILE + 1u];
+
+    const unsigned tx = threadIdx.x;
+    const unsigned ty = threadIdx.y;
+    const size_t col = (size_t)blockIdx.x * PRISM_GEMM_F32_TILE + tx;
+    const size_t row = (size_t)blockIdx.y * PRISM_GEMM_F32_TILE + ty;
+
     float acc = 0.0f;
-    if (trans_b) {
-        const float* b_row = b + col * k;
-        for (size_t p = 0; p < k; ++p) acc += a_row[p] * b_row[p];
-    } else {
-        for (size_t p = 0; p < k; ++p) acc += a_row[p] * b[p * n + col];
+    for (size_t k0 = 0; k0 < k; k0 += PRISM_GEMM_F32_TILE) {
+        const size_t a_col = k0 + tx;
+        s_a[ty][tx] = (row < m && a_col < k) ? a[row * k + a_col] : 0.0f;
+
+        if (trans_b) {
+            const size_t b_row = (size_t)blockIdx.x * PRISM_GEMM_F32_TILE + ty;
+            const size_t b_col = k0 + tx;
+            s_b[tx][ty] = (b_row < n && b_col < k) ? b[b_row * k + b_col] : 0.0f;
+        } else {
+            const size_t b_row = k0 + ty;
+            s_b[ty][tx] = (b_row < k && col < n) ? b[b_row * n + col] : 0.0f;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (unsigned p = 0u; p < PRISM_GEMM_F32_TILE; ++p) {
+            acc = fmaf(s_a[ty][p], s_b[p][tx], acc);
+        }
+        __syncthreads();
     }
-    c[row * n + col] = acc;
+
+    if (row < m && col < n) {
+        c[row * n + col] = acc;
+    }
 }
 
 __global__ static void k_gemv_f32_warp(

@@ -276,7 +276,8 @@ static inline int32_t prism_simd_dot_i8_i8(const int8_t* a, const int8_t* b, siz
     const __m512i sign_flip = _mm512_set1_epi8((char)0x80);
     __m512i sum_b = _mm512_setzero_si512();
     const __m512i ones_u8 = _mm512_set1_epi8(1);
-    for (; i + 64 <= n; i += 64) {
+    const size_t n64 = n & ~(size_t)63u;
+    for (; i < n64; i += 64) {
         __m512i va = _mm512_loadu_si512((const void*)(a + i));
         __m512i vb = _mm512_loadu_si512((const void*)(b + i));
         __m512i va_u = _mm512_xor_si512(va, sign_flip);
@@ -287,11 +288,13 @@ static inline int32_t prism_simd_dot_i8_i8(const int8_t* a, const int8_t* b, siz
 #elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_DOTPROD)
     int32x4_t acc0 = vdupq_n_s32(0);
     int32x4_t acc1 = vdupq_n_s32(0);
-    for (; i + 32 <= n; i += 32) {
+    const size_t n32 = n & ~(size_t)31u;
+    for (; i < n32; i += 32) {
         acc0 = vdotq_s32(acc0, vld1q_s8(a + i), vld1q_s8(b + i));
         acc1 = vdotq_s32(acc1, vld1q_s8(a + i + 16), vld1q_s8(b + i + 16));
     }
-    for (; i + 16 <= n; i += 16) {
+    const size_t n16 = n & ~(size_t)15u;
+    for (; i < n16; i += 16) {
         acc0 = vdotq_s32(acc0, vld1q_s8(a + i), vld1q_s8(b + i));
     }
     int32_t total = vaddvq_s32(vaddq_s32(acc0, acc1));
@@ -312,7 +315,8 @@ static inline float prism_simd_dot_i8_f32(const int8_t* w, const float* x, size_
 #if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
     __m512 acc0 = _mm512_setzero_ps();
     __m512 acc1 = _mm512_setzero_ps();
-    for (; j + 32 <= n; j += 32) {
+    const size_t n32 = n & ~(size_t)31u;
+    for (; j < n32; j += 32) {
         __m128i w8_0 = _mm_loadu_si128((const __m128i*)(w + j));
         __m128i w8_1 = _mm_loadu_si128((const __m128i*)(w + j + 16));
         __m512 wf0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(w8_0));
@@ -320,7 +324,8 @@ static inline float prism_simd_dot_i8_f32(const int8_t* w, const float* x, size_
         acc0 = _mm512_fmadd_ps(wf0, _mm512_loadu_ps(x + j), acc0);
         acc1 = _mm512_fmadd_ps(wf1, _mm512_loadu_ps(x + j + 16), acc1);
     }
-    for (; j + 16 <= n; j += 16) {
+    const size_t n16 = n & ~(size_t)15u;
+    for (; j < n16; j += 16) {
         __m128i w8_0 = _mm_loadu_si128((const __m128i*)(w + j));
         __m512 wf0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(w8_0));
         acc0 = _mm512_fmadd_ps(wf0, _mm512_loadu_ps(x + j), acc0);
@@ -329,14 +334,16 @@ static inline float prism_simd_dot_i8_f32(const int8_t* w, const float* x, size_
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
-    for (; j + 16 <= n; j += 16) {
+    const size_t n16 = n & ~(size_t)15u;
+    for (; j < n16; j += 16) {
         __m128i w8 = _mm_loadu_si128((const __m128i*)(w + j));
         __m256 wf0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w8));
         __m256 wf1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w8, 8)));
         acc0 = prism_fma_m256(wf0, _mm256_loadu_ps(x + j), acc0);
         acc1 = prism_fma_m256(wf1, _mm256_loadu_ps(x + j + 8), acc1);
     }
-    for (; j + 8 <= n; j += 8) {
+    const size_t n8 = n & ~(size_t)7u;
+    for (; j < n8; j += 8) {
         __m128i w8 = _mm_loadl_epi64((const __m128i*)(w + j));
         __m256 wf0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w8));
         acc0 = prism_fma_m256(wf0, _mm256_loadu_ps(x + j), acc0);
@@ -347,10 +354,12 @@ static inline float prism_simd_dot_i8_f32(const int8_t* w, const float* x, size_
     float32x4_t acc1 = vdupq_n_f32(0.0f);
     float32x4_t acc2 = vdupq_n_f32(0.0f);
     float32x4_t acc3 = vdupq_n_f32(0.0f);
-    for (; j + 16 <= n; j += 16) {
+    const size_t n16 = n & ~(size_t)15u;
+    for (; j < n16; j += 16) {
         prism_neon_fma_i8x16(vld1q_s8(w + j), x + j, &acc0, &acc1, &acc2, &acc3);
     }
-    for (; j + 8 <= n; j += 8) {
+    const size_t n8 = n & ~(size_t)7u;
+    for (; j < n8; j += 8) {
         int16x8_t w16 = vmovl_s8(vld1_s8(w + j));
         float32x4_t wf0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(w16)));
         float32x4_t wf1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(w16)));
@@ -372,7 +381,8 @@ static inline float prism_simd_dot_i8_f32(const int8_t* w, const float* x, size_
     sum = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(acc, zero, vlmax));
 #else
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-    for (; j + 4 <= n; j += 4) {
+    const size_t n4 = n & ~(size_t)3u;
+    for (; j < n4; j += 4) {
         acc0 += (float)w[j + 0] * x[j + 0];
         acc1 += (float)w[j + 1] * x[j + 1];
         acc2 += (float)w[j + 2] * x[j + 2];
@@ -398,7 +408,8 @@ static inline float prism_simd_dot_w4_interleaved_f32(
     __m512 acc1 = _mm512_setzero_ps();
     const __m128i mask0f = _mm_set1_epi8(0x0F);
     const __m128i bias8 = _mm_set1_epi8(8);
-    for (; j + 32 <= n; j += 32) {
+    const size_t n32 = n & ~(size_t)31u;
+    for (; j < n32; j += 32) {
         __m128i raw = _mm_loadu_si128((const __m128i*)(w_packed + (j >> 1)));
         __m128i lo = _mm_and_si128(raw, mask0f);
         __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f);
@@ -413,7 +424,8 @@ static inline float prism_simd_dot_w4_interleaved_f32(
     __m256 acc1 = _mm256_setzero_ps();
     const __m128i mask0f = _mm_set1_epi8(0x0F);
     const __m128i bias8 = _mm_set1_epi8(8);
-    for (; j + 32 <= n; j += 32) {
+    const size_t n32 = n & ~(size_t)31u;
+    for (; j < n32; j += 32) {
         __m128i raw = _mm_loadu_si128((const __m128i*)(w_packed + (j >> 1)));
         __m128i lo = _mm_and_si128(raw, mask0f);
         __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f);
@@ -432,7 +444,8 @@ static inline float prism_simd_dot_w4_interleaved_f32(
     float32x4_t acc3 = vdupq_n_f32(0.0f);
     const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
     const int8x16_t bias8 = vdupq_n_s8(8);
-    for (; j + 32 <= n; j += 32) {
+    const size_t n32 = n & ~(size_t)31u;
+    for (; j < n32; j += 32) {
         uint8x16_t raw = vld1q_u8(w_packed + (j >> 1));
         uint8x16_t lo = vandq_u8(raw, mask0f);
         uint8x16_t hi = vshrq_n_u8(raw, 4);
@@ -467,7 +480,8 @@ static inline float prism_simd_dot_w4_interleaved_f32(
     sum = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(acc, zero, vlmax));
     j = pairs * 2u;
 #endif
-    for (; j + 1 < n; j += 2) {
+    const size_t n2 = n & ~(size_t)1u;
+    for (; j < n2; j += 2) {
         uint8_t byte = w_packed[j >> 1];
         float w0 = (float)((int)(byte & 0x0Fu) - 8);
         float w1 = (float)((int)(byte >> 4) - 8);
@@ -547,7 +561,8 @@ static inline int prism_simd_gemv_w4a32(
                 );
             } else {
                 size_t j = start;
-                for (; j + 1 < end; j += 2) {
+                const size_t end_m1 = (end > 0u) ? (end - 1u) : 0u;
+                for (; j < end_m1; j += 2) {
                     uint8_t byte = w_row[j >> 1];
                     float w0 = (float)((int)(byte & 0x0Fu) - 8);
                     float w1 = (float)((int)(byte >> 4) - 8);
@@ -985,7 +1000,8 @@ static inline int prism_simd_gemv_q6_k(
 static inline float prism_simd_sum_f32(const float* x, size_t n) {
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     size_t i = 0u;
-    for (; i + 4u <= n; i += 4u) {
+    const size_t n4 = n & ~(size_t)3u;
+    for (; i < n4; i += 4u) {
         acc0 += x[i + 0u];
         acc1 += x[i + 1u];
         acc2 += x[i + 2u];
@@ -1090,7 +1106,8 @@ static inline int prism_simd_gemv_f32(
         const uint8_t* rb = raw_w + row * row_bytes;
         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
         size_t i = 0u;
-        for (; i + 4u <= in_dim; i += 4u) {
+        const size_t n4 = in_dim & ~(size_t)3u;
+        for (; i < n4; i += 4u) {
             acc0 += prism_simd_f32_le_to_f32(rb + (i + 0u) * 4u) * x[i + 0u];
             acc1 += prism_simd_f32_le_to_f32(rb + (i + 1u) * 4u) * x[i + 1u];
             acc2 += prism_simd_f32_le_to_f32(rb + (i + 2u) * 4u) * x[i + 2u];
@@ -1117,7 +1134,8 @@ static inline int prism_simd_gemv_f16(
         const uint8_t* rb = raw_w + row * row_bytes;
         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
         size_t i = 0u;
-        for (; i + 4u <= in_dim; i += 4u) {
+        const size_t n4 = in_dim & ~(size_t)3u;
+        for (; i < n4; i += 4u) {
             acc0 += prism_simd_f16_le_to_f32(rb + (i + 0u) * 2u) * x[i + 0u];
             acc1 += prism_simd_f16_le_to_f32(rb + (i + 1u) * 2u) * x[i + 1u];
             acc2 += prism_simd_f16_le_to_f32(rb + (i + 2u) * 2u) * x[i + 2u];
@@ -1144,7 +1162,8 @@ static inline int prism_simd_gemv_bf16(
         const uint8_t* rb = raw_w + row * row_bytes;
         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
         size_t i = 0u;
-        for (; i + 4u <= in_dim; i += 4u) {
+        const size_t n4 = in_dim & ~(size_t)3u;
+        for (; i < n4; i += 4u) {
             acc0 += prism_simd_bf16_le_to_f32(rb + (i + 0u) * 2u) * x[i + 0u];
             acc1 += prism_simd_bf16_le_to_f32(rb + (i + 1u) * 2u) * x[i + 1u];
             acc2 += prism_simd_bf16_le_to_f32(rb + (i + 2u) * 2u) * x[i + 2u];

@@ -4,6 +4,8 @@
 //! `/v1/embeddings`, `/v1/rerank`, `/v1/models`, `/healthz`, `/healthz/devices`, `/metrics`,
 //! `/admin/v1/topology`, `/admin/v1/models/reconcile`, and `/admin/v1/models/{model_id}/residency`.
 
+#[path = "chat/embed_batcher.rs"]
+pub(crate) mod embed_batcher;
 #[path = "chat/metrics.rs"]
 mod metrics;
 #[path = "chat/responses_acc.rs"]
@@ -164,6 +166,8 @@ fn build_devices_healthz_payload(state: &AppState) -> DevicesHealthzResponse {
         cublaslt_library: state.local_hardware_probe.cublaslt_library.clone(),
         cpu_simd_arch: state.local_hardware_probe.cpu_simd_arch.clone(),
         local_backends,
+        process_rss_bytes: crate::app::proc_metrics::sample_self_rss_bytes(),
+        process_open_fds: crate::app::proc_metrics::sample_self_open_fds(),
     }
 }
 
@@ -1855,19 +1859,34 @@ pub(crate) async fn handle_embeddings(
         state
             .request_tracker
             .begin_request(slot.shm_lease, slot.cancel, slot.permit);
-    let vegas_lease = slot.vegas_lease;
+    let _vegas_lease = slot.vegas_lease;
+    let cancel_flag = Arc::clone(worker_guard.cancel_flag());
 
-    let res = tokio::task::spawn_blocking(move || -> Result<(Vec<EmbeddingItem>, usize), InferError> {
-        let _vegas_lease = vegas_lease;
-        let mut items = Vec::with_capacity(inputs.len());
+    let batch_res = if inputs.is_empty() {
+        Ok(Vec::new())
+    } else if worker_guard.is_cancelled() {
+        Err(InferError::Cancelled)
+    } else {
+        state
+            .embed_batcher
+            .submit_retrieval(
+                spec.id.clone(),
+                no_disk_cache,
+                retrieval_engine,
+                pool,
+                inputs,
+                cancel_flag,
+            )
+            .await
+    };
+
+    let res = batch_res.and_then(|batch_out| {
+        if worker_guard.is_cancelled() {
+            return Err(InferError::Cancelled);
+        }
+        let mut items = Vec::with_capacity(batch_out.len());
         let mut total_tokens = 0usize;
-        for (idx, text) in inputs.into_iter().enumerate() {
-            if worker_guard.is_cancelled() {
-                worker_guard.mark_aborted();
-                return Err(InferError::Cancelled);
-            }
-            let (mut vec, toks) =
-                retrieval_engine.embed_text_with_policy(&pool, &text, no_disk_cache)?;
+        for (idx, (mut vec, toks)) in batch_out.into_iter().enumerate() {
             if let Some(d) = dims
                 && d > 0
                 && d < vec.len()
@@ -1891,14 +1910,18 @@ pub(crate) async fn handle_embeddings(
                 embedding,
             });
         }
-        worker_guard.mark_completed();
         Ok((items, total_tokens))
-    })
-    .await;
+    });
 
+    if res.is_ok() {
+        worker_guard.mark_completed();
+    } else if matches!(res, Err(InferError::Cancelled)) {
+        worker_guard.mark_aborted();
+    }
+    drop(worker_guard);
     http_guard.mark_finished();
     match res {
-        Ok(Ok((data, total_tokens))) => {
+        Ok((data, total_tokens)) => {
             if let Some(lease) = api_key_lease {
                 lease.record_tokens(total_tokens as u64);
             }
@@ -1930,7 +1953,7 @@ pub(crate) async fn handle_embeddings(
                 0,
             )
         }
-        Ok(Err(e @ InferError::PlacementFused(_))) => {
+        Err(e @ InferError::PlacementFused(_)) => {
             if let Ok(Some(resp)) = spillover_or_err_with_pii(
                 &state,
                 SpilloverTrigger::WakeWindowTimeout,
@@ -1947,8 +1970,7 @@ pub(crate) async fn handle_embeddings(
             }
             error_response(e)
         }
-        Ok(Err(e)) => error_response(e),
-        Err(e) => error_response(InferError::InvalidRequest(format!("worker join error: {e}"))),
+        Err(e) => error_response(e),
     }
 }
 

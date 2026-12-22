@@ -14,8 +14,10 @@ use crate::scheduler::{
 
 use super::StopTokenSet;
 use super::async_decode::MetalAsyncAdvanceArgs;
+use super::batch_decode::{BatchDecodeTicket, OwnedSampleParams};
 use super::metal_loop::{MetalGraphRunCtx, MetalStepTarget};
 use super::metal_prefill::PleUploadState;
+use super::varlen_batch::{VarlenStepTicket, VarlenTicketKind};
 use super::tree_verify::{
     SpecDraftPickParams, SpecDraftProposal, SpecVerifyEmitState, SpecVerifyExecArgs,
     choose_metal_spec_draft, dispatch_metal_spec_verify_step,
@@ -37,6 +39,7 @@ pub(super) struct MetalDecodeCtx<'a> {
     pub(super) wants_logprobs: bool,
     pub(super) allow_reuse: bool,
     pub(super) has_gdn: bool,
+    pub(super) has_shadow_state: bool,
     pub(super) has_mrope: bool,
     pub(super) mrope_sec: [u32; 2],
     pub(super) max_gen: usize,
@@ -108,6 +111,17 @@ impl CausalLmModel {
         let telemetry = crate::scheduler::telemetry::global_telemetry();
         let t_decode_start = Instant::now();
         let _decode_guard = self.enter_decode_guard();
+        let host_ple_required = self.gemma4_ple.is_some() && !graph.has_gpu_ple_table();
+        let varlen_eligible = !ctx.has_mrope;
+        let batch_eligible = !ctx.needs_host_logits_sampling
+            && !ctx.has_mrope
+            && graph.supports_batched_decode()
+            && (ctx.greedy_gpu || graph.supports_device_sampling())
+            && self.qwen4.is_none()
+            && self.nvme_pager.is_none()
+            && !self.has_qsa_layers
+            && grammar.is_none();
+        let _batch_decoder_guard = batch_eligible.then(|| self.batch_decode.enter_decoder());
 
         let mut generated_ids: Vec<u32> = Vec::new();
         let mut emitted_text = String::new();
@@ -169,7 +183,7 @@ impl CausalLmModel {
         let can_async_step = !ctx.needs_host_logits_sampling
             && graph.supports_async_device_sampling()
             && !ctx.has_mrope
-            && self.gemma4_ple.is_none()
+            && !host_ple_required
             && self.qwen4.as_ref().is_none_or(|q| q.ple_layers.is_empty());
 
         let mut decode_step_idx = 0u64;
@@ -222,8 +236,20 @@ impl CausalLmModel {
             }
             generated_ids.push(sampled);
 
+            let use_varlen_decode = varlen_eligible
+                && !can_speculate
+                && self.varlen_batch.is_active()
+                && generated_ids.len() < ctx.max_gen
+                && pos < graph.max_seq_len();
+            let use_batched_decode = !use_varlen_decode
+                && batch_eligible
+                && self.batch_decode.active_decoders() >= 2
+                && generated_ids.len() < ctx.max_gen
+                && pos < graph.max_seq_len();
             let use_async_step = can_async_step
                 && !can_speculate
+                && !use_varlen_decode
+                && !use_batched_decode
                 && generated_ids.len() < ctx.max_gen
                 && pos < graph.max_seq_len()
                 && !grammar
@@ -328,7 +354,7 @@ impl CausalLmModel {
                 break;
             }
 
-            if can_speculate && !spec_collapsed {
+            if can_speculate && !spec_collapsed && !use_batched_decode && !use_varlen_decode {
                 let proposal = choose_metal_spec_draft(
                     run.spec_cfg,
                     &mut budget_ctrl,
@@ -356,7 +382,7 @@ impl CausalLmModel {
                             sampled,
                             pos,
                             max_gen: ctx.max_gen,
-                            has_gdn: ctx.has_gdn,
+                            has_shadow_state: ctx.has_shadow_state,
                             has_sliding_window,
                             stop_tokens: ctx.stop_tokens,
                             tokenizer: &self.tokenizer,
@@ -417,6 +443,164 @@ impl CausalLmModel {
                 }
             }
 
+            if use_varlen_decode {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(InferError::Cancelled);
+                }
+                let ple_tok = scratch
+                    .ple
+                    .compute_step_ple_vec(sampled, graph.has_gpu_ple_table())?;
+                let wants_logits = ctx.needs_host_logits_sampling
+                    || grammar.is_some()
+                    || (!ctx.greedy_gpu && !graph.supports_device_sampling());
+                let sample_params = if ctx.greedy_gpu || wants_logits {
+                    None
+                } else {
+                    Some(OwnedSampleParams {
+                        temperature: params.temperature,
+                        top_p: params.top_p,
+                        min_p: params.min_p,
+                        top_k: u32::try_from(params.top_k).unwrap_or(u32::MAX),
+                        repetition_penalty: params.repetition_penalty,
+                        frequency_penalty: params.frequency_penalty,
+                        rng_seed: rng_state,
+                        history_tokens: generated_ids.clone(),
+                    })
+                };
+                *scratch.slot_dirtied = true;
+                let t_step = Instant::now();
+                let block_table = self
+                    .step_coordinator
+                    .plan_decode_step_and_block_table(step.req_id, pos + 1)?;
+                let outcome = self.varlen_batch.submit_and_wait_with_backend(
+                    graph,
+                    |prio| {
+                        let mut target = step;
+                        target.priority = prio;
+                        target.acquire(self, false)
+                    },
+                    cancel,
+                    VarlenStepTicket {
+                        req_id: step.req_id,
+                        seq_id: step.slot_idx,
+                        slot_idx: step.slot_idx,
+                        kind: VarlenTicketKind::Decode,
+                        priority: step.priority,
+                        start_pos: pos,
+                        tokens: vec![sampled],
+                        block_table,
+                        emit_final_output: true,
+                        wants_logits,
+                        vocab_size: self.arch.vocab_size,
+                        ple_batch: ple_tok,
+                        sample_params,
+                    },
+                )?;
+                scratch.ple.commit_step_ple_token(sampled);
+                if !ctx.greedy_gpu && !wants_logits && params.temperature > 1e-5 {
+                    step_xorshift64(&mut rng_state);
+                }
+                if let Some(src_logits) = outcome.logits.as_deref()
+                    && scratch.logits.len() >= src_logits.len()
+                {
+                    scratch.logits[..src_logits.len()].copy_from_slice(src_logits);
+                    device_sampled_ready = false;
+                } else if let Some(tok_out) = outcome.next_token {
+                    next_id = tok_out;
+                    device_sampled_ready = true;
+                }
+                kv_tokens.push(sampled);
+                pos += 1;
+                if ctx.has_gdn
+                    && ctx.allow_reuse
+                    && kv_tokens.len().is_multiple_of(DEFAULT_GDN_ANCHOR_INTERVAL)
+                {
+                    let _anchor_permit = step.acquire(self, false)?;
+                    self.capture_metal_gdn_anchor(
+                        graph,
+                        run.effective_salt,
+                        &kv_tokens,
+                        GdnAnchorBoundary::IntervalStep,
+                        false,
+                    )?;
+                }
+                self.step_coordinator.commit_decode_step(
+                    step.req_id,
+                    1,
+                    false,
+                    t_step.elapsed().as_micros() as u64,
+                );
+                continue;
+            }
+
+            if use_batched_decode {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(InferError::Cancelled);
+                }
+                // Compute Gemma-4 PLE vector on CPU lock-free BEFORE submitting the ticket (skipped when GPU-resident).
+                let ple_tok = if host_ple_required {
+                    scratch.ple.compute_gemma4_ple_vec(sampled)?
+                } else {
+                    None
+                };
+                let sample_params = if ctx.greedy_gpu {
+                    None
+                } else {
+                    Some(OwnedSampleParams {
+                        temperature: params.temperature,
+                        top_p: params.top_p,
+                        min_p: params.min_p,
+                        top_k: u32::try_from(params.top_k).unwrap_or(u32::MAX),
+                        repetition_penalty: params.repetition_penalty,
+                        frequency_penalty: params.frequency_penalty,
+                        rng_seed: rng_state,
+                        history_tokens: generated_ids.clone(),
+                    })
+                };
+                *scratch.slot_dirtied = true;
+                let t_step = Instant::now();
+                let _ = self.step_coordinator.plan_decode_step(step.req_id)?;
+                let tok_out = self.batch_decode.submit_and_wait(
+                    self,
+                    step,
+                    BatchDecodeTicket {
+                        slot_idx: step.slot_idx,
+                        priority: step.priority,
+                        token_id: sampled,
+                        pos,
+                        ple_tok,
+                        sample_params,
+                    },
+                )?;
+                if !ctx.greedy_gpu && params.temperature > 1e-5 {
+                    step_xorshift64(&mut rng_state);
+                }
+                next_id = tok_out;
+                device_sampled_ready = true;
+                kv_tokens.push(sampled);
+                pos += 1;
+                if ctx.has_gdn
+                    && ctx.allow_reuse
+                    && kv_tokens.len().is_multiple_of(DEFAULT_GDN_ANCHOR_INTERVAL)
+                {
+                    let _anchor_permit = step.acquire(self, false)?;
+                    self.capture_metal_gdn_anchor(
+                        graph,
+                        run.effective_salt,
+                        &kv_tokens,
+                        GdnAnchorBoundary::IntervalStep,
+                        false,
+                    )?;
+                }
+                self.step_coordinator.commit_decode_step(
+                    step.req_id,
+                    1,
+                    false,
+                    t_step.elapsed().as_micros() as u64,
+                );
+                continue;
+            }
+
             if cancel.load(Ordering::Acquire) {
                 return Err(InferError::Cancelled);
             }
@@ -438,10 +622,13 @@ impl CausalLmModel {
             *scratch.slot_dirtied = true;
             let t_step = Instant::now();
             let _ = self.step_coordinator.plan_decode_step(step.req_id)?;
-            scratch.ple.upload(graph, sampled)?;
             let decode_step = pos.saturating_sub(prompt_ids.len());
             let rope_pos = run.prepared.decode_rope_pos(decode_step);
-            if ctx.has_mrope && rope_pos != pos {
+            let use_mrope_embed = ctx.has_mrope && rope_pos != pos;
+            if host_ple_required || use_mrope_embed || scratch.ple.has_q4_ple() {
+                scratch.ple.upload(graph, sampled, use_mrope_embed)?;
+            }
+            if use_mrope_embed {
                 self.token_scaled_embed(sampled, scratch.mrope_tok_emb);
                 let rp = rope_pos as u32;
                 next_id = graph.forward_embed_mrope(
@@ -528,10 +715,11 @@ impl CausalLmModel {
             let _tail_permit = step.acquire(self, false)?;
             *scratch.slot_dirtied = true;
             let last_tok = generated_ids[generated_ids.len() - 1];
-            scratch.ple.upload(graph, last_tok)?;
             let decode_step = pos.saturating_sub(prompt_ids.len());
             let rope_pos = run.prepared.decode_rope_pos(decode_step);
-            if ctx.has_mrope && rope_pos != pos {
+            let use_mrope_embed = ctx.has_mrope && rope_pos != pos;
+            if use_mrope_embed {
+                scratch.ple.upload(graph, last_tok, true)?;
                 self.token_scaled_embed(last_tok, scratch.mrope_tok_emb);
                 let rp = rope_pos as u32;
                 let _ = graph.forward_embed_mrope(
@@ -541,7 +729,49 @@ impl CausalLmModel {
                     ctx.mrope_sec,
                     None,
                 )?;
+            } else if varlen_eligible && !can_speculate && self.varlen_batch.is_active() {
+                let block_table = self
+                    .step_coordinator
+                    .block_table_u32_for_request(step.req_id, pos + 1)?;
+                let ple_tok = scratch
+                    .ple
+                    .compute_step_ple_vec(last_tok, graph.has_gpu_ple_table())?;
+                let seqs = [prism_hal::metal_graph::VarlenSeqDesc {
+                    seq_id: step.slot_idx as u32,
+                    token_offset: 0,
+                    token_count: 1,
+                    start_pos: pos as u32,
+                    block_table_offset: 0,
+                    num_blocks: block_table.len() as u32,
+                }];
+                let toks = [last_tok];
+                let poses = [pos as u32];
+                let mask = [false];
+                let input = prism_hal::metal_graph::VarlenBatchInput {
+                    seqs: &seqs,
+                    block_tables: &block_table,
+                    token_ids: &toks,
+                    positions: &poses,
+                    output_mask: &mask,
+                    ple_tok_batch: ple_tok.as_deref(),
+                    sample_params: None,
+                };
+                match graph.forward_varlen_batch(&input, None, &mut []) {
+                    Ok(()) => {
+                        scratch.ple.commit_step_ple_token(last_tok);
+                    }
+                    Err(prism_hal::HalError::Unavailable(_)) => {
+                        if host_ple_required || scratch.ple.has_q4_ple() {
+                            scratch.ple.upload(graph, last_tok, false)?;
+                        }
+                        let _ = graph.forward_token(last_tok, pos, None)?;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             } else {
+                if host_ple_required || scratch.ple.has_q4_ple() {
+                    scratch.ple.upload(graph, last_tok, false)?;
+                }
                 let _ = graph.forward_token(last_tok, pos, None)?;
             }
             kv_tokens.push(last_tok);

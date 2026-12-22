@@ -4,6 +4,34 @@ use std::ffi::c_int;
 
 use libloading::Library;
 
+/// Returns the OS-specific NVIDIA CUDA driver library load candidates (including WSL2 `/usr/lib/wsl/lib`).
+pub const fn cuda_driver_library_candidates_for_os(is_windows: bool) -> &'static [&'static str] {
+    if is_windows {
+        &["nvcuda.dll"]
+    } else {
+        &["libcuda.so.1", "/usr/lib/wsl/lib/libcuda.so.1"]
+    }
+}
+
+/// Returns the driver-preferred `cuBLASLt` shared library candidates for the target OS.
+pub const fn cublaslt_library_candidates_for_os(
+    driver_version: Option<i32>,
+    is_windows: bool,
+) -> &'static [&'static str] {
+    let prefer_13 = matches!(driver_version, Some(v) if v >= 13000);
+    if is_windows {
+        if prefer_13 {
+            &["cublasLt64_13.dll", "cublasLt64_12.dll"]
+        } else {
+            &["cublasLt64_12.dll", "cublasLt64_13.dll"]
+        }
+    } else if prefer_13 {
+        &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"]
+    } else {
+        &["libcublasLt.so.12", "libcublasLt.so.13", "libcublasLt.so"]
+    }
+}
+
 /// Probes the host NVIDIA CUDA driver version (`cuDriverGetVersion`) without linking CUDA SDK.
 ///
 /// Returns `Some(version)` (e.g. `13050` for CUDA 13.5) when `rc == 0 && version > 0`, or `None`
@@ -12,13 +40,11 @@ pub fn probe_nvidia_cuda_driver_version() -> Option<i32> {
     if cfg!(target_os = "macos") {
         return None;
     }
-    let lib_name = if cfg!(target_os = "windows") {
-        "nvcuda.dll"
-    } else {
-        "libcuda.so.1"
-    };
+    let candidates = cuda_driver_library_candidates_for_os(cfg!(target_os = "windows"));
     unsafe {
-        let lib = Library::new(lib_name).ok()?;
+        let lib = candidates
+            .iter()
+            .find_map(|&name| Library::new(name).ok())?;
         let sym: libloading::Symbol<'_, unsafe extern "C" fn(*mut c_int) -> c_int> =
             lib.get(b"cuDriverGetVersion\0").ok()?;
         let mut version: c_int = 0;
@@ -40,18 +66,7 @@ pub fn probe_cublaslt_library(driver_version: Option<i32>) -> Option<&'static st
     if cfg!(target_os = "macos") {
         return None;
     }
-    let prefer_13 = matches!(driver_version, Some(v) if v >= 13000);
-    let candidates: &[&str] = if cfg!(target_os = "windows") {
-        if prefer_13 {
-            &["cublasLt64_13.dll", "cublasLt64_12.dll"]
-        } else {
-            &["cublasLt64_12.dll", "cublasLt64_13.dll"]
-        }
-    } else if prefer_13 {
-        &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"]
-    } else {
-        &["libcublasLt.so.12", "libcublasLt.so.13", "libcublasLt.so"]
-    };
+    let candidates = cublaslt_library_candidates_for_os(driver_version, cfg!(target_os = "windows"));
     candidates
         .iter()
         .copied()
@@ -149,5 +164,27 @@ pub fn cuda_plugin_plan_for_driver_os(
                 skipped: all_slots.into_iter().map(|s| (s, reason.clone())).collect(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_driver_candidates_include_wsl2_fallback_and_cublaslt_order_matches_driver() {
+        assert_eq!(cuda_driver_library_candidates_for_os(true), &["nvcuda.dll"]);
+        assert_eq!(
+            cuda_driver_library_candidates_for_os(false),
+            &["libcuda.so.1", "/usr/lib/wsl/lib/libcuda.so.1"]
+        );
+        assert_eq!(
+            cublaslt_library_candidates_for_os(Some(13050), false),
+            &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"]
+        );
+        assert_eq!(
+            cublaslt_library_candidates_for_os(Some(12080), false),
+            &["libcublasLt.so.12", "libcublasLt.so.13", "libcublasLt.so"]
+        );
     }
 }

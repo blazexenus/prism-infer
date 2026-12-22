@@ -220,3 +220,178 @@ fn modernbert_local_swa_masks_distant_tokens_and_loads_unprefixed()
     );
     Ok(())
 }
+
+#[test]
+fn modernbert_embed_batch_matches_single_embed_cosine_over_09999()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    write_synthetic_modernbert_dir(dir, "model.", 4, 2, 2, true)?;
+
+    let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+    let arch = ModelArchConfig::from_model_dir(dir)?;
+    let model = BertEncoderModel::load(&dev, dir, arch, QuantizationMode::Auto)?;
+
+    let texts = vec![
+        "a b".to_owned(),
+        "a b c d e".to_owned(),
+        "c d".to_owned(),
+        "b c d e f".to_owned(),
+    ];
+    let batched = model.embed_batch(&dev, &texts, None)?;
+    assert_eq!(batched.len(), texts.len());
+
+    for (text, (b_vec, b_toks)) in texts.iter().zip(batched.iter()) {
+        let (s_vec, s_toks) = model.embed(&dev, text, None)?;
+        assert_eq!(*b_toks, s_toks);
+        let dot: f32 = b_vec.iter().zip(s_vec.iter()).map(|(x, y)| x * y).sum();
+        assert!(
+            dot > 0.9999,
+            "expected cosine similarity > 0.9999 for '{text}', got {dot}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn modernbert_gpu_encoder_graph_matches_cpu_reference_swa_gqa_rope_geglu()
+-> Result<(), Box<dyn std::error::Error>> {
+    let auto_dev = HalDevice::initialize(AccelBackend::Auto, None)?;
+    if !auto_dev.supports_encoder_graph() {
+        return Ok(());
+    }
+    let cpu_dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let cfg = r#"{
+        "model_type": "modernbert",
+        "architectures": ["ModernBertForSequenceClassification"],
+        "vocab_size": 32,
+        "hidden_size": 32,
+        "intermediate_size": 48,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "norm_eps": 1e-5,
+        "max_position_embeddings": 128,
+        "local_attention": 8,
+        "global_attn_every_n_layers": 2,
+        "local_rope_theta": 10000.0,
+        "global_rope_theta": 160000.0
+    }"#;
+    std::fs::write(dir.join("config.json"), cfg)?;
+
+    let tok = r#"{
+        "added_tokens": [
+            {"id": 0, "content": "[PAD]", "special": true},
+            {"id": 1, "content": "[CLS]", "special": true},
+            {"id": 2, "content": "[SEP]", "special": true}
+        ],
+        "model": {
+            "type": "WordPiece",
+            "unk_token": "[UNK]",
+            "vocab": {
+                "[PAD]": 0, "[CLS]": 1, "[SEP]": 2, "[UNK]": 3,
+                "a": 4, "b": 5, "c": 6, "d": 7, "e": 8, "f": 9
+            }
+        }
+    }"#;
+    std::fs::write(dir.join("tokenizer.json"), tok)?;
+
+    let h = 32usize;
+    let q_dim = 32usize;
+    let kv_dim = 16usize;
+    let qkv_out = q_dim + 2 * kv_dim; // 64
+    let inter = 48usize;
+    let ones = vec![1.0f32; h];
+
+    let mut owned_tensors: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+        ("model.embeddings.tok_embeddings.weight".to_owned(), vec![32, h], make_f32(32 * h, 1, 0.035)),
+        ("model.embeddings.norm.weight".to_owned(), vec![h], ones.clone()),
+        ("model.embeddings.norm.bias".to_owned(), vec![h], make_f32(h, 2, 0.02)),
+        ("model.final_norm.weight".to_owned(), vec![h], ones.clone()),
+        ("model.final_norm.bias".to_owned(), vec![h], make_f32(h, 3, 0.02)),
+    ];
+    for idx in 0..4 {
+        let lp = format!("model.layers.{idx}");
+        if idx > 0 {
+            owned_tensors.push((format!("{lp}.attn_norm.weight"), vec![h], ones.clone()));
+            owned_tensors.push((format!("{lp}.attn_norm.bias"), vec![h], make_f32(h, 10 + idx, 0.02)));
+        }
+        owned_tensors.push((format!("{lp}.attn.Wqkv.weight"), vec![qkv_out, h], make_f32(qkv_out * h, 20 + idx, 0.03)));
+        owned_tensors.push((format!("{lp}.attn.Wqkv.bias"), vec![qkv_out], make_f32(qkv_out, 25 + idx, 0.02)));
+        owned_tensors.push((format!("{lp}.attn.Wo.weight"), vec![h, q_dim], make_f32(h * q_dim, 30 + idx, 0.03)));
+        owned_tensors.push((format!("{lp}.attn.Wo.bias"), vec![h], make_f32(h, 35 + idx, 0.02)));
+        owned_tensors.push((format!("{lp}.mlp_norm.weight"), vec![h], ones.clone()));
+        owned_tensors.push((format!("{lp}.mlp_norm.bias"), vec![h], make_f32(h, 40 + idx, 0.02)));
+        owned_tensors.push((format!("{lp}.mlp.Wi.weight"), vec![inter * 2, h], make_f32(inter * 2 * h, 50 + idx, 0.03)));
+        owned_tensors.push((format!("{lp}.mlp.Wi.bias"), vec![inter * 2], make_f32(inter * 2, 55 + idx, 0.02)));
+        owned_tensors.push((format!("{lp}.mlp.Wo.weight"), vec![h, inter], make_f32(h * inter, 60 + idx, 0.03)));
+        owned_tensors.push((format!("{lp}.mlp.Wo.bias"), vec![h], make_f32(h, 65 + idx, 0.02)));
+    }
+    owned_tensors.push(("head.dense.weight".to_owned(), vec![h, h], make_f32(h * h, 90, 0.04)));
+    owned_tensors.push(("head.norm.weight".to_owned(), vec![h], ones));
+    owned_tensors.push(("classifier.weight".to_owned(), vec![2, h], make_f32(2 * h, 91, 0.04)));
+    owned_tensors.push(("classifier.bias".to_owned(), vec![2], make_f32(2, 92, 0.02)));
+
+    let refs: Vec<(&str, Vec<usize>, Vec<f32>)> = owned_tensors
+        .iter()
+        .map(|(n, s, d)| (n.as_str(), s.clone(), d.clone()))
+        .collect();
+    write_safetensors(&dir.join("model.safetensors"), &refs)?;
+
+    let arch = ModelArchConfig::from_model_dir(dir)?;
+    let cpu_model = BertEncoderModel::load_cpu_reference(&cpu_dev, dir, arch.clone(), QuantizationMode::Float)?;
+    let gpu_model = BertEncoderModel::load(&auto_dev, dir, arch, QuantizationMode::Auto)?;
+
+    let mut texts = vec![
+        "a".to_owned(),
+        ["a"; 15].join(" "),
+        ["b"; 62].join(" "),
+        String::new(),
+    ];
+    texts.push("c d e f".to_owned());
+
+    let cpu_embs = cpu_model.embed_batch(&cpu_dev, &texts, None)?;
+    let gpu_embs = gpu_model.embed_batch(&auto_dev, &texts, None)?;
+    assert_eq!(cpu_embs.len(), gpu_embs.len());
+    for (idx, ((cv, clen), (gv, glen))) in cpu_embs.iter().zip(gpu_embs.iter()).enumerate() {
+        assert_eq!(clen, glen);
+        let cos: f32 = cv.iter().zip(gv.iter()).map(|(x, y)| x * y).sum();
+        let max_diff = cv
+            .iter()
+            .zip(gv.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("ModernBERT seq[{idx}] len={clen}: cos={cos:.7}, max_abs_diff={max_diff:.7}");
+        assert!(cos >= 0.9995, "ModernBERT seq {idx} cos={cos} < 0.9995");
+        assert!(max_diff < 1e-2, "ModernBERT seq {idx} max_diff={max_diff} >= 1e-2");
+    }
+
+    let cpu_mat = cpu_model.embed_batch(&cpu_dev, &texts, Some(16))?;
+    let gpu_mat = gpu_model.embed_batch(&auto_dev, &texts, Some(16))?;
+    for (idx, ((cv, _), (gv, _))) in cpu_mat.iter().zip(gpu_mat.iter()).enumerate() {
+        assert_eq!(gv.len(), 16);
+        let cos: f32 = cv.iter().zip(gv.iter()).map(|(x, y)| x * y).sum();
+        assert!(cos >= 0.9995, "ModernBERT matryoshka seq {idx} cos={cos} < 0.9995");
+    }
+
+    let docs = vec![
+        "b c d".to_owned(),
+        ["a b c d"; 10].join(" "),
+        "e f".to_owned(),
+        "d".to_owned(),
+    ];
+    let (gpu_scores, gpu_toks) = gpu_model.rerank_batch(&auto_dev, "a b", &docs)?;
+    let mut cpu_toks = 0usize;
+    for (idx, doc) in docs.iter().enumerate() {
+        let (cs, ct) = cpu_model.rerank_score(&cpu_dev, "a b", doc)?;
+        cpu_toks += ct;
+        let diff = (gpu_scores[idx] - cs).abs();
+        eprintln!("ModernBERT rerank[{idx}]: cpu={cs:.6}, gpu={:.6}, diff={diff:.7}", gpu_scores[idx]);
+        assert!(diff < 1e-2, "ModernBERT rerank[{idx}] diff={diff} >= 1e-2");
+    }
+    assert_eq!(gpu_toks, cpu_toks);
+    Ok(())
+}

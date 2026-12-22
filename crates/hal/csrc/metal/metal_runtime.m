@@ -11,7 +11,7 @@ static void encode_rmsnorm(
     float eps,
     uint32_t wht_block
 ) {
-    C_NormParams np = { n, eps, adaptive_wht_block(n, wht_block) };
+    C_NormParams np = { n, eps, adaptive_wht_block(n, wht_block), 0u };
     [enc setComputePipelineState:g_p_rmsnorm];
     [enc setBuffer:x_buf offset:0 atIndex:0];
     [enc setBuffer:w_buf offset:0 atIndex:1];
@@ -245,11 +245,13 @@ static void encode_gdn_layer(
         encode_gemv_quant_spec_off(enc, m, prism_quant_spec_uses_wht(sb) ? norm_wht : norm_raw, 0u, lb.gdnInBW, lb.gdnInBS, nil, m.bufGdnB, 0u, c.gdn_num_v_heads, h, c.group_size, sb, 0u);
     }
 
+    NSUInteger conv_slot_off = (NSUInteger)((size_t)m.activeKvSlot * lb.convSlotBytes);
+    NSUInteger ssm_slot_off = (NSUInteger)((size_t)m.activeKvSlot * lb.ssmSlotBytes);
     C_GdnConvParams cp = { conv_dim, c.gdn_conv_kernel, reset_state, 1u, 0u };
     [enc setComputePipelineState:g_p_gdn_conv];
     [enc setBuffer:qkv_buf offset:0 atIndex:0];
     [enc setBuffer:lb.gdnConv1dW offset:0 atIndex:1];
-    [enc setBuffer:lb.convState offset:0 atIndex:2];
+    [enc setBuffer:lb.convState offset:conv_slot_off atIndex:2];
     [enc setBytes:&cp length:sizeof(cp) atIndex:3];
     [enc dispatchThreads:MTLSizeMake(conv_dim, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(conv_dim < 256u ? conv_dim : 256u, 1, 1)];
@@ -259,17 +261,30 @@ static void encode_gdn_layer(
         c.gdn_num_k_heads, c.gdn_k_head_dim, c.gdn_num_v_heads, c.gdn_v_head_dim,
         key_dim, gdn_flags, 1u, 0u, 0u
     };
-    [enc setComputePipelineState:g_p_gdn_recur];
-    [enc setBuffer:qkv_buf offset:0 atIndex:0];
-    [enc setBuffer:a_buf offset:a_off atIndex:1];
-    [enc setBuffer:b_buf offset:b_off atIndex:2];
-    [enc setBuffer:lb.gdnALog offset:0 atIndex:3];
-    [enc setBuffer:lb.gdnDtBias offset:0 atIndex:4];
-    [enc setBuffer:lb.ssmState offset:0 atIndex:5];
-    [enc setBuffer:m.bufGdnOut offset:0 atIndex:6];
-    [enc setBytes:&rp length:sizeof(rp) atIndex:7];
     uint32_t v_tiles = (c.gdn_v_head_dim + 31u) / 32u;
-    [enc dispatchThreadgroups:MTLSizeMake(c.gdn_num_v_heads * v_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    if (c.gdn_k_head_dim <= 128u && g_p_gdn_recur_decode != nil) {
+        [enc setComputePipelineState:g_p_gdn_recur_decode];
+        [enc setBuffer:qkv_buf offset:0 atIndex:0];
+        [enc setBuffer:a_buf offset:a_off atIndex:1];
+        [enc setBuffer:b_buf offset:b_off atIndex:2];
+        [enc setBuffer:lb.gdnALog offset:0 atIndex:3];
+        [enc setBuffer:lb.gdnDtBias offset:0 atIndex:4];
+        [enc setBuffer:lb.ssmState offset:ssm_slot_off atIndex:5];
+        [enc setBuffer:m.bufGdnOut offset:0 atIndex:6];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(c.gdn_num_v_heads * v_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        [enc setComputePipelineState:g_p_gdn_recur];
+        [enc setBuffer:qkv_buf offset:0 atIndex:0];
+        [enc setBuffer:a_buf offset:a_off atIndex:1];
+        [enc setBuffer:b_buf offset:b_off atIndex:2];
+        [enc setBuffer:lb.gdnALog offset:0 atIndex:3];
+        [enc setBuffer:lb.gdnDtBias offset:0 atIndex:4];
+        [enc setBuffer:lb.ssmState offset:ssm_slot_off atIndex:5];
+        [enc setBuffer:m.bufGdnOut offset:0 atIndex:6];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(c.gdn_num_v_heads * v_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
 
     PrismMetalQuantSpec sout = lb.slotQuants.slots[SLOT_GDN_OUT];
     int out_wht_on = prism_quant_spec_uses_wht(sout);
@@ -487,7 +502,7 @@ static void encode_lm_head_projection_off(
         encode_gemv_quant_spec_off(
             enc, m, norm_buf, norm_off, m.lmHeadW, m.lmHeadS, nil, m.bufLogits, 0u,
             c.vocab_size, h, lm_gs, m.lmHeadQuant, 0u);
-    } else {
+    } else if (m.embedF16) {
         C_GemvF16Params pf = { c.vocab_size, h };
         [enc setComputePipelineState:g_p_gemv_f16];
         [enc setBuffer:norm_buf offset:norm_off atIndex:0];
@@ -496,6 +511,8 @@ static void encode_lm_head_projection_off(
         [enc setBytes:&pf length:sizeof(pf) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake((c.vocab_size + 7u) / 8u, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        m.encodeError = YES;
     }
 }
 
@@ -546,14 +563,7 @@ static int encode_qwen4_single_token(
             memcpy(dst + (size_t)s * h, custom_embed, (size_t)h * sizeof(float));
         }
     } else {
-        [enc setComputePipelineState:g_p_q4_embed];
-        [enc setBuffer:m.embedF16 offset:0 atIndex:0];
-        [enc setBuffer:m.bufHcStreams offset:0 atIndex:1];
-        [enc setBytes:&token_id length:sizeof(token_id) atIndex:2];
-        [enc setBytes:&h length:sizeof(h) atIndex:3];
-        [enc setBytes:&hc length:sizeof(hc) atIndex:4];
-        [enc setBytes:&emb_scale length:sizeof(emb_scale) atIndex:5];
-        [enc dispatchThreads:MTLSizeMake(h, 1, 1) threadsPerThreadgroup:MTLSizeMake(h < 256u ? h : 256u, 1, 1)];
+        encode_embed_lookup_single(enc, m, m.bufHcStreams, token_id, hc, emb_scale);
     }
 
     int hc_pre_normed = 0;
@@ -562,9 +572,11 @@ static int encode_qwen4_single_token(
 
         id<MTLBuffer> q4_ple_src = lb.q4PleEmbed ? lb.q4PleEmbed : m.bufQ4PleEmbed;
         if (lb.hasQ4Ple && lb.q4PleKeyW && q4_ple_src) {
-            uint32_t reset_state = (pos == 0u || lb.q4PleNeedsReset || pos != lb.q4PleNextPos) ? 1u : 0u;
+            uint32_t q4_slot = m.activeKvSlot;
+            NSUInteger q4_ring_off = (NSUInteger)((size_t)q4_slot * lb.q4PleSlotRingBytes);
+            uint32_t reset_state = (pos == 0u || [lb q4PleNeedsResetForSlot:q4_slot] || pos != [lb q4PleNextPosForSlot:q4_slot]) ? 1u : 0u;
             uint32_t cur = (lb.q4PleStateLen > 0u)
-                ? (reset_state ? 0u : (lb.q4PleConvCursor % lb.q4PleStateLen))
+                ? (reset_state ? 0u : ([lb q4PleConvCursorForSlot:q4_slot] % lb.q4PleStateLen))
                 : 0u;
             uint32_t pe = lb.q4PleEmbedDim;
             PrismMetalQuantSpec pqk = { lb.q4PleKeyW4 ? PRISM_METAL_QUANT_W4_HADAMARD_128 : PRISM_METAL_QUANT_W8, 0u };
@@ -586,17 +598,17 @@ static int encode_qwen4_single_token(
             [enc setBuffer:lb.q4PleNormQuery offset:0 atIndex:3];
             [enc setBuffer:lb.q4PleNormConv offset:0 atIndex:4];
             [enc setBuffer:lb.q4PleConvW offset:0 atIndex:5];
-            [enc setBuffer:lb.q4PleConvRing offset:0 atIndex:6];
+            [enc setBuffer:lb.q4PleConvRing offset:q4_ring_off atIndex:6];
             [enc setBuffer:m.bufHcStreams offset:0 atIndex:7];
             [enc setBytes:&pp length:sizeof(pp) atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(hc, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             if (lb.q4PleStateLen > 0u) {
-                lb.q4PleConvCursor = (cur + 1u) % lb.q4PleStateLen;
+                [lb setQ4PleConvCursor:((cur + 1u) % lb.q4PleStateLen) forSlot:q4_slot];
             } else {
-                lb.q4PleConvCursor = 0u;
+                [lb setQ4PleConvCursor:0u forSlot:q4_slot];
             }
-            lb.q4PleNeedsReset = NO;
-            lb.q4PleNextPos = pos + 1u;
+            [lb setQ4PleNeedsReset:NO forSlot:q4_slot];
+            [lb setQ4PleNextPos:(pos + 1u) forSlot:q4_slot];
             hc_pre_normed = 0;
         }
 
@@ -635,6 +647,7 @@ static int encode_qwen4_single_token(
             || (has_moe && prism_quant_spec_uses_wht(lb.moeGuQuant));
         encode_q4_hc_read(enc, m, lb.q4MlpHcNorm, lb.q4MlpHcDownF16, lb.q4MlpHcUpF16, lb.q4MlpHcInjF16, m.bufX, m.bufNorm, mlp_wht ? wht : 1u, 1u, 1);
 
+        int dense_overlapped = 0;
         if (has_moe) {
             if (lb.moeExternalTiered != 0u && !prism_ext_moe_ensure_batch_buffers_locked(m, 1u)) {
                 if (*io_enc) { [*io_enc endEncoding]; *io_enc = nil; }
@@ -671,15 +684,19 @@ static int encode_qwen4_single_token(
             id<MTLBuffer> moe_in = prism_quant_spec_uses_wht(lb.moeGuQuant) ? m.bufNorm : m.bufX;
             if (lb.moeExternalTiered != 0u) {
                 uint32_t eff_act = effective_mlp_act_kind(c);
-                if (exec_external_tiered_moe_encode(io_cmd, io_enc, m, lb, l, moe_in, m.bufMoeOut, eff_act, 1u) != 0) {
+                int has_la = encode_ext_moe_lookahead_router_if_enabled(enc, m, lb, m.bufX, 1u);
+                if (exec_external_tiered_moe_with_overlap(
+                        io_cmd, io_enc, m, lb, l, moe_in, m.bufMoeOut, eff_act, 1u,
+                        has_dense, m.bufX, m.bufNorm, m.bufMoeH1, has_la) != 0) {
                     return -1;
                 }
                 enc = *io_enc;
+                dense_overlapped = has_dense;
             } else {
                 encode_moe_experts_token(enc, m, lb, moe_in, 0u, m.bufMoeOut);
             }
         }
-        if (has_dense) {
+        if (has_dense && !dense_overlapped) {
             encode_dense_mlp_stage(enc, m, lb, m.bufX, m.bufNorm, has_moe ? m.bufMoeH1 : m.bufMoeOut, 0u, 1u);
         }
 
@@ -757,6 +774,7 @@ static int encode_single_token_mrope(
     uint32_t mrope_s1
 ) {
     id<MTLComputeCommandEncoder> enc = *io_enc;
+    [m recordKvHighWater:(pos + 1u) forSlot:m.activeKvSlot];
     if (m.cfg.qwen4_hc_count > 0u && m.q4FinalHcNorm) {
         return encode_qwen4_single_token(
             io_cmd, io_enc, m, token_id, pos, compute_logits, compute_argmax, custom_embed, argmax_slot,
@@ -770,16 +788,13 @@ static int encode_single_token_mrope(
         memcpy([m.bufX contents], custom_embed, (size_t)h * sizeof(float));
     } else {
         float emb_scale = (c.embed_scale > 0.0f) ? c.embed_scale : 1.0f;
-        [enc setComputePipelineState:g_p_embed];
-        [enc setBuffer:m.embedF16 offset:0 atIndex:0];
-        [enc setBuffer:m.bufX offset:0 atIndex:1];
-        [enc setBytes:&token_id length:sizeof(token_id) atIndex:2];
-        [enc setBytes:&h length:sizeof(h) atIndex:3];
-        [enc setBytes:&emb_scale length:sizeof(emb_scale) atIndex:4];
-        [enc dispatchThreads:MTLSizeMake(h, 1, 1) threadsPerThreadgroup:MTLSizeMake(h < 256u ? h : 256u, 1, 1)];
+        encode_embed_lookup_single(enc, m, m.bufX, token_id, 1u, emb_scale);
     }
 
     if (c.ple_dim > 0u && m.pleModelProjW && m.bufPleCtx && m.bufPleTok) {
+        if (m.pleTableBuf != nil && custom_embed == NULL) {
+            encode_ple_table_lookup(enc, m, &token_id, 1u, m.bufPleTok);
+        }
         PrismMetalQuantSpec pm_q = prism_decode_ple_quant_spec(m.pleModelProjW4);
         id<MTLBuffer> pm_in = m.bufX;
         if (prism_quant_spec_uses_wht(pm_q)) {
@@ -788,7 +803,7 @@ static int encode_single_token_mrope(
         }
         uint32_t total_ple = c.num_layers * c.ple_dim;
         encode_gemv_quant_spec_off(enc, m, pm_in, 0u, m.pleModelProjW, m.pleModelProjS, nil, m.bufPleCtx, 0u, total_ple, h, c.group_size, pm_q, 0u);
-        C_PleCombP pcp = { c.ple_dim, 1.0f / sqrtf((float)h), c.rms_norm_eps };
+        C_PleCombP pcp = { c.ple_dim, 1.0f / sqrtf((float)h), c.rms_norm_eps, c.num_layers };
         [enc setComputePipelineState:g_p_ple_combine];
         [enc setBuffer:m.bufPleCtx offset:0 atIndex:0];
         [enc setBuffer:m.bufPleTok offset:0 atIndex:1];
@@ -1141,7 +1156,7 @@ int prism_metal_graph_verify_tokens(
                     enc, m, m.q4FinalHcNorm, m.q4FinalHcDownF16, m.q4FinalHcUpF16,
                     nil, nil, m.bufNorm, lm_wht, 0u, 0, num_tokens);
             } else {
-                C_NormParams np_f = { h, c.rms_norm_eps, lm_wht };
+                C_NormParams np_f = { h, c.rms_norm_eps, lm_wht, 0u };
                 [enc setComputePipelineState:g_p_rmsnorm];
                 [enc setBuffer:m.bufX offset:0 atIndex:0];
                 [enc setBuffer:m.finalNorm offset:0 atIndex:1];
@@ -1155,7 +1170,7 @@ int prism_metal_graph_verify_tokens(
                 encode_gemm_quant_batch_spec_off(
                     enc, m, m.bufNorm, 0u, m.lmHeadW, m.lmHeadS, nil, m.bufVerifyLogits, 0u,
                     c.vocab_size, h, lm_gs, m.lmHeadQuant, 0u, num_tokens);
-            } else {
+            } else if (m.embedF16) {
                 C_GemvQuantParams pf = { c.vocab_size, h, 0u, 0u, 0u, 0u, num_tokens, 0u, 0u };
                 [enc setComputePipelineState:g_p_gemm_f16_batch];
                 [enc setBuffer:m.bufNorm offset:0 atIndex:0];
@@ -1164,6 +1179,8 @@ int prism_metal_graph_verify_tokens(
                 [enc setBytes:&pf length:sizeof(pf) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((c.vocab_size + 3u) / 4u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                m.encodeError = YES;
             }
 
             if (c.final_logit_softcap > 0.0f) {
@@ -1275,7 +1292,7 @@ int32_t prism_metal_graph_verify_tree_tokens(
         uint32_t lm_wht = (m.lmHeadW && !m.lmHeadNoWht && prism_quant_spec_uses_wht(m.lmHeadQuant))
             ? adaptive_wht_block(h, wht)
             : 1u;
-        C_NormParams np_f = { h, c.rms_norm_eps, lm_wht };
+        C_NormParams np_f = { h, c.rms_norm_eps, lm_wht, 0u };
         [enc setComputePipelineState:g_p_rmsnorm];
         [enc setBuffer:m.bufX offset:0 atIndex:0];
         [enc setBuffer:m.finalNorm offset:0 atIndex:1];
@@ -1288,7 +1305,7 @@ int32_t prism_metal_graph_verify_tree_tokens(
             encode_gemm_quant_batch_spec_off(
                 enc, m, m.bufNorm, 0u, m.lmHeadW, m.lmHeadS, nil, m.bufVerifyLogits, 0u,
                 c.vocab_size, h, lm_gs, m.lmHeadQuant, 0u, num_tokens);
-        } else {
+        } else if (m.embedF16) {
             C_GemvQuantParams pf = { c.vocab_size, h, 0u, 0u, 0u, 0u, num_tokens, 0u, 0u };
             [enc setComputePipelineState:g_p_gemm_f16_batch];
             [enc setBuffer:m.bufNorm offset:0 atIndex:0];
@@ -1297,6 +1314,8 @@ int32_t prism_metal_graph_verify_tree_tokens(
             [enc setBytes:&pf length:sizeof(pf) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((c.vocab_size + 3u) / 4u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            m.encodeError = YES;
         }
 
         if (c.final_logit_softcap > 0.0f) {
@@ -1344,8 +1363,13 @@ int prism_metal_graph_shadow_capture(uint64_t model_handle) {
         [m lockModel];
         prism_metal_drain_pending_async_locked(m);
         for (PrismMetalLayerBuffers* lb in m.layers) {
-            if (lb.convState) {
-                NSUInteger len = [lb.convState length];
+            if (lb.convState && lb.convSlotBytes > 0u) {
+                NSUInteger len = (NSUInteger)lb.convSlotBytes;
+                size_t off = (size_t)m.activeKvSlot * lb.convSlotBytes;
+                if (off + lb.convSlotBytes > [lb.convState length]) {
+                    [m unlockModel];
+                    return -1;
+                }
                 if (!lb.convStateShadow || [lb.convStateShadow length] != len) {
                     lb.convStateShadow = [g_dev newBufferWithLength:len options:MTLResourceStorageModeShared];
                     if (!lb.convStateShadow) {
@@ -1353,10 +1377,15 @@ int prism_metal_graph_shadow_capture(uint64_t model_handle) {
                         return -1;
                     }
                 }
-                memcpy([lb.convStateShadow contents], [lb.convState contents], len);
+                memcpy([lb.convStateShadow contents], (const uint8_t*)[lb.convState contents] + off, len);
             }
-            if (lb.ssmState) {
-                NSUInteger len = [lb.ssmState length];
+            if (lb.ssmState && lb.ssmSlotBytes > 0u) {
+                NSUInteger len = (NSUInteger)lb.ssmSlotBytes;
+                size_t off = (size_t)m.activeKvSlot * lb.ssmSlotBytes;
+                if (off + lb.ssmSlotBytes > [lb.ssmState length]) {
+                    [m unlockModel];
+                    return -1;
+                }
                 if (!lb.ssmStateShadow || [lb.ssmStateShadow length] != len) {
                     lb.ssmStateShadow = [g_dev newBufferWithLength:len options:MTLResourceStorageModeShared];
                     if (!lb.ssmStateShadow) {
@@ -1364,10 +1393,15 @@ int prism_metal_graph_shadow_capture(uint64_t model_handle) {
                         return -1;
                     }
                 }
-                memcpy([lb.ssmStateShadow contents], [lb.ssmState contents], len);
+                memcpy([lb.ssmStateShadow contents], (const uint8_t*)[lb.ssmState contents] + off, len);
             }
-            if (lb.hasQ4Ple && lb.q4PleConvRing) {
-                NSUInteger len = [lb.q4PleConvRing length];
+            if (lb.hasQ4Ple && lb.q4PleConvRing && lb.q4PleSlotRingBytes > 0u) {
+                NSUInteger len = (NSUInteger)lb.q4PleSlotRingBytes;
+                size_t off = (size_t)m.activeKvSlot * lb.q4PleSlotRingBytes;
+                if (off + lb.q4PleSlotRingBytes > [lb.q4PleConvRing length]) {
+                    [m unlockModel];
+                    return -1;
+                }
                 if (!lb.q4PleConvRingShadow || [lb.q4PleConvRingShadow length] != len) {
                     lb.q4PleConvRingShadow = [g_dev newBufferWithLength:len options:MTLResourceStorageModeShared];
                     if (!lb.q4PleConvRingShadow) {
@@ -1375,10 +1409,10 @@ int prism_metal_graph_shadow_capture(uint64_t model_handle) {
                         return -1;
                     }
                 }
-                memcpy([lb.q4PleConvRingShadow contents], [lb.q4PleConvRing contents], len);
-                lb.q4PleConvCursorShadow = lb.q4PleConvCursor;
-                lb.q4PleNeedsResetShadow = lb.q4PleNeedsReset;
-                lb.q4PleNextPosShadow = lb.q4PleNextPos;
+                memcpy([lb.q4PleConvRingShadow contents], (const uint8_t*)[lb.q4PleConvRing contents] + off, len);
+                lb.q4PleConvCursorShadow = [lb q4PleConvCursorForSlot:m.activeKvSlot];
+                lb.q4PleNeedsResetShadow = [lb q4PleNeedsResetForSlot:m.activeKvSlot];
+                lb.q4PleNextPosShadow = [lb q4PleNextPosForSlot:m.activeKvSlot];
             }
             if (prism_qsa_shadow_capture_locked(lb, m.activeKvSlot) != 0) {
                 [m unlockModel];
@@ -1403,29 +1437,35 @@ int prism_metal_graph_shadow_rollback(uint64_t model_handle) {
             return -1;
         }
         for (PrismMetalLayerBuffers* lb in m.layers) {
-            if (lb.convState) {
-                if (!lb.convStateShadow || [lb.convStateShadow length] != [lb.convState length]) {
+            if (lb.convState && lb.convSlotBytes > 0u) {
+                size_t off = (size_t)m.activeKvSlot * lb.convSlotBytes;
+                if (!lb.convStateShadow || [lb.convStateShadow length] != (NSUInteger)lb.convSlotBytes ||
+                    off + lb.convSlotBytes > [lb.convState length]) {
                     [m unlockModel];
                     return -1;
                 }
-                memcpy([lb.convState contents], [lb.convStateShadow contents], [lb.convState length]);
+                memcpy((uint8_t*)[lb.convState contents] + off, [lb.convStateShadow contents], lb.convSlotBytes);
             }
-            if (lb.ssmState) {
-                if (!lb.ssmStateShadow || [lb.ssmStateShadow length] != [lb.ssmState length]) {
+            if (lb.ssmState && lb.ssmSlotBytes > 0u) {
+                size_t off = (size_t)m.activeKvSlot * lb.ssmSlotBytes;
+                if (!lb.ssmStateShadow || [lb.ssmStateShadow length] != (NSUInteger)lb.ssmSlotBytes ||
+                    off + lb.ssmSlotBytes > [lb.ssmState length]) {
                     [m unlockModel];
                     return -1;
                 }
-                memcpy([lb.ssmState contents], [lb.ssmStateShadow contents], [lb.ssmState length]);
+                memcpy((uint8_t*)[lb.ssmState contents] + off, [lb.ssmStateShadow contents], lb.ssmSlotBytes);
             }
-            if (lb.hasQ4Ple && lb.q4PleConvRing) {
-                if (!lb.q4PleConvRingShadow || [lb.q4PleConvRingShadow length] != [lb.q4PleConvRing length]) {
+            if (lb.hasQ4Ple && lb.q4PleConvRing && lb.q4PleSlotRingBytes > 0u) {
+                size_t off = (size_t)m.activeKvSlot * lb.q4PleSlotRingBytes;
+                if (!lb.q4PleConvRingShadow || [lb.q4PleConvRingShadow length] != (NSUInteger)lb.q4PleSlotRingBytes ||
+                    off + lb.q4PleSlotRingBytes > [lb.q4PleConvRing length]) {
                     [m unlockModel];
                     return -1;
                 }
-                memcpy([lb.q4PleConvRing contents], [lb.q4PleConvRingShadow contents], [lb.q4PleConvRing length]);
-                lb.q4PleConvCursor = lb.q4PleConvCursorShadow;
-                lb.q4PleNeedsReset = lb.q4PleNeedsResetShadow;
-                lb.q4PleNextPos = lb.q4PleNextPosShadow;
+                memcpy((uint8_t*)[lb.q4PleConvRing contents] + off, [lb.q4PleConvRingShadow contents], lb.q4PleSlotRingBytes);
+                [lb setQ4PleConvCursor:lb.q4PleConvCursorShadow forSlot:m.activeKvSlot];
+                [lb setQ4PleNeedsReset:lb.q4PleNeedsResetShadow forSlot:m.activeKvSlot];
+                [lb setQ4PleNextPos:lb.q4PleNextPosShadow forSlot:m.activeKvSlot];
             }
             if (prism_qsa_shadow_rollback_locked(lb, m.activeKvSlot) != 0) {
                 [m unlockModel];
@@ -1445,9 +1485,23 @@ static int encode_qwen4_prefill_chunk(
     uint32_t batch_size,
     uint32_t start_pos,
     int compute_last_logits,
-    int compute_last_argmax
+    int compute_last_argmax,
+    const float* q4_ple_batch
 ) {
-    if ((batch_size > 1u && prism_model_has_q4_ple(m)) || !ensure_qwen4_batch_buffers_locked(m, batch_size)) {
+    if ((batch_size > 1u && prism_model_has_q4_ple(m) && q4_ple_batch == NULL) ||
+        !ensure_qwen4_batch_buffers_locked(m, batch_size)) {
+        fprintf(stderr, "[prism_hal_metal] encode_qwen4_prefill_chunk: batch buffers failed (B=%u, has_ple=%d)\n",
+                batch_size, prism_model_has_q4_ple(m));
+        return -1;
+    }
+    uint32_t q4_ple_row_elems = (q4_ple_batch != NULL) ? prism_q4_ple_total_embed_dim(m) : 0u;
+    if (q4_ple_batch != NULL && q4_ple_row_elems == 0u) {
+        fprintf(stderr, "[prism_hal_metal] encode_qwen4_prefill_chunk: q4_ple_row_elems == 0\n");
+        return -1;
+    }
+    if (q4_ple_batch != NULL && !prism_ensure_q4_ple_batch_buffers_locked(m, batch_size, q4_ple_row_elems)) {
+        fprintf(stderr, "[prism_hal_metal] encode_qwen4_prefill_chunk: ensure_q4_ple_batch_buffers failed (B=%u, elems=%u)\n",
+                batch_size, q4_ple_row_elems);
         return -1;
     }
     id<MTLComputeCommandEncoder> enc = *io_enc;
@@ -1458,54 +1512,87 @@ static int encode_qwen4_prefill_chunk(
     size_t h_bytes = (size_t)h * sizeof(float);
 
     float emb_scale = (c.embed_scale > 0.0f) ? c.embed_scale : 1.0f;
-    [enc setComputePipelineState:g_p_q4_embed_batch];
-    [enc setBuffer:m.embedF16 offset:0 atIndex:0];
-    [enc setBuffer:m.bufHcStreams offset:0 atIndex:1];
-    [enc setBytes:token_ids length:(size_t)batch_size * sizeof(uint32_t) atIndex:2];
-    [enc setBytes:&h length:sizeof(h) atIndex:3];
-    [enc setBytes:&hc length:sizeof(hc) atIndex:4];
-    [enc setBytes:&emb_scale length:sizeof(emb_scale) atIndex:5];
-    [enc setBytes:&batch_size length:sizeof(batch_size) atIndex:6];
-    [enc dispatchThreads:MTLSizeMake(h, batch_size, 1)
-        threadsPerThreadgroup:MTLSizeMake(h < 64u ? h : 64u, batch_size < 4u ? batch_size : 4u, 1)];
+    encode_embed_lookup_batch(enc, m, m.bufHcStreams, token_ids, batch_size, hc, emb_scale);
 
     int hc_pre_normed = 0;
+    uint32_t q4_ple_col_off = 0u;
+    size_t q4_ple_buf_off_elems = 0u;
     for (uint32_t l = 0u; l < c.num_layers; ++l) {
         PrismMetalLayerBuffers* lb = m.layers[l];
         id<MTLBuffer> q4_ple_src = lb.q4PleEmbed ? lb.q4PleEmbed : m.bufQ4PleEmbed;
-        if (lb.hasQ4Ple && lb.q4PleKeyW && q4_ple_src) {
+        if (lb.hasQ4Ple && lb.q4PleKeyW && lb.q4PleValW && (q4_ple_batch != NULL || q4_ple_src)) {
             uint32_t pe = lb.q4PleEmbedDim;
             PrismMetalQuantSpec pqk = { lb.q4PleKeyW4 ? PRISM_METAL_QUANT_W4_HADAMARD_128 : PRISM_METAL_QUANT_W8, 0u };
             PrismMetalQuantSpec pqv = { lb.q4PleValW4 ? PRISM_METAL_QUANT_W4_HADAMARD_128 : PRISM_METAL_QUANT_W8, 0u };
             int need_ple_wht = prism_quant_spec_uses_wht(pqk) || prism_quant_spec_uses_wht(pqv);
-            if (need_ple_wht) {
-                encode_copy_wht_batch(enc, q4_ple_src, m.bufNorm, pe, 1u, wht);
+            id<MTLBuffer> key_buf = m.bufQ4PleKey;
+            id<MTLBuffer> val_buf = m.bufQ4PleVal;
+            size_t key_tok_stride = 0u;
+            size_t val_tok_stride = 0u;
+            if (q4_ple_batch != NULL) {
+                size_t layer_emb_off_elems = q4_ple_buf_off_elems;
+                NSUInteger layer_emb_off_bytes = (NSUInteger)(layer_emb_off_elems * sizeof(float));
+                float* dst_emb = ((float*)[m.bufQ4PleBatchEmbed contents]) + layer_emb_off_elems;
+                if (q4_ple_col_off == 0u && q4_ple_row_elems == pe) {
+                    memcpy(dst_emb, q4_ple_batch, (size_t)batch_size * pe * sizeof(float));
+                } else {
+                    for (uint32_t t = 0u; t < batch_size; ++t) {
+                        memcpy(
+                            dst_emb + (size_t)t * pe,
+                            q4_ple_batch + (size_t)t * q4_ple_row_elems + q4_ple_col_off,
+                            (size_t)pe * sizeof(float)
+                        );
+                    }
+                }
+                q4_ple_col_off += pe;
+                q4_ple_buf_off_elems += ((size_t)batch_size * (size_t)pe + 3u) & ~(size_t)3u;
+                if (need_ple_wht) {
+                    prism_encode_copy_wht_batch_off(
+                        enc, m.bufQ4PleBatchEmbed, layer_emb_off_bytes,
+                        m.bufQ4PleBatchWht, 0u, pe, batch_size, wht);
+                }
+                id<MTLBuffer> ple_key_in = prism_quant_spec_uses_wht(pqk) ? m.bufQ4PleBatchWht : m.bufQ4PleBatchEmbed;
+                id<MTLBuffer> ple_val_in = prism_quant_spec_uses_wht(pqv) ? m.bufQ4PleBatchWht : m.bufQ4PleBatchEmbed;
+                NSUInteger ple_key_off = prism_quant_spec_uses_wht(pqk) ? 0u : layer_emb_off_bytes;
+                NSUInteger ple_val_off = prism_quant_spec_uses_wht(pqv) ? 0u : layer_emb_off_bytes;
+                encode_gemm_quant_batch_spec_off(enc, m, ple_key_in, ple_key_off, lb.q4PleKeyW, lb.q4PleKeyS, nil, m.bufQ4PleBatchKey, 0u, hc * h, pe, c.group_size, pqk, 0u, batch_size);
+                encode_gemm_quant_batch_spec_off(enc, m, ple_val_in, ple_val_off, lb.q4PleValW, lb.q4PleValS, nil, m.bufQ4PleBatchVal, 0u, h, pe, c.group_size, pqv, 0u, batch_size);
+                key_buf = m.bufQ4PleBatchKey;
+                val_buf = m.bufQ4PleBatchVal;
+                key_tok_stride = (size_t)hc * h_bytes;
+                val_tok_stride = h_bytes;
+            } else {
+                if (need_ple_wht) {
+                    encode_copy_wht_batch(enc, q4_ple_src, m.bufNorm, pe, 1u, wht);
+                }
+                id<MTLBuffer> ple_key_in = prism_quant_spec_uses_wht(pqk) ? m.bufNorm : q4_ple_src;
+                id<MTLBuffer> ple_val_in = prism_quant_spec_uses_wht(pqv) ? m.bufNorm : q4_ple_src;
+                encode_gemm_quant_batch_spec_off(enc, m, ple_key_in, 0u, lb.q4PleKeyW, lb.q4PleKeyS, nil, m.bufQ4PleKey, 0u, hc * h, pe, c.group_size, pqk, 0u, 1u);
+                encode_gemm_quant_batch_spec_off(enc, m, ple_val_in, 0u, lb.q4PleValW, lb.q4PleValS, nil, m.bufQ4PleVal, 0u, h, pe, c.group_size, pqv, 0u, 1u);
             }
-            id<MTLBuffer> ple_key_in = prism_quant_spec_uses_wht(pqk) ? m.bufNorm : q4_ple_src;
-            id<MTLBuffer> ple_val_in = prism_quant_spec_uses_wht(pqv) ? m.bufNorm : q4_ple_src;
-            encode_gemm_quant_batch_spec_off(enc, m, ple_key_in, 0u, lb.q4PleKeyW, lb.q4PleKeyS, nil, m.bufQ4PleKey, 0u, hc * h, pe, c.group_size, pqk, 0u, 1u);
-            encode_gemm_quant_batch_spec_off(enc, m, ple_val_in, 0u, lb.q4PleValW, lb.q4PleValS, nil, m.bufQ4PleVal, 0u, h, pe, c.group_size, pqv, 0u, 1u);
+            uint32_t q4_slot = m.activeKvSlot;
+            NSUInteger q4_ring_off = (NSUInteger)((size_t)q4_slot * lb.q4PleSlotRingBytes);
             for (uint32_t t = 0u; t < batch_size; ++t) {
                 uint32_t pos = start_pos + t;
-                uint32_t reset_state = (pos == 0u || lb.q4PleNeedsReset || pos != lb.q4PleNextPos) ? 1u : 0u;
+                uint32_t reset_state = (pos == 0u || [lb q4PleNeedsResetForSlot:q4_slot] || pos != [lb q4PleNextPosForSlot:q4_slot]) ? 1u : 0u;
                 uint32_t cur = (lb.q4PleStateLen > 0u)
-                    ? (reset_state ? 0u : (lb.q4PleConvCursor % lb.q4PleStateLen))
+                    ? (reset_state ? 0u : ([lb q4PleConvCursorForSlot:q4_slot] % lb.q4PleStateLen))
                     : 0u;
                 C_Q4PleP pp = { hc, h, lb.q4PleConvKernel, lb.q4PleConvDilation, lb.q4PleStateLen, cur, c.rms_norm_eps, reset_state };
                 [enc setComputePipelineState:g_p_q4_ple];
-                [enc setBuffer:m.bufQ4PleKey offset:0 atIndex:0];
-                [enc setBuffer:m.bufQ4PleVal offset:0 atIndex:1];
+                [enc setBuffer:key_buf offset:(NSUInteger)((size_t)t * key_tok_stride) atIndex:0];
+                [enc setBuffer:val_buf offset:(NSUInteger)((size_t)t * val_tok_stride) atIndex:1];
                 [enc setBuffer:lb.q4PleNormKey offset:0 atIndex:2];
                 [enc setBuffer:lb.q4PleNormQuery offset:0 atIndex:3];
                 [enc setBuffer:lb.q4PleNormConv offset:0 atIndex:4];
                 [enc setBuffer:lb.q4PleConvW offset:0 atIndex:5];
-                [enc setBuffer:lb.q4PleConvRing offset:0 atIndex:6];
+                [enc setBuffer:lb.q4PleConvRing offset:q4_ring_off atIndex:6];
                 [enc setBuffer:m.bufHcStreams offset:(NSUInteger)t * (NSUInteger)hc * h_bytes atIndex:7];
                 [enc setBytes:&pp length:sizeof(pp) atIndex:8];
                 [enc dispatchThreadgroups:MTLSizeMake(hc, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                lb.q4PleConvCursor = (lb.q4PleStateLen > 0u) ? ((cur + 1u) % lb.q4PleStateLen) : 0u;
-                lb.q4PleNeedsReset = NO;
-                lb.q4PleNextPos = pos + 1u;
+                [lb setQ4PleConvCursor:(lb.q4PleStateLen > 0u ? ((cur + 1u) % lb.q4PleStateLen) : 0u) forSlot:q4_slot];
+                [lb setQ4PleNeedsReset:NO forSlot:q4_slot];
+                [lb setQ4PleNextPos:(pos + 1u) forSlot:q4_slot];
             }
             hc_pre_normed = 0;
         }
@@ -1594,6 +1681,7 @@ static int encode_qwen4_prefill_chunk(
             int can_flash = (l_head_dim == 64u || l_head_dim == 128u || l_head_dim == 256u || l_head_dim == 512u) && (batch_size >= 16u);
             if (lb.hasQsa) {
                 if (prism_qsa_encode_attention(enc, m, lb, kv_lb, attn_raw, attn_wht, q_buf_used, q_stride, start_pos, batch_size) != 0) {
+                    fprintf(stderr, "[prism_hal_metal] encode_qwen4_prefill_chunk: prism_qsa_encode_attention failed at layer %u\n", l);
                     return -1;
                 }
             } else if (can_flash) {
@@ -1675,7 +1763,7 @@ static int encode_qwen4_prefill_chunk(
             }
             if (lb.attnPostNorm) {
                 encode_gemm_quant_batch_spec_off(enc, m, m.bufAttn, 0u, lb.oW, lb.oS, lb.oB, m.bufNorm, 0u, h, q_dim, c.group_size, so, 0u, batch_size);
-                C_NormParams np_post = { h, c.rms_norm_eps, 1u };
+                C_NormParams np_post = { h, c.rms_norm_eps, 1u, 0u };
                 [enc setComputePipelineState:g_p_rmsnorm];
                 [enc setBuffer:m.bufNorm offset:0 atIndex:0];
                 [enc setBuffer:lb.attnPostNorm offset:0 atIndex:1];
@@ -1719,12 +1807,14 @@ static int encode_qwen4_prefill_chunk(
                 encode_gemm_quant_batch_spec_off(enc, m, prism_quant_spec_uses_wht(sb) ? attn_wht : attn_raw, 0u, lb.gdnInBW, lb.gdnInBS, nil, m.bufGdnB, 0u, c.gdn_num_v_heads, h, c.group_size, sb, 0u, batch_size);
             }
 
+            NSUInteger conv_slot_off = (NSUInteger)((size_t)m.activeKvSlot * lb.convSlotBytes);
+            NSUInteger ssm_slot_off = (NSUInteger)((size_t)m.activeKvSlot * lb.ssmSlotBytes);
             uint32_t reset_state = (start_pos == 0u) ? 1u : 0u;
             C_GdnConvParams cp = { conv_dim, c.gdn_conv_kernel, reset_state, batch_size, row_stride };
             [enc setComputePipelineState:g_p_gdn_conv];
             [enc setBuffer:qkv_buf offset:0 atIndex:0];
             [enc setBuffer:lb.gdnConv1dW offset:0 atIndex:1];
-            [enc setBuffer:lb.convState offset:0 atIndex:2];
+            [enc setBuffer:lb.convState offset:conv_slot_off atIndex:2];
             [enc setBytes:&cp length:sizeof(cp) atIndex:3];
             [enc dispatchThreads:MTLSizeMake(conv_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(conv_dim < 256u ? conv_dim : 256u, 1, 1)];
 
@@ -1740,10 +1830,22 @@ static int encode_qwen4_prefill_chunk(
                 [enc setBuffer:b_buf offset:b_off atIndex:2];
                 [enc setBuffer:lb.gdnALog offset:0 atIndex:3];
                 [enc setBuffer:lb.gdnDtBias offset:0 atIndex:4];
-                [enc setBuffer:lb.ssmState offset:0 atIndex:5];
+                [enc setBuffer:lb.ssmState offset:ssm_slot_off atIndex:5];
                 [enc setBuffer:m.bufGdnOut offset:0 atIndex:6];
                 [enc setBytes:&rp length:sizeof(rp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(c.gdn_num_v_heads * 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (batch_size == 1u && c.gdn_k_head_dim <= 128u && g_p_gdn_recur_decode != nil) {
+                uint32_t v_tiles = (c.gdn_v_head_dim + 31u) / 32u;
+                [enc setComputePipelineState:g_p_gdn_recur_decode];
+                [enc setBuffer:qkv_buf offset:0 atIndex:0];
+                [enc setBuffer:a_buf offset:a_off atIndex:1];
+                [enc setBuffer:b_buf offset:b_off atIndex:2];
+                [enc setBuffer:lb.gdnALog offset:0 atIndex:3];
+                [enc setBuffer:lb.gdnDtBias offset:0 atIndex:4];
+                [enc setBuffer:lb.ssmState offset:ssm_slot_off atIndex:5];
+                [enc setBuffer:m.bufGdnOut offset:0 atIndex:6];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(c.gdn_num_v_heads * v_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 uint32_t v_tiles = (c.gdn_v_head_dim + 31u) / 32u;
                 [enc setComputePipelineState:g_p_gdn_recur];
@@ -1752,7 +1854,7 @@ static int encode_qwen4_prefill_chunk(
                 [enc setBuffer:b_buf offset:b_off atIndex:2];
                 [enc setBuffer:lb.gdnALog offset:0 atIndex:3];
                 [enc setBuffer:lb.gdnDtBias offset:0 atIndex:4];
-                [enc setBuffer:lb.ssmState offset:0 atIndex:5];
+                [enc setBuffer:lb.ssmState offset:ssm_slot_off atIndex:5];
                 [enc setBuffer:m.bufGdnOut offset:0 atIndex:6];
                 [enc setBytes:&rp length:sizeof(rp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(c.gdn_num_v_heads * v_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -1804,7 +1906,7 @@ static int encode_qwen4_prefill_chunk(
             enc, m, lb.q4MlpHcNorm, lb.q4MlpHcDownF16, lb.q4MlpHcUpF16, lb.q4MlpHcInjF16,
             m.bufX, m.bufNorm, mlp_wht ? wht : 1u, 1u, 1, batch_size);
 
-        if (has_dense) {
+        if (has_dense && !(has_moe && lb.moeExternalTiered != 0u)) {
             encode_dense_mlp_stage(
                 enc, m, lb, m.bufX, m.bufNorm, has_moe ? m.bufMoeH1 : m.bufMoeOut, 0u, batch_size);
         }
@@ -1812,41 +1914,51 @@ static int encode_qwen4_prefill_chunk(
             id<MTLBuffer> moe_in = prism_quant_spec_uses_wht(lb.moeGuQuant) ? m.bufNorm : m.bufX;
             uint32_t eff_act = effective_mlp_act_kind(c);
             int has_phase2c_bias = (lb.moeRouterLinearBias != nil || lb.moeGateBias != nil ||
-                lb.moeUpBias != nil || lb.moeDownBias != nil || lb.moeInterleavedGateUp != 0u);
-            int can_grouped = (lb.moeExternalTiered == 0u) && (c.moe_num_experts <= 256u) &&
-                !has_phase2c_bias && can_encode_grouped_moe(m, lb, batch_size, has_dense, 0);
+                lb.moeUpBias != nil || lb.moeDownBias != nil);
+            int can_grouped = (lb.moeExternalTiered == 0u) && !has_phase2c_bias &&
+                can_encode_grouped_moe(m, lb, batch_size, has_dense, 0);
 
             if (lb.moeExternalTiered != 0u) {
-                if (!prism_ext_moe_ensure_batch_buffers_locked(m, batch_size) ||
-                    !g_p_moe_router_gemm_f16 || !g_p_sparse_moe_router_batch) {
+                if (!prism_ext_moe_ensure_batch_buffers_locked(m, batch_size)) {
                     if (*io_enc) { [*io_enc endEncoding]; *io_enc = nil; }
                     *io_cmd = nil;
                     return -1;
                 }
-                C_MoeRouterGemmP rgp = { c.moe_num_experts, h, batch_size, 0u };
-                [enc setComputePipelineState:g_p_moe_router_gemm_f16];
-                [enc setBuffer:m.bufX offset:0 atIndex:0];
-                [enc setBuffer:lb.moeRouterProjF16 offset:0 atIndex:1];
-                [enc setBuffer:m.bufMoeRouterLogits offset:0 atIndex:2];
-                [enc setBytes:&rgp length:sizeof(rgp) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((c.moe_num_experts + 7u) / 8u, (batch_size + 7u) / 8u, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                encode_add_router_linear_bias(enc, lb, m.bufMoeRouterLogits, c.moe_num_experts, batch_size);
-                uint32_t eff_mode = (c.moe_mode >= PRISM_METAL_MOE_SPARSE_SOFTMAX) ? c.moe_mode : PRISM_METAL_MOE_SPARSE_SOFTMAX;
-                C_SparseRouterP rp = {
-                    c.moe_num_experts, c.moe_top_k, eff_mode,
-                    lb.moeRouterBias ? 1u : 0u, (c.attn_flags & 32u) ? 1u : 0u, lb.moePerExpertScale ? 1u : 0u
-                };
-                [enc setComputePipelineState:g_p_sparse_moe_router_batch];
-                [enc setBuffer:m.bufMoeRouterLogits offset:0 atIndex:0];
-                [enc setBuffer:(lb.moeRouterBias ?: m.dummyBias) offset:0 atIndex:1];
-                [enc setBuffer:(lb.moePerExpertScale ?: m.dummyBias) offset:0 atIndex:2];
-                [enc setBuffer:m.bufMoeTopIdx offset:0 atIndex:3];
-                [enc setBuffer:m.bufMoeTopW offset:0 atIndex:4];
-                [enc setBytes:&rp length:sizeof(rp) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(batch_size, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
-                if (exec_external_tiered_moe_encode(io_cmd, io_enc, m, lb, l, moe_in, m.bufMoeOut, eff_act, batch_size) != 0) {
+                if (batch_size == 1u) {
+                    encode_sparse_moe_router_dispatch(enc, m, lb, m.bufX, 0u);
+                } else {
+                    if (!g_p_moe_router_gemm_f16 || !g_p_sparse_moe_router_batch) {
+                        if (*io_enc) { [*io_enc endEncoding]; *io_enc = nil; }
+                        *io_cmd = nil;
+                        return -1;
+                    }
+                    C_MoeRouterGemmP rgp = { c.moe_num_experts, h, batch_size, 0u };
+                    [enc setComputePipelineState:g_p_moe_router_gemm_f16];
+                    [enc setBuffer:m.bufX offset:0 atIndex:0];
+                    [enc setBuffer:lb.moeRouterProjF16 offset:0 atIndex:1];
+                    [enc setBuffer:m.bufMoeRouterLogits offset:0 atIndex:2];
+                    [enc setBytes:&rgp length:sizeof(rgp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((c.moe_num_experts + 7u) / 8u, (batch_size + 7u) / 8u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    encode_add_router_linear_bias(enc, lb, m.bufMoeRouterLogits, c.moe_num_experts, batch_size);
+                    uint32_t eff_mode = (c.moe_mode >= PRISM_METAL_MOE_SPARSE_SOFTMAX) ? c.moe_mode : PRISM_METAL_MOE_SPARSE_SOFTMAX;
+                    C_SparseRouterP rp = {
+                        c.moe_num_experts, c.moe_top_k, eff_mode,
+                        lb.moeRouterBias ? 1u : 0u, (c.attn_flags & 32u) ? 1u : 0u, lb.moePerExpertScale ? 1u : 0u
+                    };
+                    [enc setComputePipelineState:g_p_sparse_moe_router_batch];
+                    [enc setBuffer:m.bufMoeRouterLogits offset:0 atIndex:0];
+                    [enc setBuffer:(lb.moeRouterBias ?: m.dummyBias) offset:0 atIndex:1];
+                    [enc setBuffer:(lb.moePerExpertScale ?: m.dummyBias) offset:0 atIndex:2];
+                    [enc setBuffer:m.bufMoeTopIdx offset:0 atIndex:3];
+                    [enc setBuffer:m.bufMoeTopW offset:0 atIndex:4];
+                    [enc setBytes:&rp length:sizeof(rp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(batch_size, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
+                int has_la = encode_ext_moe_lookahead_router_if_enabled(enc, m, lb, m.bufX, batch_size);
+                if (exec_external_tiered_moe_with_overlap(
+                        io_cmd, io_enc, m, lb, l, moe_in, m.bufMoeOut, eff_act, batch_size,
+                        has_dense, m.bufX, m.bufNorm, m.bufMoeH1, has_la) != 0) {
                     return -1;
                 }
                 enc = *io_enc;
@@ -1873,7 +1985,8 @@ static int encode_qwen4_prefill_chunk(
                 [enc setBuffer:m.bufMoeTopW offset:0 atIndex:4];
                 [enc setBytes:&rp length:sizeof(rp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(batch_size, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                encode_moe_experts_batched(enc, m, lb, moe_in, m.bufMoeOut, eff_act, batch_size);
+                encode_moe_experts_batched(io_cmd, io_enc, m, lb, moe_in, m.bufMoeOut, eff_act, batch_size);
+                enc = *io_enc;
             } else {
                 for (uint32_t b = 0u; b < batch_size; ++b) {
                     size_t tok_off = (size_t)b * h_bytes;
@@ -1966,7 +2079,7 @@ static int encode_qwen4_prefill_chunk(
     return 0;
 }
 
-static int encode_prefill_chunk_ex(
+static int encode_prefill_chunk_ex_buf(
     id<MTLCommandBuffer> __strong * io_cmd,
     id<MTLComputeCommandEncoder> __strong * io_enc,
     PrismMetalGraphModel* m,
@@ -1980,24 +2093,34 @@ static int encode_prefill_chunk_ex(
     const uint32_t* rerank_doc_starts,
     uint32_t rerank_prefix_len,
     const float* ple_tok_batch,
-    const uint64_t* tree_masks
+    const uint64_t* tree_masks,
+    id<MTLBuffer> ple_tok_buf_opt
 ) {
     id<MTLComputeCommandEncoder> enc = *io_enc;
+    [m recordKvHighWater:(start_pos + batch_size) forSlot:m.activeKvSlot];
     int is_tree = (tree_masks != NULL && rerank_rope_pos != NULL);
     int is_rerank = (!is_tree && rerank_rope_pos != NULL && rerank_doc_starts != NULL);
-    int use_ple = (ple_tok_batch != NULL && m.cfg.ple_dim > 0u && m.pleModelProjW && m.bufPleTokBatch && m.bufPleCtxBatch);
-    if (batch_size == 1u && !compute_last_hidden && !is_rerank && !is_tree && !use_ple) {
+    int use_q4_ple = (ple_tok_batch != NULL && m.cfg.ple_dim == 0u && m.cfg.qwen4_hc_count > 0u && m.q4FinalHcNorm && prism_model_has_q4_ple(m));
+    if (batch_size == 1u && !compute_last_hidden && !is_rerank && !is_tree && ple_tok_batch == NULL && !use_q4_ple) {
         return encode_single_token(
             io_cmd, io_enc, m, token_ids[0], start_pos,
             compute_last_logits, compute_last_argmax, NULL, 0u);
     }
+    int use_gpu_ple_tbl = (ple_tok_batch == NULL && m.cfg.ple_dim > 0u && m.pleModelProjW != nil && m.pleTableBuf != nil);
+    if (use_gpu_ple_tbl && !ensure_ple_batch_buffers_locked(m, batch_size)) {
+        return -1;
+    }
+    id<MTLBuffer> ple_tok_dst = ple_tok_buf_opt ? ple_tok_buf_opt : m.bufPleTokBatch;
+    int use_ple = ((ple_tok_batch != NULL || use_gpu_ple_tbl)
+        && m.cfg.ple_dim > 0u && m.pleModelProjW && ple_tok_dst && m.bufPleCtxBatch);
     if (m.cfg.qwen4_hc_count > 0u && m.q4FinalHcNorm) {
         if (compute_last_hidden || is_rerank || is_tree || use_ple) {
             return -1;
         }
         return encode_qwen4_prefill_chunk(
             io_cmd, io_enc, m, token_ids, batch_size, start_pos,
-            compute_last_logits, compute_last_argmax);
+            compute_last_logits, compute_last_argmax,
+            use_q4_ple ? ple_tok_batch : NULL);
     }
     PrismMetalModelConfig c = m.cfg;
     uint32_t h = c.hidden_size;
@@ -2005,36 +2128,30 @@ static int encode_prefill_chunk_ex(
     size_t h_bytes = (size_t)h * sizeof(float);
 
     float emb_scale = (c.embed_scale > 0.0f) ? c.embed_scale : 1.0f;
-    [enc setComputePipelineState:g_p_embed_batch];
-    [enc setBuffer:m.embedF16 offset:0 atIndex:0];
-    [enc setBuffer:m.bufX offset:0 atIndex:1];
-    [enc setBytes:token_ids length:(size_t)batch_size * sizeof(uint32_t) atIndex:2];
-    [enc setBytes:&h length:sizeof(h) atIndex:3];
-    [enc setBytes:&batch_size length:sizeof(batch_size) atIndex:4];
-    [enc setBytes:&emb_scale length:sizeof(emb_scale) atIndex:5];
-    [enc dispatchThreads:MTLSizeMake(h, batch_size, 1)
-        threadsPerThreadgroup:MTLSizeMake(h < 64u ? h : 64u, batch_size < 4u ? batch_size : 4u, 1)];
+    encode_embed_lookup_batch(enc, m, m.bufX, token_ids, batch_size, 1u, emb_scale);
 
     if (use_ple) {
         PrismMetalQuantSpec pm_q = prism_decode_ple_quant_spec(m.pleModelProjW4);
         uint32_t total_ple = c.num_layers * c.ple_dim;
         size_t ple_row_bytes = (size_t)total_ple * sizeof(float);
-        memcpy([m.bufPleTokBatch contents], ple_tok_batch, (size_t)batch_size * ple_row_bytes);
+        if (ple_tok_batch != NULL) {
+            memcpy([ple_tok_dst contents], ple_tok_batch, (size_t)batch_size * ple_row_bytes);
+        } else {
+            encode_ple_table_lookup(enc, m, token_ids, batch_size, ple_tok_dst);
+        }
         id<MTLBuffer> pm_in = m.bufX;
         if (prism_quant_spec_uses_wht(pm_q)) {
             encode_copy_wht_batch(enc, m.bufX, m.bufNorm, h, batch_size, wht);
             pm_in = m.bufNorm;
         }
         encode_gemm_quant_batch_spec_off(enc, m, pm_in, 0u, m.pleModelProjW, m.pleModelProjS, nil, m.bufPleCtxBatch, 0u, total_ple, h, c.group_size, pm_q, 0u, batch_size);
-        C_PleCombP pcp = { c.ple_dim, 1.0f / sqrtf((float)h), c.rms_norm_eps };
-        for (uint32_t t = 0u; t < batch_size; ++t) {
-            [enc setComputePipelineState:g_p_ple_combine];
-            [enc setBuffer:m.bufPleCtxBatch offset:(size_t)t * ple_row_bytes atIndex:0];
-            [enc setBuffer:m.bufPleTokBatch offset:(size_t)t * ple_row_bytes atIndex:1];
-            [enc setBuffer:m.pleProjNorm offset:0 atIndex:2];
-            [enc setBytes:&pcp length:sizeof(pcp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(c.num_layers, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        }
+        C_PleCombP pcp = { c.ple_dim, 1.0f / sqrtf((float)h), c.rms_norm_eps, c.num_layers };
+        [enc setComputePipelineState:g_p_ple_combine];
+        [enc setBuffer:m.bufPleCtxBatch offset:0 atIndex:0];
+        [enc setBuffer:ple_tok_dst offset:0 atIndex:1];
+        [enc setBuffer:m.pleProjNorm offset:0 atIndex:2];
+        [enc setBytes:&pcp length:sizeof(pcp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(c.num_layers, batch_size, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
     for (uint32_t l = 0u; l < c.num_layers; ++l) {
@@ -2251,12 +2368,14 @@ static int encode_prefill_chunk_ex(
                 encode_gemm_quant_batch_spec_off(enc, m, prism_quant_spec_uses_wht(sb) ? in_wht : in_raw, 0u, lb.gdnInBW, lb.gdnInBS, nil, m.bufGdnB, 0u, c.gdn_num_v_heads, h, c.group_size, sb, 0u, batch_size);
             }
 
+            NSUInteger conv_slot_off = (NSUInteger)((size_t)m.activeKvSlot * lb.convSlotBytes);
+            NSUInteger ssm_slot_off = (NSUInteger)((size_t)m.activeKvSlot * lb.ssmSlotBytes);
             uint32_t reset_state = (start_pos == 0u) ? 1u : 0u;
             C_GdnConvParams cp = { conv_dim, c.gdn_conv_kernel, reset_state, batch_size, row_stride };
             [enc setComputePipelineState:g_p_gdn_conv];
             [enc setBuffer:qkv_buf offset:0 atIndex:0];
             [enc setBuffer:lb.gdnConv1dW offset:0 atIndex:1];
-            [enc setBuffer:lb.convState offset:0 atIndex:2];
+            [enc setBuffer:lb.convState offset:conv_slot_off atIndex:2];
             [enc setBytes:&cp length:sizeof(cp) atIndex:3];
             [enc dispatchThreads:MTLSizeMake(conv_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(conv_dim < 256u ? conv_dim : 256u, 1, 1)];
 
@@ -2272,10 +2391,22 @@ static int encode_prefill_chunk_ex(
                 [enc setBuffer:b_buf offset:b_off atIndex:2];
                 [enc setBuffer:lb.gdnALog offset:0 atIndex:3];
                 [enc setBuffer:lb.gdnDtBias offset:0 atIndex:4];
-                [enc setBuffer:lb.ssmState offset:0 atIndex:5];
+                [enc setBuffer:lb.ssmState offset:ssm_slot_off atIndex:5];
                 [enc setBuffer:m.bufGdnOut offset:0 atIndex:6];
                 [enc setBytes:&rp length:sizeof(rp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(c.gdn_num_v_heads * 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (batch_size == 1u && c.gdn_k_head_dim <= 128u && g_p_gdn_recur_decode != nil) {
+                uint32_t v_tiles = (c.gdn_v_head_dim + 31u) / 32u;
+                [enc setComputePipelineState:g_p_gdn_recur_decode];
+                [enc setBuffer:qkv_buf offset:0 atIndex:0];
+                [enc setBuffer:a_buf offset:a_off atIndex:1];
+                [enc setBuffer:b_buf offset:b_off atIndex:2];
+                [enc setBuffer:lb.gdnALog offset:0 atIndex:3];
+                [enc setBuffer:lb.gdnDtBias offset:0 atIndex:4];
+                [enc setBuffer:lb.ssmState offset:ssm_slot_off atIndex:5];
+                [enc setBuffer:m.bufGdnOut offset:0 atIndex:6];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(c.gdn_num_v_heads * v_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 uint32_t v_tiles = (c.gdn_v_head_dim + 31u) / 32u;
                 [enc setComputePipelineState:g_p_gdn_recur];
@@ -2284,7 +2415,7 @@ static int encode_prefill_chunk_ex(
                 [enc setBuffer:b_buf offset:b_off atIndex:2];
                 [enc setBuffer:lb.gdnALog offset:0 atIndex:3];
                 [enc setBuffer:lb.gdnDtBias offset:0 atIndex:4];
-                [enc setBuffer:lb.ssmState offset:0 atIndex:5];
+                [enc setBuffer:lb.ssmState offset:ssm_slot_off atIndex:5];
                 [enc setBuffer:m.bufGdnOut offset:0 atIndex:6];
                 [enc setBytes:&rp length:sizeof(rp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(c.gdn_num_v_heads * v_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -2324,7 +2455,7 @@ static int encode_prefill_chunk_ex(
 
     size_t last_off = (size_t)(batch_size - 1u) * h_bytes;
     if (compute_last_hidden) {
-        C_NormParams np_f = { h, c.rms_norm_eps, 1u };
+        C_NormParams np_f = { h, c.rms_norm_eps, 1u, 0u };
         [enc setComputePipelineState:g_p_rmsnorm];
         [enc setBuffer:m.bufX offset:last_off atIndex:0];
         [enc setBuffer:m.finalNorm offset:0 atIndex:1];
@@ -2333,7 +2464,7 @@ static int encode_prefill_chunk_ex(
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else if (compute_last_logits || compute_last_argmax) {
         uint32_t lm_wht = (m.lmHeadW && !m.lmHeadNoWht && prism_quant_spec_uses_wht(m.lmHeadQuant)) ? adaptive_wht_block(h, wht) : 1u;
-        C_NormParams np_f = { h, c.rms_norm_eps, lm_wht };
+        C_NormParams np_f = { h, c.rms_norm_eps, lm_wht, 0u };
         [enc setComputePipelineState:g_p_rmsnorm];
         [enc setBuffer:m.bufX offset:last_off atIndex:0];
         [enc setBuffer:m.finalNorm offset:0 atIndex:1];
@@ -2354,6 +2485,51 @@ static int encode_prefill_chunk_ex(
         if (compute_last_argmax) {
             encode_argmax_f32_off(enc, m, m.bufLogits, 0u, 0u, c.vocab_size);
         }
+    }
+    return 0;
+}
+
+static int encode_prefill_chunk_ex(
+    id<MTLCommandBuffer> __strong * io_cmd,
+    id<MTLComputeCommandEncoder> __strong * io_enc,
+    PrismMetalGraphModel* m,
+    const uint32_t* token_ids,
+    uint32_t batch_size,
+    uint32_t start_pos,
+    int compute_last_logits,
+    int compute_last_argmax,
+    int compute_last_hidden,
+    const uint32_t* rerank_rope_pos,
+    const uint32_t* rerank_doc_starts,
+    uint32_t rerank_prefix_len,
+    const float* ple_tok_batch,
+    const uint64_t* tree_masks
+) {
+    return encode_prefill_chunk_ex_buf(
+        io_cmd, io_enc, m, token_ids, batch_size, start_pos,
+        compute_last_logits, compute_last_argmax, compute_last_hidden,
+        rerank_rope_pos, rerank_doc_starts, rerank_prefix_len,
+        ple_tok_batch, tree_masks, nil);
+}
+
+static int prism_wait_prefill_cb(id<MTLCommandBuffer> cb, const char* tag) {
+    if (!cb) return 0;
+    [cb waitUntilCompleted];
+    if ([cb status] != MTLCommandBufferStatusCompleted) {
+        NSError* cerr = [cb error];
+        fprintf(stderr, "[prism_hal_metal] %s: cmd status=%ld err=%s\n",
+                tag, (long)[cb status],
+                cerr ? [[cerr localizedDescription] UTF8String] : "none");
+        NSArray<id<MTLCommandBufferEncoderInfo>>* infos = cerr.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+        for (id<MTLCommandBufferEncoderInfo> info in infos) {
+            if (info.errorState != MTLCommandEncoderErrorStateCompleted) {
+                fprintf(stderr, "[prism_hal_metal]   fault encoder='%s' state=%ld signposts=%s\n",
+                        info.label ? [info.label UTF8String] : "(none)",
+                        (long)info.errorState,
+                        info.debugSignposts ? [[info.debugSignposts componentsJoinedByString:@","] UTF8String] : "");
+            }
+        }
+        return -1;
     }
     return 0;
 }
@@ -2385,9 +2561,28 @@ int prism_metal_graph_prefill_tokens(
                 return -1;
             }
         }
-        /* Commit every 4 chunks (2048 tokens) to prevent macOS GPU watchdog timeouts on 64K-256K prefills. */
+        if (m.cfg.ple_dim > 0u && m.pleModelProjW != nil && m.pleTableBuf != nil && num_tokens > 1u) {
+            uint32_t req_cap = (num_tokens < 512u) ? num_tokens : 512u;
+            if (!ensure_ple_batch_buffers_locked(m, req_cap)) {
+                [m unlockModel];
+                return -1;
+            }
+        }
+        /* 2-in-flight command buffers (4 chunks = 2048 tokens each) overlap CPU encoding with GPU
+         * execution while preventing macOS GPU watchdog timeouts on 64K-256K prefills. */
         uint32_t idx = 0;
+        id<MTLCommandBuffer> inflight[2] = { nil, nil };
+        uint32_t slot = 0u;
         while (idx < num_tokens) {
+            if (inflight[slot] != nil) {
+                if (prism_wait_prefill_cb(inflight[slot], "prefill_tokens") != 0) {
+                    inflight[slot] = nil;
+                    if (inflight[slot ^ 1u] != nil) [inflight[slot ^ 1u] waitUntilCompleted];
+                    [m unlockModel];
+                    return -1;
+                }
+                inflight[slot] = nil;
+            }
             id<MTLCommandBuffer> cmd = [m.queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
             uint32_t chunks_in_cb = 0;
@@ -2402,17 +2597,32 @@ int prism_metal_graph_prefill_tokens(
                         0, NULL, NULL, 0u, NULL, NULL
                     ) != 0) {
                     if (enc) [enc endEncoding];
+                    if (inflight[slot ^ 1u] != nil) [inflight[slot ^ 1u] waitUntilCompleted];
                     [m unlockModel];
                     return -1;
                 }
                 idx += chunk;
                 chunks_in_cb++;
             }
-            if (prism_metal_abort_if_encode_error(m, enc)) return -1;
+            if (m.encodeError) {
+                if (enc) [enc endEncoding];
+                if (inflight[slot ^ 1u] != nil) [inflight[slot ^ 1u] waitUntilCompleted];
+                fprintf(stderr, "[prism_hal_metal] prefill: encodeError set during chunk (num_tokens=%u)\n", num_tokens);
+                [m unlockModel];
+                return -1;
+            }
             [enc endEncoding];
             [cmd commit];
-            [cmd waitUntilCompleted];
-            if ([cmd status] != MTLCommandBufferStatusCompleted) {
+            inflight[slot] = cmd;
+            slot ^= 1u;
+        }
+        for (uint32_t s = 0u; s < 2u; ++s) {
+            id<MTLCommandBuffer> cb = inflight[slot];
+            inflight[slot] = nil;
+            slot ^= 1u;
+            if (prism_wait_prefill_cb(cb, "prefill_tokens") != 0) {
+                id<MTLCommandBuffer> rem_cb = inflight[slot];
+                if (rem_cb != nil) [rem_cb waitUntilCompleted];
                 [m unlockModel];
                 return -1;
             }
@@ -2455,9 +2665,20 @@ int prism_metal_graph_prefill_last_hidden(
                 return -1;
             }
         }
-        /* Commit every 4 chunks (2048 tokens) to prevent macOS GPU watchdog timeouts on 128K-256K prefills. */
+        /* 2-in-flight command buffers (4 chunks = 2048 tokens each) overlap CPU encoding with GPU execution. */
         uint32_t idx = 0;
+        id<MTLCommandBuffer> inflight[2] = { nil, nil };
+        uint32_t slot = 0u;
         while (idx < num_tokens) {
+            if (inflight[slot] != nil) {
+                if (prism_wait_prefill_cb(inflight[slot], "prefill_last_hidden") != 0) {
+                    inflight[slot] = nil;
+                    if (inflight[slot ^ 1u] != nil) [inflight[slot ^ 1u] waitUntilCompleted];
+                    [m unlockModel];
+                    return -1;
+                }
+                inflight[slot] = nil;
+            }
             id<MTLCommandBuffer> cmd = [m.queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
             uint32_t chunks_in_cb = 0;
@@ -2467,17 +2688,32 @@ int prism_metal_graph_prefill_last_hidden(
                 int is_last_chunk = (idx + chunk == num_tokens);
                 if (encode_prefill_chunk_ex(&cmd, &enc, m, token_ids + idx, chunk, start_pos + idx, 0, 0, is_last_chunk, NULL, NULL, 0u, NULL, NULL) != 0) {
                     if (enc) [enc endEncoding];
+                    if (inflight[slot ^ 1u] != nil) [inflight[slot ^ 1u] waitUntilCompleted];
                     [m unlockModel];
                     return -1;
                 }
                 idx += chunk;
                 chunks_in_cb++;
             }
-            if (prism_metal_abort_if_encode_error(m, enc)) return -1;
+            if (m.encodeError) {
+                if (enc) [enc endEncoding];
+                if (inflight[slot ^ 1u] != nil) [inflight[slot ^ 1u] waitUntilCompleted];
+                fprintf(stderr, "[prism_hal_metal] prefill: encodeError set during chunk (num_tokens=%u)\n", num_tokens);
+                [m unlockModel];
+                return -1;
+            }
             [enc endEncoding];
             [cmd commit];
-            [cmd waitUntilCompleted];
-            if ([cmd status] != MTLCommandBufferStatusCompleted) {
+            inflight[slot] = cmd;
+            slot ^= 1u;
+        }
+        for (uint32_t s = 0u; s < 2u; ++s) {
+            id<MTLCommandBuffer> cb = inflight[slot];
+            inflight[slot] = nil;
+            slot ^= 1u;
+            if (prism_wait_prefill_cb(cb, "prefill_last_hidden") != 0) {
+                id<MTLCommandBuffer> rem_cb = inflight[slot];
+                if (rem_cb != nil) [rem_cb waitUntilCompleted];
                 [m unlockModel];
                 return -1;
             }
@@ -2498,7 +2734,7 @@ int prism_metal_graph_prefill_rerank_batch(
     uint32_t num_docs,
     float* out_last_hiddens
 ) {
-    if (model_handle == 0 || !g_models || !prefix_ids || prefix_len == 0 || prefix_cached_len > prefix_len || !doc_token_ids || !doc_offsets || num_docs == 0 || !out_last_hiddens) {
+    if (model_handle == 0 || !g_models || (prefix_len > 0u && !prefix_ids) || prefix_cached_len > prefix_len || !doc_token_ids || !doc_offsets || num_docs == 0 || !out_last_hiddens) {
         return -1;
     }
     @autoreleasepool {
@@ -2576,6 +2812,8 @@ int prism_metal_graph_prefill_rerank_batch(
             uint32_t chunk = prefix_len - p_idx;
             if (chunk > 512u) chunk = 512u;
             if (encode_prefill_chunk_ex(&cmd, &enc, m, prefix_ids + p_idx, chunk, p_idx, 0, 0, 0, NULL, NULL, 0u, NULL, NULL) != 0) {
+                free(rope_pos);
+                free(doc_starts);
                 if (enc) [enc endEncoding];
                 [m unlockModel];
                 return -1;
@@ -2593,6 +2831,8 @@ int prism_metal_graph_prefill_rerank_batch(
                     0, 0, 0,
                     rope_pos + d_idx, doc_starts + d_idx, prefix_len, NULL, NULL
                 ) != 0) {
+                free(rope_pos);
+                free(doc_starts);
                 if (enc) [enc endEncoding];
                 [m unlockModel];
                 return -1;
@@ -2601,7 +2841,7 @@ int prism_metal_graph_prefill_rerank_batch(
             uint32_t g_src[256];
             uint32_t g_dst[256];
             uint32_t g_cnt = 0u;
-            C_NormParams np_f = { m.cfg.hidden_size, m.cfg.rms_norm_eps, 1u };
+            C_NormParams np_f = { m.cfg.hidden_size, m.cfg.rms_norm_eps, 1u, 0u };
             for (uint32_t d = 0; d < num_docs; ++d) {
                 uint32_t last_tok = doc_offsets[d + 1u] - 1u;
                 if (last_tok >= d_idx && last_tok < d_idx + chunk) {
@@ -2672,7 +2912,9 @@ int prism_metal_graph_prefill_tokens_ple(
         [m lockModel];
         prism_metal_drain_pending_async_locked(m);
         m.encodeError = NO;
-        if (m.cfg.ple_dim == 0u || !m.pleModelProjW ||
+        int is_gemma4_ple = (m.cfg.ple_dim > 0u && m.pleModelProjW != nil);
+        int is_q4_ple = (!is_gemma4_ple && m.cfg.qwen4_hc_count > 0u && m.q4FinalHcNorm != nil && prism_model_has_q4_ple(m));
+        if ((!is_gemma4_ple && !is_q4_ple) ||
             start_pos > m.cfg.max_seq_len || num_tokens > m.cfg.max_seq_len - start_pos ||
             !prism_metal_ensure_kv_capacity(m, start_pos + num_tokens)) {
             [m unlockModel];
@@ -2685,47 +2927,97 @@ int prism_metal_graph_prefill_tokens_ple(
             }
         }
         const uint32_t kPleChunkMax = 64u;
-        uint32_t total_ple = m.cfg.num_layers * m.cfg.ple_dim;
-        if (m.pleBatchCap < kPleChunkMax) {
-            m.bufPleTokBatch = [g_dev newBufferWithLength:(size_t)kPleChunkMax * total_ple * sizeof(float) options:MTLResourceStorageModeShared];
-            m.bufPleCtxBatch = [g_dev newBufferWithLength:(size_t)kPleChunkMax * total_ple * sizeof(float) options:MTLResourceStorageModeShared];
-            m.bufPleGateBatch = [g_dev newBufferWithLength:(size_t)kPleChunkMax * m.cfg.ple_dim * sizeof(float) options:MTLResourceStorageModeShared];
-            m.bufPleActBatch = [g_dev newBufferWithLength:(size_t)kPleChunkMax * m.cfg.ple_dim * sizeof(float) options:MTLResourceStorageModeShared];
-            if (!m.bufPleTokBatch || !m.bufPleCtxBatch || !m.bufPleGateBatch || !m.bufPleActBatch) {
-                [m unlockModel];
-                return -1;
+        uint32_t total_ple = is_gemma4_ple
+            ? (m.cfg.num_layers * m.cfg.ple_dim)
+            : prism_q4_ple_total_embed_dim(m);
+        if (total_ple == 0u) {
+            [m unlockModel];
+            return -1;
+        }
+        if (is_gemma4_ple) {
+            if (m.pleBatchCap < kPleChunkMax || !m.bufPleTokBatch || !m.bufPleCtxBatch || !m.bufPleGateBatch || !m.bufPleActBatch) {
+                if (!ensure_ple_batch_buffers_locked(m, kPleChunkMax)) {
+                    [m unlockModel];
+                    return -1;
+                }
             }
-            m.pleBatchCap = kPleChunkMax;
+            size_t tok_b_bytes = (size_t)kPleChunkMax * total_ple * sizeof(float);
+            if (!m.bufPleTokBatchB || [m.bufPleTokBatchB length] < tok_b_bytes) {
+                m.bufPleTokBatchB = [g_dev newBufferWithLength:tok_b_bytes options:MTLResourceStorageModeShared];
+                if (!m.bufPleTokBatchB) {
+                    [m unlockModel];
+                    return -1;
+                }
+            }
         }
         uint32_t idx = 0u;
+        id<MTLCommandBuffer> inflight[2] = { nil, nil };
+        uint32_t slot = 0u;
         while (idx < num_tokens) {
+            if (inflight[slot] != nil) {
+                if (prism_wait_prefill_cb(inflight[slot], "prefill_tokens_ple") != 0) {
+                    inflight[slot] = nil;
+                    if (inflight[slot ^ 1u] != nil) [inflight[slot ^ 1u] waitUntilCompleted];
+                    [m unlockModel];
+                    return -1;
+                }
+                inflight[slot] = nil;
+            }
+            if (is_q4_ple && inflight[slot ^ 1u] != nil) {
+                if (prism_wait_prefill_cb(inflight[slot ^ 1u], "prefill_tokens_ple") != 0) {
+                    inflight[slot ^ 1u] = nil;
+                    [m unlockModel];
+                    return -1;
+                }
+                inflight[slot ^ 1u] = nil;
+            }
             uint32_t chunk = num_tokens - idx;
             if (chunk > kPleChunkMax) chunk = kPleChunkMax;
             int is_last_chunk = (idx + chunk == num_tokens);
-            /* Commit per chunk because encode_prefill_chunk_ex writes ple_tok_batch into shared bufPleTokBatch. */
-            id<MTLCommandBuffer> cmd = [m.queue commandBufferWithUnretainedReferences];
+            id<MTLBuffer> ple_tok_dst = is_gemma4_ple ? ((slot == 0u) ? m.bufPleTokBatch : m.bufPleTokBatchB) : nil;
+            MTLCommandBufferDescriptor* cbd = [[MTLCommandBufferDescriptor alloc] init];
+            cbd.retainedReferences = NO;
+            cbd.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+            id<MTLCommandBuffer> cmd = [m.queue commandBufferWithDescriptor:cbd];
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-            if (encode_prefill_chunk_ex(
+            [enc setLabel:@"q4_prefill_start"];
+            if (encode_prefill_chunk_ex_buf(
                     &cmd, &enc, m, token_ids + idx, chunk, start_pos + idx,
                     is_last_chunk && (out_last_logits != NULL),
                     is_last_chunk && (out_last_argmax != NULL),
                     0, NULL, NULL, 0u,
                     ple_tok_batch + (size_t)idx * total_ple,
-                    NULL
+                    NULL,
+                    ple_tok_dst
                 ) != 0) {
                 if (enc) [enc endEncoding];
+                if (inflight[slot ^ 1u] != nil) [inflight[slot ^ 1u] waitUntilCompleted];
                 [m unlockModel];
                 return -1;
             }
-            if (prism_metal_abort_if_encode_error(m, enc)) return -1;
+            if (m.encodeError) {
+                if (enc) [enc endEncoding];
+                if (inflight[slot ^ 1u] != nil) [inflight[slot ^ 1u] waitUntilCompleted];
+                fprintf(stderr, "[prism_hal_metal] prefill: encodeError set during chunk (num_tokens=%u)\n", num_tokens);
+                [m unlockModel];
+                return -1;
+            }
             [enc endEncoding];
             [cmd commit];
-            [cmd waitUntilCompleted];
-            if ([cmd status] != MTLCommandBufferStatusCompleted) {
+            inflight[slot] = cmd;
+            slot ^= 1u;
+            idx += chunk;
+        }
+        for (uint32_t s = 0u; s < 2u; ++s) {
+            id<MTLCommandBuffer> cb = inflight[slot];
+            inflight[slot] = nil;
+            slot ^= 1u;
+            if (prism_wait_prefill_cb(cb, "prefill_tokens_ple") != 0) {
+                id<MTLCommandBuffer> rem_cb = inflight[slot];
+                if (rem_cb != nil) [rem_cb waitUntilCompleted];
                 [m unlockModel];
                 return -1;
             }
-            idx += chunk;
         }
         if (out_last_logits) {
             memcpy(out_last_logits, [m.bufLogits contents], (size_t)m.cfg.vocab_size * sizeof(float));
@@ -2739,3 +3031,26 @@ int prism_metal_graph_prefill_tokens_ple(
 }
 
 #import "metal_runtime_async_kv.h"
+#import "metal_runtime_batch_decode.h"
+
+int prism_metal_ensure_qwen4_batch_buffers_locked(PrismMetalGraphModel* m, uint32_t batch_size) {
+    return ensure_qwen4_batch_buffers_locked(m, batch_size);
+}
+
+void prism_metal_encode_q4_hc_read_batch(
+    id<MTLComputeCommandEncoder> enc,
+    PrismMetalGraphModel* m,
+    id<MTLBuffer> hc_norm,
+    id<MTLBuffer> hc_down_f16,
+    id<MTLBuffer> hc_up_f16,
+    id<MTLBuffer> hc_inj_f16,
+    id<MTLBuffer> out_raw,
+    id<MTLBuffer> out_wht,
+    uint32_t wht_block,
+    uint32_t write_raw,
+    int pre_normed,
+    uint32_t batch_size
+) {
+    encode_q4_hc_read_batch(enc, m, hc_norm, hc_down_f16, hc_up_f16, hc_inj_f16, out_raw, out_wht, wht_block, write_raw, pre_normed, batch_size);
+}
+

@@ -392,7 +392,7 @@ static int vk_ensure_ready_unlocked(void) {
     g_vk.caps.is_discrete_gpu = (best_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 1u : 0u;
     g_vk.caps.max_workgroup_size_x = best_props.limits.maxComputeWorkGroupSize[0];
     g_vk.max_workgroup_count_x = best_props.limits.maxComputeWorkGroupCount[0];
-    snprintf(g_vk.caps.device_name, sizeof(g_vk.caps.device_name), "%s (Vulkan)", best_props.deviceName);
+    snprintf(g_vk.caps.device_name, sizeof(g_vk.caps.device_name), "%.118s (Vulkan)", best_props.deviceName);
 
     int has_bda_ext = 0;
     prism_vk_probe_device_features(

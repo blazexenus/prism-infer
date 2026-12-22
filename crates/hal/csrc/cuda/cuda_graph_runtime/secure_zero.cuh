@@ -33,7 +33,7 @@ static inline int cg_current_sample_dev(void) {
 
 /** Zeroes all request-scoped device activation, logits, and sampling buffers on `m->stream`. */
 static inline void cg_zero_request_scratch_device_locked(CudaGraphModel* m, uint32_t max_hd) {
-    const size_t B = CUDA_GRAPH_PREFILL_CHUNK;
+    const size_t B = m->varlen_act_cap ? (size_t)m->varlen_act_cap : (size_t)CUDA_GRAPH_PREFILL_CHUNK;
     const size_t h = m->cfg.hidden_size;
     const size_t max_q = m->max_q_dim;
     const size_t max_kv = m->max_kv_dim;
@@ -78,7 +78,7 @@ static inline void cg_zero_request_scratch_device_locked(CudaGraphModel* m, uint
         { m->buf_act, B * max_inter * sizeof(float) },
         { m->buf_logits, (size_t)m->cfg.vocab_size * sizeof(float) },
         { m->buf_verify_logits, (size_t)m->buf_verify_logits_cap * m->cfg.vocab_size * sizeof(float) },
-        { m->buf_argmax, (size_t)PRISM_MAX_TREE_VERIFY_TOKENS * sizeof(uint32_t) },
+        { m->buf_argmax, (size_t)m->buf_argmax_cap * sizeof(uint32_t) },
         { m->buf_argmax_pv, 64u * sizeof(float) },
         { m->buf_argmax_pi, 64u * sizeof(uint32_t) },
         { m->buf_flash_o, (size_t)m->cfg.num_q_heads * CUDA_GRAPH_FLASH_MAX_SPLITS * max_hd * sizeof(float) },
@@ -89,18 +89,29 @@ static inline void cg_zero_request_scratch_device_locked(CudaGraphModel* m, uint
         { m->buf_doc_starts, B * sizeof(uint32_t) },
         { m->buf_tree_positions, (size_t)PRISM_MAX_TREE_VERIFY_TOKENS * sizeof(uint32_t) },
         { m->buf_tree_masks, (size_t)PRISM_MAX_TREE_VERIFY_TOKENS * sizeof(uint64_t) },
+        { m->d_batch_tok_ids, (size_t)PRISM_MAX_KV_SLOTS * sizeof(uint32_t) },
+        { m->d_batch_positions, (size_t)PRISM_MAX_KV_SLOTS * sizeof(uint32_t) },
+        { m->d_batch_kv_slots, (size_t)PRISM_MAX_KV_SLOTS * sizeof(uint32_t) },
         { m->buf_gather_src, 256u * sizeof(uint32_t) },
         { m->buf_gather_dst, 256u * sizeof(uint32_t) },
         { m->buf_rerank_out, (size_t)m->rerank_out_cap * h * sizeof(float) },
         { m->buf_xq, B * xq_cap },
         { m->buf_xs, B * (xq_cap / 64u + 4u) * sizeof(float) },
         { m->buf_q8_1_ds, ((xq_cap >> 5) + 4u) * sizeof(float2) },
+        { m->buf_xq_batch, (size_t)CG_BATCH_DP4A_MAX_B * xq_cap },
+        { m->buf_q8_1_ds_batch, (size_t)CG_BATCH_DP4A_MAX_B * ((xq_cap >> 5) + 4u) * sizeof(float2) },
         { m->buf_tc_w_f16, m->buf_tc_w_cap * sizeof(__half) },
         { m->buf_tc_x_f16, m->buf_tc_x_cap * sizeof(__half) },
         { m->buf_tc_amax, 64u * sizeof(float) },
         { m->buf_tc_scale_w, sizeof(float) },
         { m->buf_tc_scale_x, sizeof(float) },
         { m->d_step_params, 8u * sizeof(uint32_t) },
+        { m->d_async_out, 2u * sizeof(uint32_t) },
+        { m->async_sample_ws.d_part_vals, (size_t)CG_SAMPLE_NUM_TGS * 65u * sizeof(float) },
+        { m->async_sample_ws.d_part_idx, (size_t)CG_SAMPLE_NUM_TGS * 64u * sizeof(uint32_t) },
+        { m->async_sample_ws.d_hist, (size_t)m->async_sample_ws.hist_cap * sizeof(uint32_t) },
+        { m->async_sample_ws.d_mask, (size_t)m->async_sample_ws.mask_cap * sizeof(uint32_t) },
+        { m->buf_gdn_in, B * (gdn_conv_dim + gdn_val_dim + 2u * (size_t)m->cfg.gdn_num_v_heads) * sizeof(float) },
         { m->buf_gdn_qkv, B * gdn_conv_dim * sizeof(float) },
         { m->buf_gdn_z, B * gdn_val_dim * sizeof(float) },
         { m->buf_gdn_a, B * (size_t)m->cfg.gdn_num_v_heads * sizeof(float) },
@@ -186,6 +197,11 @@ static inline void cg_zero_request_scratch_host_locked(CudaGraphModel* m) {
     const CgZeroRange host_ranges[] = {
         { m->h_argmax_pinned, sizeof(uint32_t) },
         { m->h_step_params, 8u * sizeof(uint32_t) },
+        { m->h_async_out, 2u * sizeof(uint32_t) },
+        { m->h_async_hist_pinned, (size_t)m->h_async_hist_cap * sizeof(uint32_t) },
+        { m->h_async_mask_pinned, (size_t)m->h_async_mask_cap * sizeof(uint32_t) },
+        { m->h_batch_meta_pinned, (size_t)(3u * PRISM_MAX_KV_SLOTS) * sizeof(uint32_t) },
+        { m->h_batch_argmax_pinned, (size_t)PRISM_MAX_KV_SLOTS * sizeof(uint32_t) },
         { m->h_ple_tok_pinned, nl * pd * sizeof(float) },
         { m->ple_batch.h_tok_pinned, (size_t)m->ple_batch.cap * nl * pd * sizeof(float) },
         { m->h_q4_ple_pinned, (size_t)m->q4_ple_embed_dim * sizeof(float) },

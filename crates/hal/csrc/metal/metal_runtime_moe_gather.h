@@ -11,9 +11,21 @@ static inline int prism_moe_quant_supports_gather(PrismMetalQuantSpec spec) {
         uint32_t gt = spec.ggml_type;
         return (gt == 0u || gt == 1u || gt == 30u || gt == 2u || gt == 3u ||
                 gt == 6u || gt == 7u || gt == 8u || gt == 10u || gt == 11u ||
-                gt == 12u || gt == 13u || gt == 14u) ? 1 : 0;
+                gt == 12u || gt == 13u || gt == 14u || gt == 20u || gt == 23u ||
+                gt == 34u || gt == 35u || gt == 39u ||
+                (gt >= 16u && gt <= 19u) || gt == 21u || gt == 22u || gt == 29u);
     }
     return 0;
+}
+
+static inline int prism_moe_ggml_dim_aligned(PrismMetalQuantSpec spec, uint32_t in_dim) {
+    if (spec.mode != PRISM_METAL_QUANT_GGML) return 1;
+    uint32_t gt = spec.ggml_type;
+    if (gt == 0u || gt == 1u || gt == 30u) return in_dim > 0u;
+    if (gt == 2u || gt == 3u || gt == 6u || gt == 7u || gt == 8u || gt == 20u || gt == 39u) {
+        return in_dim > 0u && (in_dim & 31u) == 0u;
+    }
+    return in_dim > 0u && (in_dim & 255u) == 0u;
 }
 
 static inline int ensure_moe_batch_buffers_locked(PrismMetalGraphModel* m, uint32_t batch_size) {
@@ -65,6 +77,40 @@ static inline int ensure_moe_batch_buffers_locked(PrismMetalGraphModel* m, uint3
     return 1;
 }
 
+static inline size_t prism_moe_gather_row_bytes(PrismMetalQuantSpec spec, uint32_t in_dim) {
+    if (spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128) return (size_t)((in_dim + 1u) >> 1);
+    if (spec.mode == PRISM_METAL_QUANT_W8) return (size_t)in_dim;
+    if (spec.mode != PRISM_METAL_QUANT_GGML) return 0u;
+    switch (spec.ggml_type) {
+        case 0u:  return (size_t)in_dim * 4u;
+        case 1u:
+        case 30u: return (size_t)in_dim * 2u;
+        case 2u:
+        case 20u: return ((in_dim & 31u) == 0u) ? ((size_t)(in_dim >> 5) * 18u) : 0u;
+        case 3u:  return ((in_dim & 31u) == 0u) ? ((size_t)(in_dim >> 5) * 20u) : 0u;
+        case 6u:  return ((in_dim & 31u) == 0u) ? ((size_t)(in_dim >> 5) * 22u) : 0u;
+        case 7u:  return ((in_dim & 31u) == 0u) ? ((size_t)(in_dim >> 5) * 24u) : 0u;
+        case 8u:  return ((in_dim & 31u) == 0u) ? ((size_t)(in_dim >> 5) * 34u) : 0u;
+        case 10u: return ((in_dim & 255u) == 0u) ? ((size_t)(in_dim >> 8) * 84u) : 0u;
+        case 11u: return ((in_dim & 255u) == 0u) ? ((size_t)(in_dim >> 8) * 110u) : 0u;
+        case 12u: return ((in_dim & 255u) == 0u) ? ((size_t)(in_dim >> 8) * 144u) : 0u;
+        case 13u: return ((in_dim & 255u) == 0u) ? ((size_t)(in_dim >> 8) * 176u) : 0u;
+        case 14u: return ((in_dim & 255u) == 0u) ? ((size_t)(in_dim >> 8) * 210u) : 0u;
+        case 16u: return ((in_dim & 255u) == 0u) ? ((size_t)(in_dim >> 8) * 66u) : 0u;
+        case 17u: return ((in_dim & 255u) == 0u) ? ((size_t)(in_dim >> 8) * 74u) : 0u;
+        case 18u: return ((in_dim & 255u) == 0u) ? ((size_t)(in_dim >> 8) * 98u) : 0u;
+        case 19u: return ((in_dim & 255u) == 0u) ? ((size_t)(in_dim >> 8) * 50u) : 0u;
+        case 21u: return ((in_dim & 255u) == 0u) ? ((size_t)(in_dim >> 8) * 110u) : 0u;
+        case 22u: return ((in_dim & 255u) == 0u) ? ((size_t)(in_dim >> 8) * 82u) : 0u;
+        case 23u: return ((in_dim & 255u) == 0u) ? ((size_t)(in_dim >> 8) * 136u) : 0u;
+        case 29u: return ((in_dim & 255u) == 0u) ? ((size_t)(in_dim >> 8) * 56u) : 0u;
+        case 34u: return ((in_dim & 255u) == 0u) ? ((size_t)(in_dim >> 8) * 54u) : 0u;
+        case 35u: return ((in_dim & 255u) == 0u) ? ((size_t)(in_dim >> 8) * 66u) : 0u;
+        case 39u: return ((in_dim & 31u) == 0u) ? ((size_t)(in_dim >> 5) * 17u) : 0u;
+        default:  return 0u;
+    }
+}
+
 static inline int can_encode_grouped_moe(
     PrismMetalGraphModel* m,
     PrismMetalLayerBuffers* lb,
@@ -72,12 +118,55 @@ static inline int can_encode_grouped_moe(
     int has_dense,
     int is_gemma4_moe
 ) {
-    if (batch_size < 8u || !g_p_moe_bucket_sort || !g_p_moe_gather_gu ||
+    uint32_t ne = m.cfg.moe_num_experts;
+    uint32_t tk = m.cfg.moe_top_k;
+    if (batch_size < 8u || ne == 0u || ne > 65535u || tk == 0u || tk > 256u ||
+        (uint64_t)batch_size * (uint64_t)tk > 65535ull) {
+        return 0;
+    }
+    if (!is_gemma4_moe && ne > 1024u) {
+        return 0;
+    }
+    if (!g_p_moe_bucket_sort || !g_p_moe_gather_gu ||
         !g_p_moe_gather_dn_scatter || !g_p_moe_zero_f32 || !g_p_moe_router_gemm_f16) {
         return 0;
     }
+    if (lb.moeExternalTiered != 0u || !lb.moeGateUpW || !lb.moeDownW) {
+        return 0;
+    }
+    if (lb.moeSplitGateUp != 0u && lb.moeInterleavedGateUp != 0u) {
+        return 0;
+    }
+    if (lb.moeGateBias != nil || lb.moeUpBias != nil || lb.moeDownBias != nil) {
+        return 0;
+    }
     if (!prism_moe_quant_supports_gather(lb.moeGuQuant) ||
-        !prism_moe_quant_supports_gather(lb.moeDnQuant)) {
+        !prism_moe_quant_supports_gather(lb.moeDnQuant) ||
+        !prism_moe_ggml_dim_aligned(lb.moeGuQuant, m.cfg.hidden_size) ||
+        !prism_moe_ggml_dim_aligned(lb.moeDnQuant, m.cfg.moe_inter_dim)) {
+        return 0;
+    }
+    if (lb.moeSplitGateUp != 0u) {
+        PrismMetalQuantSpec up_q = lb.moeUpQuant;
+        if (up_q.mode != lb.moeGuQuant.mode) {
+            return 0;
+        }
+        if (!prism_moe_quant_supports_gather(up_q) ||
+            !prism_moe_ggml_dim_aligned(up_q, m.cfg.hidden_size)) {
+            return 0;
+        }
+        if (prism_ggml_type_needs_iq_table(up_q) && !m.iqTableBuf && !g_iq_table_buf) {
+            return 0;
+        }
+        size_t g_rb = prism_moe_gather_row_bytes(lb.moeGuQuant, m.cfg.hidden_size);
+        size_t u_rb = prism_moe_gather_row_bytes(up_q, m.cfg.hidden_size);
+        size_t e_mi = (size_t)ne * (size_t)m.cfg.moe_inter_dim;
+        if (g_rb == 0u || u_rb == 0u || [lb.moeGateUpW length] < e_mi * (g_rb + u_rb)) {
+            return 0;
+        }
+    }
+    if ((prism_ggml_type_needs_iq_table(lb.moeGuQuant) || prism_ggml_type_needs_iq_table(lb.moeDnQuant)) &&
+        !m.iqTableBuf && !g_iq_table_buf) {
         return 0;
     }
     if (is_gemma4_moe) {
@@ -94,7 +183,8 @@ static inline int can_encode_grouped_moe(
 }
 
 static inline void encode_moe_experts_batched(
-    id<MTLComputeCommandEncoder> enc,
+    id<MTLCommandBuffer> __strong * io_cmd,
+    id<MTLComputeCommandEncoder> __strong * io_enc,
     PrismMetalGraphModel* m,
     PrismMetalLayerBuffers* lb,
     id<MTLBuffer> in_buf,
@@ -102,6 +192,7 @@ static inline void encode_moe_experts_batched(
     uint32_t eff_act,
     uint32_t batch_size
 ) {
+    id<MTLComputeCommandEncoder> enc = *io_enc;
     PrismMetalModelConfig c = m.cfg;
     uint32_t h = c.hidden_size;
     uint32_t mi = c.moe_inter_dim;
@@ -125,11 +216,33 @@ static inline void encode_moe_experts_batched(
     [enc setBytes:&gu_grid_x length:sizeof(gu_grid_x) atIndex:6];
     [enc setBytes:&dn_grid_x length:sizeof(dn_grid_x) atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    /* Per Apple Metal spec, indirect dispatch argument buffers written by a compute shader
+     * must be synchronized across an encoder boundary so the Command Processor reads fresh args. */
+    [enc endEncoding];
+    enc = [*io_cmd computeCommandEncoder];
+    *io_enc = enc;
 
     uint32_t g_h = (h + c.group_size - 1u) / c.group_size;
+    uint32_t layout_flags = 0u;
+    NSUInteger up_w_off = 0u;
+    NSUInteger up_s_off = 0u;
+    if (lb.moeInterleavedGateUp != 0u) {
+        layout_flags |= 1u;
+    } else if (lb.moeSplitGateUp != 0u) {
+        layout_flags |= 2u;
+        if (lb.moeUpQuant.mode == PRISM_METAL_QUANT_GGML &&
+            lb.moeUpQuant.ggml_type != gu.ggml_type) {
+            layout_flags |= 4u | ((lb.moeUpQuant.ggml_type & 0xFFu) << 8);
+        }
+        size_t g_rb = prism_moe_gather_row_bytes(gu, h);
+        up_w_off = (NSUInteger)((size_t)ne * (size_t)mi * g_rb);
+        if (lb.moeGateUpS && gu.mode <= PRISM_METAL_QUANT_W4_HADAMARD_128) {
+            up_s_off = (NSUInteger)((size_t)ne * (size_t)mi * (size_t)g_h * sizeof(uint16_t));
+        }
+    }
     C_MoeGatherP gu_p = {
         mi, h, c.group_size, g_h, tk, eff_act, gu.mode, gu.ggml_type,
-        c.swiglu_limit, ne, batch_size, 0u
+        c.swiglu_limit, ne, batch_size, layout_flags
     };
     [enc setComputePipelineState:g_p_moe_gather_gu];
     [enc setBuffer:in_buf offset:0 atIndex:0];
@@ -141,6 +254,8 @@ static inline void encode_moe_experts_batched(
     [enc setBuffer:m.bufMoeAct offset:0 atIndex:6];
     [enc setBytes:&gu_p length:sizeof(gu_p) atIndex:7];
     [enc setBuffer:(iq_buf ?: m.dummyBias) offset:0 atIndex:8];
+    [enc setBuffer:lb.moeGateUpW offset:up_w_off atIndex:9];
+    [enc setBuffer:(lb.moeGateUpS ?: m.dummyBias) offset:up_s_off atIndex:10];
     [enc dispatchThreadgroupsWithIndirectBuffer:m.bufMoeIndirect
         indirectBufferOffset:0
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -186,12 +301,14 @@ static inline void encode_moe_experts_batched(
 }
 
 static inline void encode_gemma4_moe_batched(
-    id<MTLComputeCommandEncoder> enc,
+    id<MTLCommandBuffer> __strong * io_cmd,
+    id<MTLComputeCommandEncoder> __strong * io_enc,
     PrismMetalGraphModel* m,
     PrismMetalLayerBuffers* lb,
     uint32_t eff_act,
     uint32_t batch_size
 ) {
+    id<MTLComputeCommandEncoder> enc = *io_enc;
     PrismMetalModelConfig c = m.cfg;
     uint32_t h = c.hidden_size;
     uint32_t wht = c.wht_block_size;
@@ -221,7 +338,7 @@ static inline void encode_gemma4_moe_batched(
     [enc dispatchThreadgroups:MTLSizeMake(batch_size, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
     uint32_t m_wht = prism_quant_spec_uses_wht(lb.moeGuQuant) ? adaptive_wht_block(h, wht) : 1u;
-    C_NormParams np_m2 = { h, c.rms_norm_eps, m_wht };
+    C_NormParams np_m2 = { h, c.rms_norm_eps, m_wht, 0u };
     [enc setComputePipelineState:g_p_rmsnorm];
     [enc setBuffer:m.bufX offset:0 atIndex:0];
     [enc setBuffer:lb.moePreNorm2 offset:0 atIndex:1];
@@ -229,7 +346,8 @@ static inline void encode_gemma4_moe_batched(
     [enc setBytes:&np_m2 length:sizeof(np_m2) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(batch_size, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    encode_moe_experts_batched(enc, m, lb, m.bufNorm, m.bufMoeOut, eff_act, batch_size);
+    encode_moe_experts_batched(io_cmd, io_enc, m, lb, m.bufNorm, m.bufMoeOut, eff_act, batch_size);
+    enc = *io_enc;
 
     C_NormAddParams nap_f = { h, c.rms_norm_eps, lb.layerScalar, 1u };
     [enc setComputePipelineState:g_p_moe_combine_batch];
@@ -244,7 +362,8 @@ static inline void encode_gemma4_moe_batched(
 }
 
 static inline void encode_sparse_moe_batched(
-    id<MTLComputeCommandEncoder> enc,
+    id<MTLCommandBuffer> __strong * io_cmd,
+    id<MTLComputeCommandEncoder> __strong * io_enc,
     PrismMetalGraphModel* m,
     PrismMetalLayerBuffers* lb,
     id<MTLBuffer> norm_raw,
@@ -253,6 +372,7 @@ static inline void encode_sparse_moe_batched(
     int has_dense,
     uint32_t batch_size
 ) {
+    id<MTLComputeCommandEncoder> enc = *io_enc;
     PrismMetalModelConfig c = m.cfg;
     uint32_t h = c.hidden_size;
     C_MoeRouterGemmP rgp = { c.moe_num_experts, h, batch_size, 0u };
@@ -284,7 +404,8 @@ static inline void encode_sparse_moe_batched(
     [enc setBytes:&rp length:sizeof(rp) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(batch_size, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-    encode_moe_experts_batched(enc, m, lb, moe_gu_in, m.bufMoeOut, eff_act, batch_size);
+    encode_moe_experts_batched(io_cmd, io_enc, m, lb, moe_gu_in, m.bufMoeOut, eff_act, batch_size);
+    enc = *io_enc;
 
     if (has_dense) {
         if (lb.q4SharedGateF16) {

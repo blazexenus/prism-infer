@@ -131,7 +131,8 @@ fn from_gguf_sets_rmsnorm_and_output_gate_flags_consistently_with_json()
     push_kv_u32(&mut qwen4_buf, "qwen4.attention.head_count", 4);
     std::fs::write(&qwen4_path, &qwen4_buf)?;
     let qwen4_cfg = ModelArchConfig::from_gguf(&GgufStore::open(&qwen4_path)?)?;
-    assert!(qwen4_cfg.unit_offset_rmsnorm);
+    // llama.cpp pre-folds `+ 1.0` into Qwen4 GGUF norm weights (same as Qwen3.5 GGUF).
+    assert!(!qwen4_cfg.unit_offset_rmsnorm);
     assert!(qwen4_cfg.attn_output_gate);
     Ok(())
 }

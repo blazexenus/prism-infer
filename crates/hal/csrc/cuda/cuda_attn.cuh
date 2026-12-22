@@ -864,18 +864,27 @@ __device__ __forceinline__ void cg_gqa_prefill_attn_impl(
     uint32_t head = blockIdx.x;
     uint32_t b = blockIdx.y;
     if (head >= q_heads || b >= batch_size || head_dim == 0u || head_dim > 512u) return;
-    if (batch_size >= 16u && head_dim <= 256u && tree_masks == NULL && rerank_mode == 0u) {
+    if (batch_size >= 16u && head_dim <= 256u && tree_masks == NULL && (rerank_mode == 0u || doc_starts != NULL)) {
         __shared__ __half s_fa2_q_f16[CG_FA2_BM * CG_FA2_STRIDE];
         __shared__ __half s_fa2_kv_f16[CG_FA2_BN * CG_FA2_STRIDE];
         __shared__ float s_fa2_s_f32[CG_FA2_BM * CG_FA2_BN];
         __shared__ float s_fa2_ks[CG_FA2_BN];
         __shared__ float s_fa2_vs[CG_FA2_BN];
+        __shared__ uint32_t s_fa2_doc_starts[CG_FA2_BM];
         if ((b & 15u) != 0u) return;
-        cg_gqa_prefill_attn_tiled_fa2_impl<HAS_SINKS>(
-            Q, K_cache, V_cache, K_scale, V_scale, attn_sinks, Out,
-            q_heads, kv_heads, head_dim, start_pos, batch_size, sliding_window,
-            q_stride, scale, softcap, kv_cap, kv_dtype, kv_slot, b,
-            s_fa2_q_f16, s_fa2_kv_f16, s_fa2_s_f32, s_fa2_ks, s_fa2_vs);
+        if (rerank_mode != 0u) {
+            cg_gqa_prefill_attn_tiled_fa2_impl<HAS_SINKS, true>(
+                Q, K_cache, V_cache, K_scale, V_scale, doc_starts, attn_sinks, Out,
+                q_heads, kv_heads, head_dim, start_pos, batch_size, prefix_len, sliding_window,
+                q_stride, scale, softcap, kv_cap, kv_dtype, kv_slot, b,
+                s_fa2_q_f16, s_fa2_kv_f16, s_fa2_s_f32, s_fa2_ks, s_fa2_vs, s_fa2_doc_starts);
+        } else {
+            cg_gqa_prefill_attn_tiled_fa2_impl<HAS_SINKS, false>(
+                Q, K_cache, V_cache, K_scale, V_scale, NULL, attn_sinks, Out,
+                q_heads, kv_heads, head_dim, start_pos, batch_size, 0u, sliding_window,
+                q_stride, scale, softcap, kv_cap, kv_dtype, kv_slot, b,
+                s_fa2_q_f16, s_fa2_kv_f16, s_fa2_s_f32, s_fa2_ks, s_fa2_vs, NULL);
+        }
         return;
     }
     uint32_t warp = threadIdx.x >> 5;
@@ -906,6 +915,12 @@ __device__ __forceinline__ void cg_gqa_prefill_attn_impl(
         kv_start = kv_end - sliding_window;
     }
     uint32_t my_doc_start = (!is_tree && rerank_mode) ? doc_starts[b] : 0u;
+    if (!is_tree && rerank_mode && prefix_len == 0u) {
+        kv_start = my_doc_start;
+        if (sliding_window > 0u && kv_end > my_doc_start + sliding_window) {
+            kv_start = kv_end - sliding_window;
+        }
+    }
 
     float q_reg[16];
     float o_reg[16];

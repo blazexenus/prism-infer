@@ -17,7 +17,7 @@ use crate::placement::config::ModelArchConfig;
 use crate::loader::safetensors::SafeTensorsStore;
 use crate::runtime::linear::LinearLayer;
 
-use super::loader::load_linear;
+use super::loader::{load_linear, should_eager_register_resident};
 use super::ops::{safe_sigmoid, safe_silu};
 use super::types::FusedExpertMlp;
 
@@ -48,7 +48,13 @@ pub fn collect_mtp_gguf_files(model_dir: &Path) -> Vec<PathBuf> {
             continue;
         };
         let lower = fname.to_ascii_lowercase();
-        if lower.starts_with("mtp-") && lower.ends_with(".gguf") {
+        let is_mtp = lower.starts_with("mtp-")
+            || lower.starts_with("mtp_")
+            || lower.contains("-mtp-")
+            || lower.contains("_mtp_")
+            || lower.ends_with("-mtp.gguf")
+            || lower.ends_with("_mtp.gguf");
+        if is_mtp && lower.ends_with(".gguf") {
             files.push(path);
         }
     }
@@ -84,31 +90,6 @@ impl Qwen4GatedResidual {
     ) -> Result<Self, InferError> {
         let cands = hc_tensor_candidates(prefix);
         let hc_norm = read_unit_offset_norm_candidates(store, &cands.norm, "hc_norm")?;
-        let input_mix_down = load_linear_f32_candidates(
-            store,
-            device,
-            &cands.down,
-            QuantizationMode::Float,
-            "hc_down",
-        )?;
-        let input_mix_up = load_linear_f32_candidates(
-            store,
-            device,
-            &cands.up,
-            QuantizationMode::Float,
-            "hc_up",
-        )?;
-        let block_inject = if use_combine {
-            Some(load_linear_f32_candidates(
-                store,
-                device,
-                &cands.inject,
-                QuantizationMode::Float,
-                "hc_inject",
-            )?)
-        } else {
-            None
-        };
         let hidden_size = arch.hidden_size;
         let hc_count = if arch.hc_count <= 1
             && hidden_size > 0
@@ -118,6 +99,80 @@ impl Qwen4GatedResidual {
             hc_norm.len() / hidden_size
         } else {
             arch.hc_count.max(1)
+        };
+        let input_mix_up = load_linear_f32_candidates(
+            store,
+            device,
+            &cands.up,
+            QuantizationMode::Float,
+            "hc_up",
+        )?;
+        let fused_di_name = cands
+            .down_inject
+            .iter()
+            .find(|name| store.contains(name))
+            .cloned();
+        let (input_mix_down, block_inject) = if let Some(fused_name) = fused_di_name {
+            let shape = store.tensor_shape(&fused_name)?;
+            if shape.len() != 2 {
+                return Err(InferError::InvalidArtifact(format!(
+                    "expected 2D fused Qwen4 HC tensor '{fused_name}', got {shape:?}"
+                )));
+            }
+            let (total_out, in_dim) = (shape[0], shape[1]);
+            let low_rank = if arch.hc_lowrank > 0 {
+                arch.hc_lowrank
+            } else {
+                input_mix_up.in_dim()
+            };
+            let inject_rows = total_out.checked_sub(low_rank).ok_or_else(|| {
+                InferError::InvalidArtifact(format!(
+                    "fused Qwen4 HC '{fused_name}' out_dim {total_out} < low_rank {low_rank}"
+                ))
+            })?;
+            let down_elems = low_rank.checked_mul(in_dim).ok_or_else(|| {
+                InferError::InvalidArtifact(format!("HC down slice overflow on '{fused_name}'"))
+            })?;
+            let down_w = store.read_f32_slice(&fused_name, 0, down_elems)?;
+            let down_layer =
+                LinearLayer::from_f32(device, low_rank, in_dim, down_w, None, QuantizationMode::Float)?;
+            let inject_layer = if use_combine {
+                let inj_elems = inject_rows.checked_mul(in_dim).ok_or_else(|| {
+                    InferError::InvalidArtifact(format!("HC inject slice overflow on '{fused_name}'"))
+                })?;
+                let inj_w = store.read_f32_slice(&fused_name, down_elems, inj_elems)?;
+                Some(LinearLayer::from_f32(
+                    device,
+                    inject_rows,
+                    in_dim,
+                    inj_w,
+                    None,
+                    QuantizationMode::Float,
+                )?)
+            } else {
+                None
+            };
+            (down_layer, inject_layer)
+        } else {
+            let down_layer = load_linear_f32_candidates(
+                store,
+                device,
+                &cands.down,
+                QuantizationMode::Float,
+                "hc_down",
+            )?;
+            let inject_layer = if use_combine {
+                Some(load_linear_f32_candidates(
+                    store,
+                    device,
+                    &cands.inject,
+                    QuantizationMode::Float,
+                    "hc_inject",
+                )?)
+            } else {
+                None
+            };
+            (down_layer, inject_layer)
         };
         Ok(Self {
             hc_count,
@@ -246,13 +301,13 @@ pub(super) fn load_fused_3d_experts(
         .into_par_iter()
         .map(|e| {
             let gate_up_proj = if let Some(view) = store.ggml_3d_expert_view(gate_up_name, e) {
-                LinearLayer::from_ggml_view(device, view, None)
+                LinearLayer::from_ggml_view_with_resident(device, view, None, should_eager_register_resident(device))
             } else {
                 let gu_w = store.read_f32_slice(gate_up_name, e * gu_stride, gu_stride)?;
                 LinearLayer::from_f32(device, gu_out, gu_in, gu_w, None, quant)?
             };
             let down_proj = if let Some(view) = store.ggml_3d_expert_view(down_name, e) {
-                LinearLayer::from_ggml_view(device, view, None)
+                LinearLayer::from_ggml_view_with_resident(device, view, None, should_eager_register_resident(device))
             } else {
                 let dn_w = store.read_f32_slice(down_name, e * dn_stride, dn_stride)?;
                 LinearLayer::from_f32(device, dn_out, dn_in, dn_w, None, quant)?
@@ -284,8 +339,12 @@ pub(super) fn grouped_rmsnorm_f32(
 
 fn read_unit_offset_norm(store: &SafeTensorsStore, name: &str) -> Result<Vec<f32>, InferError> {
     let (_, mut w) = store.read_f32(name)?;
-    for v in &mut w {
-        *v += 1.0;
+    // `llama.cpp` GGUF conversion already bakes the `+1.0` unit offset into all Qwen4 norm tensors;
+    // only HF Safetensors stores zero-centered norm weights requiring `+1.0`.
+    if !store.is_gguf() {
+        for v in &mut w {
+            *v += 1.0;
+        }
     }
     Ok(w)
 }
@@ -346,7 +405,8 @@ fn load_linear_exact(
     tensor_name: &str,
     quant: QuantizationMode,
 ) -> Result<LinearLayer, InferError> {
-    if let Some(stem) = tensor_name.strip_suffix(".weight")
+    if quant != QuantizationMode::Float
+        && let Some(stem) = tensor_name.strip_suffix(".weight")
         && store.contains(tensor_name)
     {
         return load_linear(store, device, stem, quant);
@@ -394,6 +454,7 @@ struct HcTensorCandidates {
     down: Vec<String>,
     up: Vec<String>,
     inject: Vec<String>,
+    down_inject: Vec<String>,
 }
 
 fn hc_tensor_candidates(prefix: &str) -> HcTensorCandidates {
@@ -401,6 +462,7 @@ fn hc_tensor_candidates(prefix: &str) -> HcTensorCandidates {
     let mut down = vec![format!("{prefix}.input_mix_weight_down.weight")];
     let mut up = vec![format!("{prefix}.input_mix_weight_up.weight")];
     let mut inject = vec![format!("{prefix}.block_inject_weight.weight")];
+    let mut down_inject = Vec::new();
 
     if !prefix.starts_with("mtp.") && prefix.ends_with("hyper_connection_mixer") {
         norm.extend([
@@ -426,47 +488,67 @@ fn hc_tensor_candidates(prefix: &str) -> HcTensorCandidates {
         && let Some(idx) = layer_pfx.rsplit('.').next().and_then(|s| s.parse::<usize>().ok())
     {
         norm.extend([
+            format!("blk.{idx}.hc_attn_norm.weight"),
+            format!("blk.{idx}.hc_attn_norm"),
             format!("blk.{idx}.attn_hc_norm.weight"),
             format!("blk.{idx}.attn_hc_norm"),
         ]);
         down.extend([
+            format!("blk.{idx}.hc_attn_down.weight"),
             format!("blk.{idx}.attn_hc_down.weight"),
             format!("blk.{idx}.attn_hc_down"),
         ]);
         up.extend([
+            format!("blk.{idx}.hc_attn_up.weight"),
+            format!("blk.{idx}.hc_attn_up"),
             format!("blk.{idx}.attn_hc_up.weight"),
             format!("blk.{idx}.attn_hc_up"),
         ]);
         inject.extend([
+            format!("blk.{idx}.hc_attn_inject.weight"),
             format!("blk.{idx}.attn_hc_inject.weight"),
             format!("blk.{idx}.attn_hc_inject"),
+        ]);
+        down_inject.extend([
+            format!("blk.{idx}.hc_attn_down_inject.weight"),
+            format!("blk.{idx}.hc_attn_down_inject"),
         ]);
     } else if let Some(layer_pfx) = prefix.strip_suffix(".mlp_hyper_connection")
         && let Some(idx) = layer_pfx.rsplit('.').next().and_then(|s| s.parse::<usize>().ok())
     {
         norm.extend([
+            format!("blk.{idx}.hc_ffn_norm.weight"),
+            format!("blk.{idx}.hc_ffn_norm"),
             format!("blk.{idx}.mlp_hc_norm.weight"),
             format!("blk.{idx}.mlp_hc_norm"),
             format!("blk.{idx}.ffn_hc_norm.weight"),
             format!("blk.{idx}.ffn_hc_norm"),
         ]);
         down.extend([
+            format!("blk.{idx}.hc_ffn_down.weight"),
             format!("blk.{idx}.mlp_hc_down.weight"),
             format!("blk.{idx}.mlp_hc_down"),
             format!("blk.{idx}.ffn_hc_down.weight"),
             format!("blk.{idx}.ffn_hc_down"),
         ]);
         up.extend([
+            format!("blk.{idx}.hc_ffn_up.weight"),
+            format!("blk.{idx}.hc_ffn_up"),
             format!("blk.{idx}.mlp_hc_up.weight"),
             format!("blk.{idx}.mlp_hc_up"),
             format!("blk.{idx}.ffn_hc_up.weight"),
             format!("blk.{idx}.ffn_hc_up"),
         ]);
         inject.extend([
+            format!("blk.{idx}.hc_ffn_inject.weight"),
             format!("blk.{idx}.mlp_hc_inject.weight"),
             format!("blk.{idx}.mlp_hc_inject"),
             format!("blk.{idx}.ffn_hc_inject.weight"),
             format!("blk.{idx}.ffn_hc_inject"),
+        ]);
+        down_inject.extend([
+            format!("blk.{idx}.hc_ffn_down_inject.weight"),
+            format!("blk.{idx}.hc_ffn_down_inject"),
         ]);
     }
 
@@ -475,6 +557,7 @@ fn hc_tensor_candidates(prefix: &str) -> HcTensorCandidates {
         down,
         up,
         inject,
+        down_inject,
     }
 }
 
@@ -581,6 +664,7 @@ pub(super) mod tests {
         std::fs::write(dir.join("mmproj-model.gguf"), b"GGUF")?;
         std::fs::write(dir.join("MTP-b-shard.GGUF"), b"GGUF")?;
         std::fs::write(dir.join("mtp-a-shard.gguf"), b"GGUF")?;
+        std::fs::write(dir.join("Qwen4-35B-A3B-MTP-BF16.gguf"), b"GGUF")?;
         std::fs::write(dir.join("mtp-notes.txt"), b"ignore")?;
         std::fs::create_dir(dir.join("mtp-subdir.gguf"))?;
 
@@ -589,7 +673,13 @@ pub(super) mod tests {
             .iter()
             .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_owned))
             .collect();
-        assert_eq!(names, vec!["MTP-b-shard.GGUF", "mtp-a-shard.gguf"]);
+        assert_eq!(
+            names,
+            vec!["MTP-b-shard.GGUF", "Qwen4-35B-A3B-MTP-BF16.gguf", "mtp-a-shard.gguf"]
+        );
+        assert!(crate::loader::gguf::is_gguf_sidecar_filename(
+            "Qwen4-35B-A3B-MTP-BF16.gguf"
+        ));
         Ok(())
     }
 }

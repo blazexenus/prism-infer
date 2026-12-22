@@ -27,10 +27,10 @@ pub(super) fn execute_batch_embeddings(
             *text = sess.redact_text(text);
         }
     }
-    let mut items = Vec::with_capacity(inputs.len());
+    let batch_out = pool.embed_batch_with_policy(&req.model, &inputs, false)?;
+    let mut items = Vec::with_capacity(batch_out.len());
     let mut total = 0usize;
-    for (idx, text) in inputs.into_iter().enumerate() {
-        let (mut vec, toks) = pool.embed_text_with_policy(&req.model, &text, false)?;
+    for (idx, (mut vec, toks)) in batch_out.into_iter().enumerate() {
         if let Some(d) = req.dimensions
             && d > 0
             && d < vec.len()

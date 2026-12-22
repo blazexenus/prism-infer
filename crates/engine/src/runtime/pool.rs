@@ -570,7 +570,7 @@ impl ModelPool {
             l3_dir,
             l3_max_bytes,
         ));
-        let moe_configured_bytes = hardware.effective_moe_pinned_gb().saturating_mul(BYTES_PER_GIB);
+        let moe_configured_bytes = hardware.effective_moe_pinned_bytes();
         let unified_budget_bytes = actual_kv_bytes.saturating_add(moe_configured_bytes);
         let mut gp = GranulePool::from_budget_bytes(unified_budget_bytes, 64 * BYTES_PER_MIB);
         let init_kv_granules = gp.granules_for_bytes_ceil(actual_kv_bytes).min(gp.free_granules());
@@ -1218,6 +1218,28 @@ impl ModelPool {
         }
     }
 
+    pub fn embed_batch(
+        &self,
+        model_id: &str,
+        texts: &[String],
+    ) -> Result<Vec<(Vec<f32>, usize)>, InferError> {
+        self.embed_batch_with_policy(model_id, texts, false)
+    }
+
+    pub fn embed_batch_with_policy(
+        &self,
+        model_id: &str,
+        texts: &[String],
+        no_disk_cache: bool,
+    ) -> Result<Vec<(Vec<f32>, usize)>, InferError> {
+        match self.get_any_engine(model_id)? {
+            LoadedEngine::Encoder(m) => {
+                m.embed_batch_with_policy(&self.device, texts, None, no_disk_cache)
+            }
+            LoadedEngine::Causal(m) => m.embed_batch_last_hidden_with_policy(texts, no_disk_cache),
+        }
+    }
+
     pub fn rerank_document(
         &self,
         model_id: &str,
@@ -1262,14 +1284,7 @@ impl ModelPool {
     ) -> Result<(Vec<f32>, usize), InferError> {
         match self.get_any_engine(model_id)? {
             LoadedEngine::Encoder(m) => {
-                let mut scores = Vec::with_capacity(documents.len());
-                let mut total_toks = 0usize;
-                for doc in documents {
-                    let (score, toks) = m.rerank_score(&self.device, query, doc)?;
-                    scores.push(score);
-                    total_toks = total_toks.saturating_add(toks);
-                }
-                Ok((scores, total_toks))
+                m.rerank_batch_with_policy(&self.device, query, documents, no_disk_cache)
             }
             LoadedEngine::Causal(m) => {
                 m.rerank_batch_yes_no_with_policy(query, documents, no_disk_cache)

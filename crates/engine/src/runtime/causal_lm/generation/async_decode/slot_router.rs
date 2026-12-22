@@ -426,8 +426,10 @@ impl CausalLmModel {
             emit_final_logits,
             logits,
             ple,
+            mut q4_ple,
             cancel,
             stop_abort,
+            use_varlen,
             ..
         } = args;
         let mut cur_pos = start_pos;
@@ -450,8 +452,10 @@ impl CausalLmModel {
                     emit_final_logits: is_final && emit_final_logits,
                     logits,
                     ple,
+                    q4_ple: q4_ple.as_mut().map(|(l, p)| (*l, &mut **p)),
                     cancel,
                     stop_abort,
+                    use_varlen,
                 },
             )?;
             let _step_permit = self.step_coordinator.acquire_step_token(StepAcquireArgs {
@@ -474,6 +478,27 @@ impl CausalLmModel {
                 false,
             )?;
             cur_pos = cp_end;
+        }
+        if cur_pos < prompt_ids.len() {
+            last_id = self.prefill_metal_chunked(
+                prefill_ctrl,
+                MetalChunkPrefillArgs {
+                    graph,
+                    req_id,
+                    slot_idx,
+                    priority,
+                    slot_dirtied,
+                    tokens: &prompt_ids[cur_pos..],
+                    start_pos: cur_pos,
+                    emit_final_logits,
+                    logits,
+                    ple,
+                    q4_ple,
+                    cancel,
+                    stop_abort,
+                    use_varlen,
+                },
+            )?;
         }
         Ok(last_id)
     }
@@ -521,18 +546,27 @@ impl CausalLmModel {
     ) -> usize {
         let fp = self.weight_fingerprint();
         let min_swa = self.min_sliding_window();
-        let snap_guard = match self.metal_prefix_snapshot.read() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
+        // Copy matching resident token lists while briefly holding the read lock, then drop
+        // `metal_prefix_snapshot` BEFORE locking `metal_wave4` to preserve strict lock ordering
+        // (`metal_wave4` -> `metal_prefix_snapshot`) and prevent AB-BA deadlocks under concurrency.
+        let matching_slots: Vec<Vec<u32>> = {
+            let snap_guard = match self.metal_prefix_snapshot.read() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            snap_guard
+                .iter()
+                .flatten()
+                .filter(|(s, _)| s == cache_salt)
+                .map(|(_, kv_toks)| kv_toks.clone())
+                .collect()
         };
         let Ok(wave4) = self.metal_wave4.lock() else {
             return 0;
         };
-        let mut best = snap_guard
+        let mut best = matching_slots
             .iter()
-            .flatten()
-            .filter(|(s, _)| s == cache_salt)
-            .map(|(_, kv_toks)| {
+            .map(|kv_toks| {
                 wave4.gdn_anchors.peek_longest_match_len(
                     cache_salt,
                     &self.model_id,

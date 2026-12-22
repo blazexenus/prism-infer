@@ -15,6 +15,30 @@
 
 /* ==================== Dynamic VRAM Reserve & Bounded Host-Pinned Budget (D4) ==================== */
 
+#ifndef PRISM_CG_IS_WSL2_DEFINED
+#define PRISM_CG_IS_WSL2_DEFINED 1
+static inline int cg_is_wsl2_runtime(void) {
+#ifdef _WIN32
+    return 0;
+#else
+    static int s_wsl2 = -1;
+#if defined(__GNUC__) || defined(__clang__)
+    int cached = __atomic_load_n(&s_wsl2, __ATOMIC_RELAXED);
+    if (cached < 0) {
+        cached = (access("/dev/dxg", F_OK) == 0) ? 1 : 0;
+        __atomic_store_n(&s_wsl2, cached, __ATOMIC_RELAXED);
+    }
+    return cached;
+#else
+    if (s_wsl2 < 0) {
+        s_wsl2 = (access("/dev/dxg", F_OK) == 0) ? 1 : 0;
+    }
+    return s_wsl2;
+#endif
+#endif
+}
+#endif
+
 static inline void cg_query_host_ram_bytes(uint64_t* out_total, uint64_t* out_free) {
     uint64_t total_b = 0ull;
     uint64_t free_b = 0ull;
@@ -27,17 +51,44 @@ static inline void cg_query_host_ram_bytes(uint64_t* out_total, uint64_t* out_fr
         free_b = (uint64_t)ms.ullAvailPhys;
     }
 #else
-    long pages = sysconf(_SC_PHYS_PAGES);
-    long page_size = sysconf(_SC_PAGE_SIZE);
-    if (pages > 0 && page_size > 0) {
-        total_b = (uint64_t)pages * (uint64_t)page_size;
-    }
-#ifdef _SC_AVPHYS_PAGES
-    long avail_pages = sysconf(_SC_AVPHYS_PAGES);
-    if (avail_pages > 0 && page_size > 0) {
-        free_b = (uint64_t)avail_pages * (uint64_t)page_size;
+#ifdef __linux__
+    FILE* fp = fopen("/proc/meminfo", "r");
+    if (fp) {
+        char line[256];
+        uint64_t mem_total_kb = 0ull;
+        uint64_t mem_avail_kb = 0ull;
+        uint64_t mem_free_kb = 0ull;
+        while (fgets(line, (int)sizeof(line), fp)) {
+            unsigned long long kb = 0ull;
+            if (sscanf(line, "MemTotal: %llu kB", &kb) == 1) {
+                mem_total_kb = (uint64_t)kb;
+            } else if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                mem_avail_kb = (uint64_t)kb;
+            } else if (sscanf(line, "MemFree: %llu kB", &kb) == 1) {
+                mem_free_kb = (uint64_t)kb;
+            }
+            if (mem_total_kb > 0ull && mem_avail_kb > 0ull) break;
+        }
+        fclose(fp);
+        if (mem_total_kb > 0ull) {
+            total_b = mem_total_kb * 1024ull;
+            free_b = (mem_avail_kb > 0ull ? mem_avail_kb : mem_free_kb) * 1024ull;
+        }
     }
 #endif
+    if (total_b == 0ull) {
+        long pages = sysconf(_SC_PHYS_PAGES);
+        long page_size = sysconf(_SC_PAGE_SIZE);
+        if (pages > 0 && page_size > 0) {
+            total_b = (uint64_t)pages * (uint64_t)page_size;
+        }
+#ifdef _SC_AVPHYS_PAGES
+        long avail_pages = sysconf(_SC_AVPHYS_PAGES);
+        if (avail_pages > 0 && page_size > 0) {
+            free_b = (uint64_t)avail_pages * (uint64_t)page_size;
+        }
+#endif
+    }
     if (free_b == 0ull && total_b > 0ull) {
         free_b = total_b / 2ull;
     }
@@ -59,18 +110,42 @@ static inline uint64_t cg_compute_default_pinned_budget_bytes(void) {
     return (half_free < minus_8g) ? half_free : minus_8g;
 }
 
+static inline int cg_has_pinned_budget_override_unlocked(void) {
+    if (g_moe_pinned_budget_has_override) return 1;
+    const char* env_pinned_mb = getenv("PRISM_PINNED_RAM_BUDGET_MB");
+    if (env_pinned_mb && env_pinned_mb[0] != '\0') {
+        char* endp = NULL;
+        (void)strtoull(env_pinned_mb, &endp, 10);
+        if (endp != env_pinned_mb) return 1;
+    }
+    return 0;
+}
+
 static inline uint64_t cg_effective_moe_pinned_budget_unlocked(void) {
-    if (g_moe_pinned_budget_has_override) {
+    uint64_t override_bytes = 0ull;
+    int has_override = g_moe_pinned_budget_has_override;
+    if (has_override) {
+        override_bytes = g_moe_pinned_budget_override_bytes;
+    } else {
+        const char* env_pinned_mb = getenv("PRISM_PINNED_RAM_BUDGET_MB");
+        if (env_pinned_mb && env_pinned_mb[0] != '\0') {
+            char* endp = NULL;
+            unsigned long long mb = strtoull(env_pinned_mb, &endp, 10);
+            if (endp != env_pinned_mb) {
+                has_override = 1;
+                override_bytes = (uint64_t)mb * 1024ull * 1024ull;
+            }
+        }
+    }
+    if (has_override) {
         uint64_t total_ram = 0ull;
         cg_query_host_ram_bytes(&total_ram, NULL);
         const uint64_t two_gib = 2ull * 1024ull * 1024ull * 1024ull;
         if (total_ram > two_gib) {
             uint64_t hard_ceil = total_ram - two_gib;
-            return (g_moe_pinned_budget_override_bytes < hard_ceil)
-                ? g_moe_pinned_budget_override_bytes
-                : hard_ceil;
+            return (override_bytes < hard_ceil) ? override_bytes : hard_ceil;
         }
-        return g_moe_pinned_budget_override_bytes;
+        return override_bytes;
     }
     return cg_compute_default_pinned_budget_bytes();
 }
@@ -102,35 +177,41 @@ extern "C" PRISM_HAL_EXPORT void prism_cuda_set_vram_reserve_bytes(uint64_t rese
     PRISM_MUTEX_UNLOCK(&g_cg_mutex);
 }
 
-static inline size_t cg_compute_dynamic_vram_reserve(
+static inline int cg_resolve_slot_spec(
+    const PrismMetalModelConfig* cfg,
+    const PrismMetalLayerDesc* ld,
+    uint32_t slot,
+    CgWeightSpec* out_spec
+);
+
+static inline void cg_estimate_kv_and_attn_vram(
     const PrismMetalModelConfig* cfg,
     const PrismMetalLayerDesc* all_layers,
     uint32_t layer_idx,
-    size_t total_vram
+    size_t* out_kv_budget,
+    size_t* out_attn_budget
 ) {
-    size_t base_reserve = total_vram / 8ull;
-    const size_t max_base_reserve = 1536ull * 1024ull * 1024ull;
-    if (base_reserve > max_base_reserve) {
-        base_reserve = max_base_reserve;
-    }
-    if (g_vram_reserve_override_bytes > 0ull) {
-        base_reserve = (size_t)g_vram_reserve_override_bytes;
-    }
     size_t kv_budget = 0u;
+    size_t attn_budget = 0u;
     if (cfg && all_layers) {
         uint32_t kv_slots = cg_resolve_kv_slots(cfg->kv_slot_count);
         size_t elem_bytes = cg_kv_elem_bytes(cfg->kv_cache_dtype);
         size_t sc_elem_bytes = (cfg->kv_cache_dtype == PRISM_KV_DTYPE_INT8) ? sizeof(__half) : 0u;
+        size_t h = (size_t)cfg->hidden_size;
+        uint32_t gs = cfg->group_size ? cfg->group_size : 64u;
         for (uint32_t k = layer_idx; k < cfg->num_layers; ++k) {
             const PrismMetalLayerDesc* lk = &all_layers[k];
             if (lk->layer_kind == PRISM_METAL_LAYER_FULL_ATTN && lk->kv_source_layer < 0) {
                 uint32_t kv_h = lk->num_kv_heads ? lk->num_kv_heads : cfg->num_kv_heads;
                 uint32_t hd = lk->head_dim ? lk->head_dim : cfg->head_dim;
-                uint32_t init_cap = (lk->sliding_window > 0u)
-                    ? (lk->sliding_window + 512u)
-                    : ((cfg->max_seq_len < 4096u) ? cfg->max_seq_len : 4096u);
-                if (lk->sliding_window > 0u && init_cap > cfg->max_seq_len) {
-                    init_cap = cfg->max_seq_len;
+                uint32_t max_init_cap = (kv_slots >= 8u) ? 512u : ((kv_slots >= 2u) ? 1024u : 4096u);
+                uint32_t init_cap = 0u;
+                if (lk->sliding_window > 0u) {
+                    /* SWA ring buffers never dynamically grow; never clamp below min(sliding_window, max_seq_len). */
+                    uint32_t sw_cap = lk->sliding_window + 512u;
+                    init_cap = (sw_cap > cfg->max_seq_len) ? cfg->max_seq_len : sw_cap;
+                } else {
+                    init_cap = (cfg->max_seq_len < max_init_cap) ? cfg->max_seq_len : max_init_cap;
                 }
                 if (init_cap == 0u) {
                     init_cap = 1u;
@@ -138,14 +219,93 @@ static inline size_t cg_compute_dynamic_vram_reserve(
                 size_t kv_dim = (size_t)kv_h * (size_t)hd;
                 size_t per_tok_bytes = 2u * kv_dim * elem_bytes + 2u * (size_t)kv_h * sc_elem_bytes;
                 kv_budget += (size_t)kv_slots * (size_t)init_cap * per_tok_bytes;
+            } else if (lk->layer_kind == PRISM_METAL_LAYER_LINEAR_GDN && k > layer_idx) {
+                /* Layer `layer_idx`'s own GDN state is already allocated before Dense MLP check. */
+                uint32_t conv_d = 2u * cfg->gdn_num_k_heads * cfg->gdn_k_head_dim
+                    + cfg->gdn_num_v_heads * cfg->gdn_v_head_dim;
+                uint32_t conv_sl = (cfg->gdn_conv_kernel > 1u) ? (cfg->gdn_conv_kernel - 1u) : 1u;
+                size_t per_slot_gdn = ((size_t)conv_d * (size_t)conv_sl
+                    + (size_t)cfg->gdn_num_v_heads * (size_t)cfg->gdn_k_head_dim * (size_t)cfg->gdn_v_head_dim)
+                    * sizeof(float);
+                kv_budget += (size_t)kv_slots * per_slot_gdn;
+            }
+            if (k > layer_idx) {
+                /* Reserve exact VRAM for remaining layers' attention/GDN weights so Dense/MoE offload
+                 * spills before VRAM is exhausted by later attention projections. */
+                if (lk->layer_kind == PRISM_METAL_LAYER_LINEAR_GDN) {
+                    uint32_t conv_d = 2u * cfg->gdn_num_k_heads * cfg->gdn_k_head_dim
+                        + cfg->gdn_num_v_heads * cfg->gdn_v_head_dim;
+                    uint32_t val_d = cfg->gdn_num_v_heads * cfg->gdn_v_head_dim;
+                    CgWeightSpec sp;
+                    if (cg_resolve_slot_spec(cfg, lk, CG_SLOT_GDN_QKV, &sp)) {
+                        attn_budget += cg_spec_weight_bytes_25(sp, conv_d, (uint32_t)h) + cg_spec_scale_bytes(sp, conv_d, (uint32_t)h, gs);
+                    }
+                    if (cg_resolve_slot_spec(cfg, lk, CG_SLOT_GDN_Z, &sp)) {
+                        attn_budget += cg_spec_weight_bytes_25(sp, val_d, (uint32_t)h) + cg_spec_scale_bytes(sp, val_d, (uint32_t)h, gs);
+                    }
+                    if (cg_resolve_slot_spec(cfg, lk, CG_SLOT_GDN_OUT, &sp)) {
+                        attn_budget += cg_spec_weight_bytes_25(sp, (uint32_t)h, val_d) + cg_spec_scale_bytes(sp, (uint32_t)h, val_d, gs);
+                    }
+                } else {
+                    uint32_t hd = lk->head_dim ? lk->head_dim : cfg->head_dim;
+                    uint32_t kv_h = lk->num_kv_heads ? lk->num_kv_heads : cfg->num_kv_heads;
+                    uint32_t q_d = cfg->num_q_heads * hd * (cfg->attn_output_gate ? 2u : 1u);
+                    uint32_t o_d = cfg->num_q_heads * hd;
+                    uint32_t kv_d = kv_h * hd;
+                    CgWeightSpec sp;
+                    if (cg_resolve_slot_spec(cfg, lk, CG_SLOT_Q, &sp)) {
+                        attn_budget += cg_spec_weight_bytes_25(sp, q_d, (uint32_t)h) + cg_spec_scale_bytes(sp, q_d, (uint32_t)h, gs);
+                    }
+                    if (lk->kv_source_layer < 0) {
+                        if (cg_resolve_slot_spec(cfg, lk, CG_SLOT_K, &sp)) {
+                            attn_budget += cg_spec_weight_bytes_25(sp, kv_d, (uint32_t)h) + cg_spec_scale_bytes(sp, kv_d, (uint32_t)h, gs);
+                        }
+                        if (cg_resolve_slot_spec(cfg, lk, CG_SLOT_V, &sp)) {
+                            attn_budget += cg_spec_weight_bytes_25(sp, kv_d, (uint32_t)h) + cg_spec_scale_bytes(sp, kv_d, (uint32_t)h, gs);
+                        }
+                    }
+                    if (cg_resolve_slot_spec(cfg, lk, CG_SLOT_O, &sp)) {
+                        attn_budget += cg_spec_weight_bytes_25(sp, (uint32_t)h, o_d) + cg_spec_scale_bytes(sp, (uint32_t)h, o_d, gs);
+                    }
+                }
             }
         }
     }
-    size_t runtime_scratch = 256ull * 1024ull * 1024ull;
-    if (total_vram > 0u && runtime_scratch > total_vram / 16ull) {
-        runtime_scratch = total_vram / 16ull;
+    if (out_kv_budget) *out_kv_budget = kv_budget;
+    if (out_attn_budget) *out_attn_budget = attn_budget;
+}
+
+static inline size_t cg_compute_dynamic_vram_reserve(
+    const PrismMetalModelConfig* cfg,
+    const PrismMetalLayerDesc* all_layers,
+    uint32_t layer_idx,
+    size_t total_vram,
+    int dense_offload_confirmed = 0
+) {
+    size_t base_reserve = total_vram / 12ull;
+    const size_t max_base_reserve = 768ull * 1024ull * 1024ull;
+    if (base_reserve > max_base_reserve) {
+        base_reserve = max_base_reserve;
     }
-    return base_reserve + kv_budget + runtime_scratch;
+    if (g_vram_reserve_override_bytes > 0ull) {
+        base_reserve = (size_t)g_vram_reserve_override_bytes;
+    }
+    size_t kv_budget = 0u;
+    size_t attn_budget = 0u;
+    cg_estimate_kv_and_attn_vram(cfg, all_layers, layer_idx, &kv_budget, &attn_budget);
+    size_t runtime_scratch = 384ull * 1024ull * 1024ull;
+    if (total_vram > 0u && runtime_scratch > total_vram / 12ull) {
+        runtime_scratch = total_vram / 12ull;
+    }
+    size_t non_kv_reserve = base_reserve + runtime_scratch;
+    uint32_t kv_slots = cfg ? cg_resolve_kv_slots(cfg->kv_slot_count) : 1u;
+    if (dense_offload_confirmed && kv_slots == 1u && g_vram_reserve_override_bytes == 0ull) {
+        const size_t tight_non_kv = 448ull * 1024ull * 1024ull;
+        if (tight_non_kv < non_kv_reserve) {
+            non_kv_reserve = tight_non_kv;
+        }
+    }
+    return non_kv_reserve + kv_budget + attn_budget;
 }
 
 /* ==================== 25-Type GGML Upload & IQ Table Constant Init ==================== */
@@ -167,6 +327,152 @@ static inline int cg_ensure_iq_tables_uploaded_unlocked(void) {
     if (dev >= 0 && dev < 64) {
         g_cg_iq_tables_uploaded_mask |= (1ull << (uint32_t)dev);
     }
+    return 1;
+}
+
+static void cg_fill_host_mapped_scales(CgWeightSpec spec, void* dst_mapped, const float* src, size_t elems);
+
+static inline int cg_upload_weight_and_scales_host_mapped(
+    CgWeightSpec spec,
+    uint32_t out_dim,
+    uint32_t in_dim,
+    uint32_t gs,
+    const uint8_t* src_w,
+    const float* src_s,
+    uint8_t** out_dev_w,
+    void** out_dev_s,
+    void** out_host_w,
+    void** out_host_s,
+    size_t* out_bytes
+) {
+    if (!out_dev_w || !out_dev_s || !out_host_w || !out_host_s || !src_w) return 0;
+    *out_dev_w = NULL;
+    *out_dev_s = NULL;
+    *out_host_w = NULL;
+    *out_host_s = NULL;
+    if (out_bytes) *out_bytes = 0u;
+    size_t w_bytes = cg_spec_weight_bytes_25(spec, out_dim, in_dim);
+    if (w_bytes == 0u) return 0;
+    size_t s_elems = cg_spec_has_scales(spec) ? cg_spec_scale_elems(spec, out_dim, in_dim, gs) : 0u;
+    size_t s_bytes = s_elems * cg_spec_scale_elem_size(spec);
+    if (s_bytes > 0u && !src_s) return 0;
+
+    void* p_w = NULL;
+    void* p_s = NULL;
+    uint8_t* d_w = NULL;
+    void* d_s = NULL;
+    cudaError_t ha_err = cudaHostAlloc(&p_w, w_bytes, cudaHostAllocMapped);
+    if (ha_err != cudaSuccess ||
+        (s_bytes > 0u && (ha_err = cudaHostAlloc(&p_s, s_bytes, cudaHostAllocMapped)) != cudaSuccess) ||
+        (ha_err = cudaHostGetDevicePointer((void**)&d_w, p_w, 0)) != cudaSuccess ||
+        (s_bytes > 0u && (ha_err = cudaHostGetDevicePointer(&d_s, p_s, 0)) != cudaSuccess)) {
+        fprintf(stderr, "[prism_hal_cuda] host_mapped alloc failed (w=%.1f MB, s=%.1f MB): %s\n",
+                (double)w_bytes / (1024.0 * 1024.0), (double)s_bytes / (1024.0 * 1024.0),
+                cudaGetErrorString(ha_err));
+        fflush(stderr);
+        if (p_w) cudaFreeHost(p_w);
+        if (p_s) cudaFreeHost(p_s);
+        (void)cudaGetLastError();
+        return 0;
+    }
+    memcpy(p_w, src_w, w_bytes);
+    if (s_bytes > 0u) {
+        cg_fill_host_mapped_scales(spec, p_s, src_s, s_elems);
+    }
+    *out_dev_w = d_w;
+    *out_dev_s = d_s;
+    *out_host_w = p_w;
+    *out_host_s = p_s;
+    if (out_bytes) *out_bytes = w_bytes + s_bytes;
+    return 1;
+}
+
+static inline int cg_upload_weight_and_scales_host_pinned(
+    CgWeightSpec spec,
+    uint32_t out_dim,
+    uint32_t in_dim,
+    uint32_t gs,
+    const uint8_t* src_w,
+    const float* src_s,
+    void** out_host_w,
+    void** out_host_s,
+    size_t* out_w_bytes,
+    size_t* out_s_bytes
+) {
+    if (!out_host_w || !out_host_s || !out_w_bytes || !out_s_bytes || !src_w) return 0;
+    *out_host_w = NULL;
+    *out_host_s = NULL;
+    *out_w_bytes = 0u;
+    *out_s_bytes = 0u;
+    size_t w_bytes = cg_spec_weight_bytes_25(spec, out_dim, in_dim);
+    if (w_bytes == 0u) return 0;
+    size_t s_elems = cg_spec_has_scales(spec) ? cg_spec_scale_elems(spec, out_dim, in_dim, gs) : 0u;
+    size_t s_bytes = s_elems * cg_spec_scale_elem_size(spec);
+    if (s_bytes > 0u && !src_s) return 0;
+
+    void* p_w = NULL;
+    void* p_s = NULL;
+    cudaError_t ha_err = cudaHostAlloc(&p_w, w_bytes, cudaHostAllocPortable);
+    if (ha_err != cudaSuccess ||
+        (s_bytes > 0u && (ha_err = cudaHostAlloc(&p_s, s_bytes, cudaHostAllocPortable)) != cudaSuccess)) {
+        fprintf(stderr, "[prism_hal_cuda] host_pinned alloc failed (w=%.1f MB, s=%.1f MB): %s\n",
+                (double)w_bytes / (1024.0 * 1024.0), (double)s_bytes / (1024.0 * 1024.0),
+                cudaGetErrorString(ha_err));
+        fflush(stderr);
+        if (p_w) cudaFreeHost(p_w);
+        if (p_s) cudaFreeHost(p_s);
+        (void)cudaGetLastError();
+        return 0;
+    }
+    memcpy(p_w, src_w, w_bytes);
+    if (s_bytes > 0u) {
+        cg_fill_host_mapped_scales(spec, p_s, src_s, s_elems);
+    }
+    *out_host_w = p_w;
+    *out_host_s = p_s;
+    *out_w_bytes = w_bytes;
+    *out_s_bytes = s_bytes;
+    return 1;
+}
+
+static inline int cg_upload_weight_and_scales_host_pageable(
+    CgWeightSpec spec,
+    uint32_t out_dim,
+    uint32_t in_dim,
+    uint32_t gs,
+    const uint8_t* src_w,
+    const float* src_s,
+    void** out_host_w,
+    void** out_host_s,
+    size_t* out_w_bytes,
+    size_t* out_s_bytes
+) {
+    if (!out_host_w || !out_host_s || !out_w_bytes || !out_s_bytes || !src_w) return 0;
+    *out_host_w = NULL;
+    *out_host_s = NULL;
+    *out_w_bytes = 0u;
+    *out_s_bytes = 0u;
+    size_t w_bytes = cg_spec_weight_bytes_25(spec, out_dim, in_dim);
+    if (w_bytes == 0u) return 0;
+    size_t s_elems = cg_spec_has_scales(spec) ? cg_spec_scale_elems(spec, out_dim, in_dim, gs) : 0u;
+    size_t s_bytes = s_elems * cg_spec_scale_elem_size(spec);
+    if (s_bytes > 0u && !src_s) return 0;
+
+    void* p_w = malloc(w_bytes);
+    void* p_s = (s_bytes > 0u) ? malloc(s_bytes) : NULL;
+    if (!p_w || (s_bytes > 0u && !p_s)) {
+        free(p_w);
+        free(p_s);
+        return 0;
+    }
+    memcpy(p_w, src_w, w_bytes);
+    if (s_bytes > 0u) {
+        cg_fill_host_mapped_scales(spec, p_s, src_s, s_elems);
+    }
+    *out_host_w = p_w;
+    *out_host_s = p_s;
+    *out_w_bytes = w_bytes;
+    *out_s_bytes = s_bytes;
     return 1;
 }
 
@@ -372,6 +678,10 @@ static int cg_upload_fused_qkv(
         return 0;
     }
     if (cg_spec_has_scales(spec)) {
+        if (!ld->q_s || !ld->k_s || !ld->v_s) {
+            cudaFree(lb->qkv_w); lb->qkv_w = NULL;
+            return 0;
+        }
         size_t g_h = (size_t)((h + gs - 1u) / gs);
         float* tmp_s = (float*)malloc((size_t)total_qkv * g_h * sizeof(float));
         if (!tmp_s) {
@@ -429,6 +739,10 @@ static int cg_upload_fused_gate_up(
         return 0;
     }
     if (cg_spec_has_scales(spec)) {
+        if (!ld->gate_s || !ld->up_s) {
+            cudaFree(lb->gate_up_w); lb->gate_up_w = NULL;
+            return 0;
+        }
         size_t g_h = (size_t)((h + gs - 1u) / gs);
         float* tmp_s = (float*)malloc((size_t)(2u * inter_dim) * g_h * sizeof(float));
         if (!tmp_s) {
@@ -447,6 +761,61 @@ static int cg_upload_fused_gate_up(
     lb->gate_up_fused = 1u;
     lb->gate_up_fused_spec = spec;
     lb->gate_up_fused_w4 = (spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128) ? 1u : 0u;
+    return 1;
+}
+
+static int cg_upload_fused_gdn_in(
+    CudaLayerState* lb,
+    const PrismMetalLayerDesc* ld,
+    CgWeightSpec spec,
+    uint32_t conv_dim,
+    uint32_t val_dim,
+    uint32_t nv,
+    uint32_t h,
+    uint32_t gs
+) {
+    size_t qb = cg_spec_weight_bytes(spec, conv_dim, h);
+    size_t zb = cg_spec_weight_bytes(spec, val_dim, h);
+    size_t ab = cg_spec_weight_bytes(spec, nv, h);
+    size_t bb = ab;
+    if (qb == 0u || zb == 0u || ab == 0u) return 0;
+    uint32_t total_out = conv_dim + val_dim + 2u * nv;
+    if (cudaMalloc((void**)&lb->gdn_in_w, qb + zb + ab + bb) != cudaSuccess) return 0;
+    if (cudaMemcpy(lb->gdn_in_w, ld->gdn_in_proj_qkv_w, qb, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(lb->gdn_in_w + qb, ld->gdn_in_proj_z_w, zb, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(lb->gdn_in_w + qb + zb, ld->gdn_in_proj_a_w, ab, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(lb->gdn_in_w + qb + zb + ab, ld->gdn_in_proj_b_w, bb, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(lb->gdn_in_w); lb->gdn_in_w = NULL;
+        return 0;
+    }
+    if (cg_spec_has_scales(spec)) {
+        if (!ld->gdn_in_proj_qkv_s || !ld->gdn_in_proj_z_s || !ld->gdn_in_proj_a_s || !ld->gdn_in_proj_b_s) {
+            cudaFree(lb->gdn_in_w); lb->gdn_in_w = NULL;
+            return 0;
+        }
+        size_t g_h = (size_t)((h + gs - 1u) / gs);
+        float* tmp_s = (float*)malloc((size_t)total_out * g_h * sizeof(float));
+        if (!tmp_s) {
+            cudaFree(lb->gdn_in_w); lb->gdn_in_w = NULL;
+            return 0;
+        }
+        size_t off = 0u;
+        memcpy(tmp_s + off, ld->gdn_in_proj_qkv_s, (size_t)conv_dim * g_h * sizeof(float));
+        off += (size_t)conv_dim * g_h;
+        memcpy(tmp_s + off, ld->gdn_in_proj_z_s, (size_t)val_dim * g_h * sizeof(float));
+        off += (size_t)val_dim * g_h;
+        memcpy(tmp_s + off, ld->gdn_in_proj_a_s, (size_t)nv * g_h * sizeof(float));
+        off += (size_t)nv * g_h;
+        memcpy(tmp_s + off, ld->gdn_in_proj_b_s, (size_t)nv * g_h * sizeof(float));
+        lb->gdn_in_s = cg_upload_scales_for_spec(spec, tmp_s, (size_t)total_out * g_h);
+        free(tmp_s);
+        if (!lb->gdn_in_s) {
+            cudaFree(lb->gdn_in_w); lb->gdn_in_w = NULL;
+            return 0;
+        }
+    }
+    lb->gdn_in_fused = 1u;
+    lb->gdn_in_fused_spec = spec;
     return 1;
 }
 
@@ -570,9 +939,21 @@ static int cg_upload_moe_layer(
         free_vram = 0u;
         total_vram = 0u;
     }
+    const char* env_force_host = getenv("PRISM_MOE_FORCE_HOST_OFFLOAD");
+    int force_host_offload = (env_force_host && env_force_host[0] == '1') ? 1 : 0;
+    const char* env_vram_mb = getenv("PRISM_VRAM_BUDGET_MB");
+    if (env_vram_mb && env_vram_mb[0] != '\0' && total_vram > free_vram) {
+        unsigned long long cap_mb = strtoull(env_vram_mb, NULL, 10);
+        if (cap_mb > 0ull) {
+            size_t cap_bytes = (size_t)cap_mb * 1024ull * 1024ull;
+            size_t used_vram = total_vram - free_vram;
+            size_t budget_rem = (cap_bytes > used_vram) ? (cap_bytes - used_vram) : 0u;
+            if (budget_rem < free_vram) free_vram = budget_rem;
+        }
+    }
     const size_t vram_reserve = cg_compute_dynamic_vram_reserve(cfg, all_layers, layer_idx, total_vram);
     const size_t total_layer_vram = gu_w_b + gu_s_b + dn_w_b + dn_s_b;
-    if (free_vram > total_layer_vram + vram_reserve) {
+    if (!force_host_offload && free_vram > total_layer_vram + vram_reserve) {
         lb->moe_on_host = 0u;
         lb->moe_host_is_pinned = 0u;
         lb->moe_host_pinned_bytes = 0u;
@@ -676,6 +1057,19 @@ static int cg_upload_moe_layer(
     (*moe_host_layers)++;
     if (moe_pageable_layers) (*moe_pageable_layers)++;
     return 1;
+}
+
+/* Model-agnostic reverse topology scan: records each layer's next external-tiered MoE layer index (or UINT32_MAX). */
+static inline void cg_populate_next_ext_moe_layer_indices(CudaGraphModel* m) {
+    if (!m || !m->layers || m->cfg.num_layers == 0u) return;
+    uint32_t next_idx = UINT32_MAX;
+    for (uint32_t i = m->cfg.num_layers; i > 0u; --i) {
+        uint32_t l = i - 1u;
+        m->layers[l].next_ext_moe_layer_idx = next_idx;
+        if (m->layers[l].moe_external_tiered != 0u) {
+            next_idx = l;
+        }
+    }
 }
 
 #endif /* PRISM_HAL_CUDA_GRAPH_UPLOAD_CUH */

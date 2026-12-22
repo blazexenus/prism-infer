@@ -14,7 +14,8 @@ pub const DEFAULT_GDN_ANCHOR_INTERVAL: usize = 2048;
 
 pub mod paged;
 pub use self::paged::{
-    BlockTable, GranulePagedKvAllocator, PagedKvLayout, PagedKvStats, ZERO_PADDING_BLOCK_ID,
+    BlockTable, CowPrefixStats, GranulePagedKvAllocator, PagedKvLayout, PagedKvStats,
+    ZERO_PADDING_BLOCK_ID, compute_prefix_block_hashes,
 };
 mod snapshot;
 pub use self::snapshot::{kv_snapshot_allows_prefix_slice, slice_kv_snapshot_prefix};

@@ -1,31 +1,38 @@
-//! `prism bench` latency (TTFT / TPOT), QPS, and Wave P0 schema benchmark subcommand.
+//! `prism bench` latency (TTFT / TPOT), QPS, Anthropic `/v1/messages`, L3 decode-floor, and Wave P0 schema benchmark subcommand.
 
+#[path = "bench_metrics.rs"]
+mod bench_metrics;
 #[path = "bench_modes.rs"]
 mod bench_modes;
-#[path = "bench_retrieval.rs"]
-mod bench_retrieval;
 #[path = "bench_report.rs"]
 mod bench_report;
+#[path = "bench_retrieval.rs"]
+mod bench_retrieval;
 #[cfg(test)]
 #[path = "bench_tests.rs"]
 mod tests;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, ValueEnum};
 use prism_engine::facade::InProcessEngine;
+use prism_hal::HalDevice;
 use prism_protocol::{AccelBackend, KvCacheDtype, ModelTaskKind, QuantizationMode};
 use serde::Serialize;
 
 use crate::app::config::{parse_backend, parse_quantization};
 
 use self::bench_modes::{BenchExecConfig, BenchHttpClient, run_http_modes, run_in_process_modes};
-use self::bench_retrieval::{run_http_retrieval, run_in_process_retrieval};
-use self::bench_report::{render_bench_csv, render_bench_table};
+use self::bench_report::{
+    DecodeFloorReportDto, format_bench_table, format_decode_floor_table, render_bench_csv,
+    render_decode_floor_csv,
+};
 pub(super) use self::bench_report::{BenchSummaryMeta, summarize_bench};
-use super::format::print_json;
+use self::bench_retrieval::{run_http_retrieval, run_in_process_retrieval};
+use super::format::MonoStyle;
 use super::{CliContext, CliError, KvCacheDtypeArg, LocalModelTarget, ResolvedTarget};
 
 const DEFAULT_PROMPT_WORDS: usize = 64;
@@ -42,6 +49,7 @@ const DEFAULT_CONTEXT_LENS: [usize; 3] = [512, 2048, 8192];
 pub enum BenchTask {
     #[default]
     Chat,
+    Messages,
     Embedding,
     Rerank,
 }
@@ -51,15 +59,21 @@ impl BenchTask {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Chat => "chat",
+            Self::Messages => "messages",
             Self::Embedding => "embedding",
             Self::Rerank => "rerank",
         }
     }
 
     #[must_use]
+    pub const fn is_generative(self) -> bool {
+        matches!(self, Self::Chat | Self::Messages)
+    }
+
+    #[must_use]
     pub const fn to_model_task_kind(self) -> ModelTaskKind {
         match self {
-            Self::Chat => ModelTaskKind::Chat,
+            Self::Chat | Self::Messages => ModelTaskKind::Chat,
             Self::Embedding => ModelTaskKind::Embedding,
             Self::Rerank => ModelTaskKind::Rerank,
         }
@@ -74,6 +88,7 @@ pub enum BenchMode {
     MultiTurn,
     LongContext,
     Concurrent,
+    DecodeFloor,
 }
 
 impl BenchMode {
@@ -84,6 +99,7 @@ impl BenchMode {
             Self::MultiTurn => "multi-turn",
             Self::LongContext => "long-context",
             Self::Concurrent => "concurrent",
+            Self::DecodeFloor => "decode-floor",
         }
     }
 }
@@ -98,20 +114,26 @@ pub enum BenchOutputFormat {
 
 #[derive(Debug, Clone, Args)]
 pub struct BenchArgs {
-    /// Model ID on daemon or local `.gguf` / `.prism` / Safetensors path.
-    pub target: String,
-    /// Benchmark endpoint task (`chat`, `embedding`, `rerank`).
+    /// Model ID on daemon or local `.gguf` / `.prism` / Safetensors path (optional for `--mode decode-floor`).
+    pub target: Option<String>,
+    /// Benchmark endpoint task (`chat`, `messages`, `embedding`, `rerank`).
     #[arg(long, value_enum, default_value_t = BenchTask::Chat)]
     pub task: BenchTask,
-    /// Benchmark workload mode (`single`, `multi-turn`, `long-context`, `concurrent`).
+    /// Benchmark workload mode (`single`, `multi-turn`, `long-context`, `concurrent`, `decode-floor`).
     #[arg(long, value_enum, default_value_t = BenchMode::Single)]
     pub mode: BenchMode,
     /// Output format (`table`, `json`, `csv`; overridden by global `--json`).
     #[arg(long, value_enum, default_value_t = BenchOutputFormat::Table)]
     pub format: BenchOutputFormat,
+    /// Write rendered output to a file path while preserving stdout output.
+    #[arg(long, alias = "out", value_name = "PATH")]
+    pub output: Option<PathBuf>,
     /// Explicit benchmark prompt/query (overrides `--prompt-len`).
     #[arg(long)]
     pub prompt: Option<String>,
+    /// Optional predicted output text for OpenAI Predicted Outputs (`prediction: { type: "content", content: TEXT }`).
+    #[arg(long, value_name = "TEXT")]
+    pub prediction: Option<String>,
     /// Approximate synthetic prompt word count when `--prompt` is omitted.
     #[arg(long, default_value_t = DEFAULT_PROMPT_WORDS)]
     pub prompt_len: usize,
@@ -130,13 +152,13 @@ pub struct BenchArgs {
     /// KV cache storage dtype for local in-process benchmarks (`fp16`, `fp8`, `int8`).
     #[arg(long, value_enum, default_value_t = KvCacheDtypeArg::Fp16)]
     pub kv_cache_dtype: KvCacheDtypeArg,
-    /// Maximum tokens to generate per measured run (`--task chat`).
+    /// Maximum tokens to generate per measured run (`--task chat` or `--task messages`).
     #[arg(long, default_value_t = DEFAULT_BENCH_MAX_TOKENS)]
     pub max_tokens: usize,
     /// Candidate document count per request for `--task rerank`.
     #[arg(long, default_value_t = DEFAULT_RERANK_DOCS)]
     pub rerank_docs: usize,
-    /// Fraction `[0.0..=1.0]` of streaming chat runs to cancel mid-stream to validate cancellation robustness.
+    /// Fraction `[0.0..=1.0]` of streaming chat/messages runs to cancel mid-stream to validate cancellation robustness.
     #[arg(long, default_value_t = 0.0)]
     pub mix_cancel_rate: f64,
     /// Unmeasured warmup iterations before recording metrics.
@@ -145,7 +167,7 @@ pub struct BenchArgs {
     /// Number of measured iterations (for `single` and `concurrent` modes).
     #[arg(long, default_value_t = DEFAULT_BENCH_RUNS)]
     pub runs: usize,
-    /// Hardware acceleration backend for local in-process benchmarks.
+    /// Hardware acceleration backend for local in-process or `--mode decode-floor` benchmarks.
     #[arg(long, default_value = "auto")]
     pub backend: String,
     /// Quantization mode for local in-process benchmarks.
@@ -197,10 +219,92 @@ pub(super) struct BenchReport {
     pub(super) cancelled_count: u64,
     pub(super) peak_vram_bytes: Option<u64>,
     pub(super) peak_rss_bytes: Option<u64>,
+    pub(super) peak_open_fds: Option<u64>,
+    pub(super) physical_disk_read_bytes: Option<u64>,
+    pub(super) host_os: &'static str,
+    pub(super) host_arch: &'static str,
     pub(super) samples: Vec<BenchRunSample>,
 }
 
+fn write_bench_output(path: &Path, content: &str) -> Result<(), CliError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            CliError::runtime(format!(
+                "failed to create output directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    std::fs::write(path, content).map_err(|e| {
+        CliError::runtime(format!(
+            "failed to write benchmark output to {}: {e}",
+            path.display()
+        ))
+    })
+}
+
+fn emit_formatted_output(
+    output_path: Option<&Path>,
+    stdout_text: &str,
+    file_text: &str,
+) -> Result<(), CliError> {
+    if let Some(path) = output_path {
+        write_bench_output(path, file_text)?;
+    }
+    print!("{stdout_text}");
+    Ok(())
+}
+
+async fn execute_decode_floor_bench(
+    ctx: &CliContext,
+    args: &BenchArgs,
+    output_format: BenchOutputFormat,
+) -> Result<(), CliError> {
+    let accel = parse_backend(&args.backend)?;
+    let effective_hal = ctx.effective_hal_dir(accel);
+    let report = tokio::task::spawn_blocking(move || -> Result<DecodeFloorReportDto, CliError> {
+        let device = HalDevice::initialize(accel, effective_hal.as_deref())?;
+        let ledger = device.measure_tier_a_decode_floor_ledger()?;
+        Ok(DecodeFloorReportDto::from(ledger))
+    })
+    .await
+    .map_err(|e| CliError::runtime(format!("decode-floor worker join error: {e}")))??;
+
+    match output_format {
+        BenchOutputFormat::Json => {
+            let rendered = format!("{}\n", serde_json::to_string_pretty(&report)?);
+            emit_formatted_output(args.output.as_deref(), &rendered, &rendered)
+        }
+        BenchOutputFormat::Csv => {
+            let rendered = render_decode_floor_csv(&report);
+            emit_formatted_output(args.output.as_deref(), &rendered, &rendered)
+        }
+        BenchOutputFormat::Table => {
+            let stdout_text = format_decode_floor_table(ctx.style(), &report);
+            let file_text = format_decode_floor_table(MonoStyle::new(false), &report);
+            emit_formatted_output(args.output.as_deref(), &stdout_text, &file_text)
+        }
+    }
+}
+
 pub async fn execute_bench(ctx: &CliContext, args: BenchArgs) -> Result<(), CliError> {
+    let output_format = if ctx.json {
+        BenchOutputFormat::Json
+    } else {
+        args.format
+    };
+
+    if args.mode == BenchMode::DecodeFloor {
+        return execute_decode_floor_bench(ctx, &args, output_format).await;
+    }
+
+    let target = args
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CliError::usage("TARGET is required unless --mode decode-floor is set"))?;
+
     if args.runs == 0
         || args.max_tokens == 0
         || args.turns == 0
@@ -216,9 +320,9 @@ pub async fn execute_bench(ctx: &CliContext, args: BenchArgs) -> Result<(), CliE
             "--mix-cancel-rate must be a finite number between 0.0 and 1.0",
         ));
     }
-    if args.task != BenchTask::Chat && args.mode == BenchMode::MultiTurn {
+    if !args.task.is_generative() && args.mode == BenchMode::MultiTurn {
         return Err(CliError::usage(
-            "--mode multi-turn is only supported for --task chat",
+            "--mode multi-turn is only supported for --task chat or --task messages",
         ));
     }
 
@@ -236,6 +340,7 @@ pub async fn execute_bench(ctx: &CliContext, args: BenchArgs) -> Result<(), CliE
         Some(p) => p.clone(),
         None => build_synthetic_prompt(args.prompt_len.max(1)),
     };
+    let prediction = args.prediction.clone().filter(|s| !s.is_empty());
     let session_nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -254,6 +359,7 @@ pub async fn execute_bench(ctx: &CliContext, args: BenchArgs) -> Result<(), CliE
         rerank_docs: args.rerank_docs,
         reuse_prefix: args.reuse_prefix,
         mix_cancel_rate: args.mix_cancel_rate,
+        prediction,
         session_id: format!("{}-{session_nanos}", std::process::id()),
     };
 
@@ -265,7 +371,7 @@ pub async fn execute_bench(ctx: &CliContext, args: BenchArgs) -> Result<(), CliE
         }
     });
 
-    let report_res = match ctx.resolve_target(&args.target) {
+    let report_res = match ctx.resolve_target(target) {
         ResolvedTarget::InProcess(local) => {
             let accel = parse_backend(&args.backend)?;
             let quant = parse_quantization(&args.quantization)?;
@@ -281,7 +387,9 @@ pub async fn execute_bench(ctx: &CliContext, args: BenchArgs) -> Result<(), CliE
             )?;
             let c_flag = Arc::clone(&cancel);
             tokio::task::spawn_blocking(move || match exec_cfg.task {
-                BenchTask::Chat => run_in_process_modes(&engine, &model_id, &exec_cfg, &c_flag),
+                BenchTask::Chat | BenchTask::Messages => {
+                    run_in_process_modes(&engine, &model_id, &exec_cfg, &c_flag)
+                }
                 BenchTask::Embedding | BenchTask::Rerank => {
                     run_in_process_retrieval(&engine, &model_id, &exec_cfg, &c_flag)
                 }
@@ -290,7 +398,7 @@ pub async fn execute_bench(ctx: &CliContext, args: BenchArgs) -> Result<(), CliE
             .map_err(|e| CliError::runtime(format!("bench worker join error: {e}")))?
         }
         ResolvedTarget::Http { model_id, .. } => match exec_cfg.task {
-            BenchTask::Chat => {
+            BenchTask::Chat | BenchTask::Messages => {
                 let client =
                     BenchHttpClient::new(ctx.host.clone(), ctx.api_key.clone(), ctx.timeout_secs)?;
                 run_http_modes(client, &model_id, &exec_cfg, &cancel).await
@@ -304,24 +412,22 @@ pub async fn execute_bench(ctx: &CliContext, args: BenchArgs) -> Result<(), CliE
     sig_task.abort();
 
     let report = report_res?;
-    let output_format = if ctx.json {
-        BenchOutputFormat::Json
-    } else {
-        args.format
-    };
     match output_format {
-        BenchOutputFormat::Json => return print_json(&report),
-        BenchOutputFormat::Csv => {
-            print!("{}", render_bench_csv(&report));
-            return Ok(());
+        BenchOutputFormat::Json => {
+            let rendered = format!("{}\n", serde_json::to_string_pretty(&report)?);
+            emit_formatted_output(args.output.as_deref(), &rendered, &rendered)
         }
-        BenchOutputFormat::Table => {}
+        BenchOutputFormat::Csv => {
+            let rendered = render_bench_csv(&report);
+            emit_formatted_output(args.output.as_deref(), &rendered, &rendered)
+        }
+        BenchOutputFormat::Table => {
+            let stdout_text = format_bench_table(ctx.style(), &report);
+            let file_text = format_bench_table(MonoStyle::new(false), &report);
+            emit_formatted_output(args.output.as_deref(), &stdout_text, &file_text)
+        }
     }
-
-    render_bench_table(ctx, &report);
-    Ok(())
 }
-
 
 fn init_in_process_for_bench(
     ctx: &CliContext,
@@ -396,10 +502,16 @@ fn build_sample(
     }
 }
 
-
 fn build_synthetic_prompt(words: usize) -> String {
     const SEED_WORDS: &[&str] = &[
-        "summarize", "local", "inference", "latency", "memory", "bandwidth", "kernel", "dispatch",
+        "summarize",
+        "local",
+        "inference",
+        "latency",
+        "memory",
+        "bandwidth",
+        "kernel",
+        "dispatch",
     ];
     let mut out = String::with_capacity(words * 8);
     for i in 0..words {
@@ -436,4 +548,3 @@ fn build_multiturn_followup(turn_idx: usize, prompt_len: usize) -> String {
         build_synthetic_prompt(followup_words)
     )
 }
-

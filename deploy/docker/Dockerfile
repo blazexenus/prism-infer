@@ -82,11 +82,13 @@ RUN mkdir -p /out \
          PTX_ARCH="${LAST_ARCH%a}"; \
          GENCODE_FLAGS="${GENCODE_FLAGS} -gencode arch=compute_${PTX_ARCH},code=compute_${PTX_ARCH}"; \
        fi \
-    && nvcc -O3 -shared --cudart static -Xcompiler -fPIC \
+    && nvcc -std=c++17 -O3 -shared --cudart static \
+         -Xcompiler -fPIC \
+         -Xcompiler "-include crates/hal/csrc/cuda/cuda_glibc_compat.h" \
          -Icrates/hal/csrc -Icrates/hal/csrc/cuda \
          ${GENCODE_FLAGS} \
          crates/hal/csrc/prism_hal_cuda_plugin.cu \
-         -ldl -o "/out/${CUDA_PLUGIN_NAME}"
+         -ldl -lpthread -o "/out/${CUDA_PLUGIN_NAME}"
 
 # -----------------------------------------------------------------------------
 # Runtime Target A: CPU

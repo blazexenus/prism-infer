@@ -297,14 +297,49 @@ __device__ __forceinline__ void cg_gemm_ggml_batch_tiled_device(
 
             if (row_active) {
                 if (abi_kind == CG_GGML_F16 || abi_kind == CG_GGML_BF16 || abi_kind == CG_GGML_F32) {
-                    for (uint32_t i = lane; i < tile_len; i += 32u) {
-                        size_t k = (size_t)k_base + i;
-                        float w = cg_ggml_f32_le(rb + k * 4u);
-                        if (abi_kind == CG_GGML_F16) w = cg_ggml_f16_le(rb + k * 2u);
-                        else if (abi_kind == CG_GGML_BF16) w = cg_ggml_bf16_le(rb + k * 2u);
-                        #pragma unroll
-                        for (uint32_t t = 0u; t < 8u; ++t) {
-                            if (t < nb) acc[t] = fmaf(w, smem.xf[t][i], acc[t]);
+                    if (abi_kind == CG_GGML_F16 && (tile_len & 3u) == 0u && (((uintptr_t)(rb + (size_t)k_base * 2u)) & 7u) == 0u) {
+                        const uint2* w4 = reinterpret_cast<const uint2*>(rb + (size_t)k_base * 2u);
+                        uint32_t n4 = tile_len >> 2;
+                        for (uint32_t i4 = lane; i4 < n4; i4 += 32u) {
+                            uint2 q = __ldg(&w4[i4]);
+                            __half2 h2[2];
+                            memcpy(h2, &q, sizeof(h2));
+                            float2 a = __half22float2(h2[0]);
+                            float2 b2 = __half22float2(h2[1]);
+                            uint32_t idx0 = i4 << 2;
+                            #pragma unroll
+                            for (uint32_t t = 0u; t < 8u; ++t) {
+                                if (t < nb) {
+                                    float4 xv = *reinterpret_cast<const float4*>(&smem.xf[t][idx0]);
+                                    acc[t] += a.x * xv.x + a.y * xv.y + b2.x * xv.z + b2.y * xv.w;
+                                }
+                            }
+                        }
+                    } else if (abi_kind == CG_GGML_F32 && (tile_len & 3u) == 0u && (((uintptr_t)(rb + (size_t)k_base * 4u)) & 15u) == 0u) {
+                        const float4* w4 = reinterpret_cast<const float4*>(rb + (size_t)k_base * 4u);
+                        uint32_t n4 = tile_len >> 2;
+                        for (uint32_t i4 = lane; i4 < n4; i4 += 32u) {
+                            float4 wv = __ldg(&w4[i4]);
+                            uint32_t idx0 = i4 << 2;
+                            #pragma unroll
+                            for (uint32_t t = 0u; t < 8u; ++t) {
+                                if (t < nb) {
+                                    float4 xv = *reinterpret_cast<const float4*>(&smem.xf[t][idx0]);
+                                    acc[t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+                                }
+                            }
+                        }
+                    } else {
+                        for (uint32_t i = lane; i < tile_len; i += 32u) {
+                            size_t k = (size_t)k_base + i;
+                            float w;
+                            if (abi_kind == CG_GGML_F16) w = cg_ggml_f16_le(rb + k * 2u);
+                            else if (abi_kind == CG_GGML_BF16) w = cg_ggml_bf16_le(rb + k * 2u);
+                            else w = cg_ggml_f32_le(rb + k * 4u);
+                            #pragma unroll
+                            for (uint32_t t = 0u; t < 8u; ++t) {
+                                if (t < nb) acc[t] = fmaf(w, smem.xf[t][i], acc[t]);
+                            }
                         }
                     }
                 } else {

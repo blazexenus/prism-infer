@@ -3156,7 +3156,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 
 [[package]]
 name = "prism-desktop"
-version = "0.1.0-alpha2"
+version = "0.1.0"
 dependencies = [
  "axum",
  "dirs",
@@ -3183,7 +3183,7 @@ dependencies = [
 
 [[package]]
 name = "prism-engine"
-version = "0.1.0-alpha2"
+version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytemuck",
@@ -3211,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "prism-hal"
-version = "0.1.0-alpha2"
+version = "0.1.0"
 dependencies = [
  "cc",
  "libc",
@@ -3224,7 +3224,7 @@ dependencies = [
 
 [[package]]
 name = "prism-protocol"
-version = "0.1.0-alpha2"
+version = "0.1.0"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -3234,7 +3234,7 @@ dependencies = [
 
 [[package]]
 name = "prism-server"
-version = "0.1.0-alpha2"
+version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.23.1",

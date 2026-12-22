@@ -70,6 +70,7 @@ pub struct AppState {
     pub max_file_upload_bytes: usize,
     pub default_salt_policy: DefaultSaltPolicy,
     pub local_hardware_probe: Arc<prism_hal::LocalHardwareProbeReport>,
+    pub(crate) embed_batcher: chat::embed_batcher::EmbedMicroBatcher,
 }
 
 impl AppState {
@@ -166,6 +167,7 @@ impl AppState {
             max_file_upload_bytes: server_defaults.max_file_upload_bytes,
             default_salt_policy: DefaultSaltPolicy::LoopbackShared,
             local_hardware_probe: Arc::new(prism_hal::probe_local_hardware_availability(None)),
+            embed_batcher: chat::embed_batcher::EmbedMicroBatcher::new(),
         }
     }
 

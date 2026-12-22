@@ -259,6 +259,9 @@ fn default_test_ctx(explicit_host: bool, host: Option<&str>) -> CliContext {
         hal_plugin_dir: None,
         exe_dir: None,
         env_hal_dir: None,
+        env_vram_budget_mb: None,
+        env_pinned_ram_budget_mb: None,
+        env_allow_degraded_offload: false,
         hf_token: None,
         modelscope_token: None,
     }
@@ -1240,6 +1243,7 @@ async fn cli_sse_cross_chunk_chinese_utf8_real_http_stream() -> TestResult {
                 repetition_penalty: None,
                 seed: None,
                 enable_thinking: None,
+                prediction: None,
                 stream_options: Some(ClientStreamOptions {
                     include_usage: true,
                 }),

@@ -24,13 +24,14 @@ __device__ __forceinline__ float cg_fa2_load_kv_elem(
     return (float)__ldg(&cache[elem_off + d]);
 }
 
-template <bool HAS_SINKS>
+template <bool HAS_SINKS, bool RERANK_MODE>
 __device__ __forceinline__ void cg_gqa_prefill_attn_tiled_fa2_impl(
     const float* __restrict__ Q,
     const int8_t* __restrict__ K_cache,
     const int8_t* __restrict__ V_cache,
     const __half* __restrict__ K_scale,
     const __half* __restrict__ V_scale,
+    const uint32_t* __restrict__ doc_starts,
     const float* __restrict__ attn_sinks,
     float* __restrict__ Out,
     uint32_t q_heads,
@@ -38,6 +39,7 @@ __device__ __forceinline__ void cg_gqa_prefill_attn_tiled_fa2_impl(
     uint32_t head_dim,
     uint32_t start_pos,
     uint32_t batch_size,
+    uint32_t prefix_len,
     uint32_t sliding_window,
     uint32_t q_stride,
     float scale,
@@ -50,7 +52,8 @@ __device__ __forceinline__ void cg_gqa_prefill_attn_tiled_fa2_impl(
     __half* s_kv_f16,
     float* s_s_f32,
     float* s_ks,
-    float* s_vs
+    float* s_vs,
+    uint32_t* s_doc_starts
 ) {
     uint32_t head = blockIdx.x;
     if (head >= q_heads || q_tile_b_base >= batch_size || head_dim == 0u || head_dim > CG_FA2_MAX_HD) return;
@@ -93,13 +96,38 @@ __device__ __forceinline__ void cg_gqa_prefill_attn_tiled_fa2_impl(
         for (uint32_t e = 0u; e < 8u; ++e) o_reg[r_loc][e] = 0.0f;
     }
 
-    uint32_t tile_kv_end = start_pos + b_end;
-    uint32_t first_q_end = start_pos + q_tile_b_base + 1u;
-    uint32_t tile_kv_start = (sliding_window > 0u && first_q_end > sliding_window)
-        ? (first_q_end - sliding_window) : 0u;
+    if (RERANK_MODE) {
+        if (tid < q_rows) {
+            s_doc_starts[tid] = __ldg(&doc_starts[q_tile_b_base + tid]);
+        }
+    }
     __syncthreads();
 
+    uint32_t tile_kv_end = start_pos + b_end;
+    uint32_t first_q_end = start_pos + q_tile_b_base + 1u;
+    uint32_t min_doc_start = tile_kv_end;
+    uint32_t tile_kv_start = 0u;
+    if (RERANK_MODE) {
+        for (uint32_t r = 0u; r < q_rows; ++r) {
+            uint32_t ds = s_doc_starts[r];
+            if (ds < min_doc_start) min_doc_start = ds;
+        }
+        if (prefix_len == 0u) {
+            tile_kv_start = min_doc_start;
+            if (sliding_window > 0u && first_q_end > sliding_window) {
+                uint32_t win_start = first_q_end - sliding_window;
+                if (win_start > tile_kv_start) tile_kv_start = win_start;
+            }
+        }
+    } else {
+        tile_kv_start = (sliding_window > 0u && first_q_end > sliding_window)
+            ? (first_q_end - sliding_window) : 0u;
+    }
+
     for (uint32_t k0 = tile_kv_start; k0 < tile_kv_end; k0 += CG_FA2_BN) {
+        if (RERANK_MODE && k0 >= prefix_len && (k0 + CG_FA2_BN) <= min_doc_start) {
+            continue;
+        }
         uint32_t k_len = tile_kv_end - k0;
         if (k_len > CG_FA2_BN) k_len = CG_FA2_BN;
 
@@ -168,8 +196,21 @@ __device__ __forceinline__ void cg_gqa_prefill_attn_tiled_fa2_impl(
             if (row >= q_rows) continue;
             uint32_t q_slot = start_pos + q_tile_b_base + row;
             uint32_t t = k0 + lane;
-            bool valid_col = (lane < k_len) && (t <= q_slot) &&
-                (sliding_window == 0u || q_slot < sliding_window || t >= q_slot + 1u - sliding_window);
+            bool valid_col = false;
+            if (lane < k_len && t <= q_slot) {
+                if (!RERANK_MODE) {
+                    valid_col = (sliding_window == 0u || q_slot < sliding_window || t >= q_slot + 1u - sliding_window);
+                } else {
+                    uint32_t my_ds = s_doc_starts[row];
+                    bool in_doc = (t < prefix_len) || (t >= my_ds);
+                    if (in_doc && sliding_window > 0u) {
+                        uint32_t log_q = prefix_len + (q_slot - my_ds);
+                        uint32_t log_k = (t < prefix_len) ? t : (prefix_len + (t - my_ds));
+                        in_doc = (log_q < log_k + sliding_window);
+                    }
+                    valid_col = in_doc;
+                }
+            }
             float score = -1e38f;
             if (valid_col) {
                 score = s_s_f32[row * CG_FA2_BN + lane] * s_ks[lane] * scale;
@@ -282,17 +323,17 @@ __global__ void ck_gqa_prefill_attn_tiled_fa2(
     __shared__ float s_vs[CG_FA2_BN];
     uint32_t b_base = blockIdx.y * CG_FA2_BM;
     if (attn_sinks != NULL) {
-        cg_gqa_prefill_attn_tiled_fa2_impl<true>(
-            Q, K_cache, V_cache, K_scale, V_scale, attn_sinks, Out,
-            q_heads, kv_heads, head_dim, start_pos, batch_size, sliding_window,
+        cg_gqa_prefill_attn_tiled_fa2_impl<true, false>(
+            Q, K_cache, V_cache, K_scale, V_scale, NULL, attn_sinks, Out,
+            q_heads, kv_heads, head_dim, start_pos, batch_size, 0u, sliding_window,
             q_stride, scale, softcap, kv_cap, kv_dtype, kv_slot, b_base,
-            s_q_f16, s_kv_f16, s_s_f32, s_ks, s_vs);
+            s_q_f16, s_kv_f16, s_s_f32, s_ks, s_vs, NULL);
     } else {
-        cg_gqa_prefill_attn_tiled_fa2_impl<false>(
-            Q, K_cache, V_cache, K_scale, V_scale, NULL, Out,
-            q_heads, kv_heads, head_dim, start_pos, batch_size, sliding_window,
+        cg_gqa_prefill_attn_tiled_fa2_impl<false, false>(
+            Q, K_cache, V_cache, K_scale, V_scale, NULL, NULL, Out,
+            q_heads, kv_heads, head_dim, start_pos, batch_size, 0u, sliding_window,
             q_stride, scale, softcap, kv_cap, kv_dtype, kv_slot, b_base,
-            s_q_f16, s_kv_f16, s_s_f32, s_ks, s_vs);
+            s_q_f16, s_kv_f16, s_s_f32, s_ks, s_vs, NULL);
     }
 }
 

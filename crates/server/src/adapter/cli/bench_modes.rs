@@ -16,13 +16,14 @@ use prism_engine::runtime::tokenizer::{ChatMessageInput, StructuredChatMessage};
 use prism_protocol::EngineSubmitEnvelope;
 
 
+use crate::app::proc_metrics::{sample_self_open_fds, sample_self_rss_bytes};
+
 use super::super::CliError;
-use super::super::client::PrismHttpClient;
+use super::bench_metrics::{max_opt, sample_in_process_disk_read_bytes};
 use super::{
     BenchMode, BenchReport, BenchRunSample, BenchSummaryMeta, BenchTask, build_context_prompt,
     build_multiturn_followup, build_sample, summarize_bench,
 };
-use super::super::format::sample_process_rss_bytes;
 
 pub(super) const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 15;
 const STREAM_POLL_INTERVAL_MS: u64 = 20;
@@ -42,6 +43,7 @@ pub(super) struct BenchExecConfig {
     pub(super) rerank_docs: usize,
     pub(super) reuse_prefix: bool,
     pub(super) mix_cancel_rate: f64,
+    pub(super) prediction: Option<String>,
     pub(super) session_id: String,
 }
 
@@ -62,13 +64,7 @@ pub(super) struct StreamTurnOpts<'a> {
     pub(super) cache_salt: &'a str,
     pub(super) no_disk_cache: bool,
     pub(super) cancel_mid_stream: bool,
-}
-
-pub(super) async fn sample_http_vram_bytes(client: &PrismHttpClient) -> Option<u64> {
-    let Ok((_code, dto)) = client.healthz_devices().await else {
-        return None;
-    };
-    (!dto.devices.is_empty()).then(|| dto.devices.iter().map(|d| d.vram_used_bytes).sum())
+    pub(super) prediction: Option<&'a str>,
 }
 
 pub(super) fn sample_in_process_vram_bytes(engine: &InProcessEngine) -> Option<u64> {
@@ -122,14 +118,6 @@ pub(super) fn sample_from_outcome(run: usize, out: &ExecTurnOutcome) -> BenchRun
     )
 }
 
-pub(super) fn max_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.max(y)),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
-}
-
 /// Runs a single in-process chat turn using the exact same `StreamingDeltaParser` TTFT boundary
 /// (from entering generation to first visible content or reasoning token) as the HTTP path.
 fn run_in_process_once(
@@ -170,7 +158,13 @@ fn run_in_process_once(
     let req_cancel = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     let model = engine.pool().get_causal(model_id)?;
-    let prepared = model.prepare_chat_structured(&structured, false, None, None, None)?;
+    let mut prepared = model.prepare_chat_structured(&structured, false, None, None, None)?;
+    if let Some(pred_text) = turn.prediction.filter(|s| !s.is_empty()) {
+        let pred_tokens = model.tokenizer.encode(pred_text, false);
+        if !pred_tokens.is_empty() {
+            prepared = prepared.with_predicted_tokens(pred_tokens);
+        }
+    }
     let mut parser = prepared.parser(Vec::new());
     let mut ttft_ms: Option<f64> = None;
     let mut content = String::new();
@@ -254,11 +248,13 @@ pub(super) fn run_in_process_modes(
     cancel: &Arc<AtomicBool>,
 ) -> Result<BenchReport, CliError> {
     let mut peak_vram = sample_in_process_vram_bytes(engine);
-    let mut peak_rss = sample_process_rss_bytes();
+    let mut peak_rss = sample_self_rss_bytes();
+    let mut peak_open_fds = sample_self_open_fds();
     let base_msgs = [ChatMessageInput {
         role: "user".to_owned(),
         content: cfg.prompt_text.clone(),
     }];
+    let prediction = cfg.prediction.as_deref();
     for idx in 0..cfg.warmup {
         let (salt, no_disk) = envelope_for_run(cfg, &format!("w{idx}"), true);
         let _ = run_in_process_once(
@@ -270,11 +266,13 @@ pub(super) fn run_in_process_modes(
                 cache_salt: &salt,
                 no_disk_cache: no_disk,
                 cancel_mid_stream: false,
+                prediction,
             },
             cancel,
         )?;
     }
 
+    let start_disk_read = sample_in_process_disk_read_bytes(engine);
     let wall_start = Instant::now();
     let samples = match cfg.mode {
         BenchMode::Single => (0..cfg.runs)
@@ -290,6 +288,7 @@ pub(super) fn run_in_process_modes(
                         cache_salt: &salt,
                         no_disk_cache: no_disk,
                         cancel_mid_stream: mid_cancel,
+                        prediction,
                     },
                     cancel,
                 )
@@ -320,6 +319,7 @@ pub(super) fn run_in_process_modes(
                         cache_salt: &salt,
                         no_disk_cache: no_disk,
                         cancel_mid_stream: mid_cancel,
+                        prediction,
                     },
                     cancel,
                 )?;
@@ -356,6 +356,7 @@ pub(super) fn run_in_process_modes(
                         cache_salt: &salt,
                         no_disk_cache: no_disk,
                         cancel_mid_stream: mid_cancel,
+                        prediction,
                     },
                     cancel,
                 )
@@ -388,6 +389,7 @@ pub(super) fn run_in_process_modes(
                                         cache_salt: &salt,
                                         no_disk_cache: no_disk,
                                         cancel_mid_stream: mid_cancel,
+                                        prediction,
                                     },
                                     cancel,
                                 ) {
@@ -415,10 +417,17 @@ pub(super) fn run_in_process_modes(
             out.sort_by_key(|s| s.run);
             out
         }
+        BenchMode::DecodeFloor => {
+            return Err(CliError::usage(
+                "--mode decode-floor runs standalone hardware benchmarks without a model target",
+            ));
+        }
     };
     let wall_elapsed_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
+    let end_disk_read = sample_in_process_disk_read_bytes(engine);
     peak_vram = max_opt(peak_vram, sample_in_process_vram_bytes(engine));
-    peak_rss = max_opt(peak_rss, sample_process_rss_bytes());
+    peak_rss = max_opt(peak_rss, sample_self_rss_bytes());
+    peak_open_fds = max_opt(peak_open_fds, sample_self_open_fds());
 
     Ok(summarize_bench(
         BenchSummaryMeta {
@@ -431,6 +440,8 @@ pub(super) fn run_in_process_modes(
             wall_elapsed_ms,
             peak_vram_bytes: peak_vram,
             peak_rss_bytes: peak_rss,
+            peak_open_fds,
+            physical_disk_read_bytes: Some(end_disk_read.saturating_sub(start_disk_read)),
         },
         samples,
     ))

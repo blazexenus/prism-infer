@@ -14,8 +14,12 @@ use super::KV_BLOCK_SIZE;
 use crate::error::InferError;
 use crate::placement::arbitrator::GranulePool;
 
+#[path = "paged_cow.rs"]
+mod paged_cow;
 #[path = "paged_tier.rs"]
 mod paged_tier;
+
+pub use self::paged_cow::{CowPrefixStats, compute_prefix_block_hashes};
 #[cfg(test)]
 #[path = "paged_tests.rs"]
 mod tests;
@@ -152,7 +156,13 @@ pub struct GranulePagedKvAllocator {
     pub(super) block_floats: usize,
     block_bytes: usize,
     pub(super) blocks: Vec<Vec<f32>>,
-    allocated: Vec<bool>,
+    pub(super) allocated: Vec<bool>,
+    pub(super) ref_counts: Vec<u32>,
+    pub(super) prefix_index: BTreeMap<(String, [u8; 32]), usize>,
+    pub(super) physical_prefix_keys: Vec<Option<(String, [u8; 32])>>,
+    pub(super) device_resident: bool,
+    pub(super) cow_copies_total: u64,
+    pub(super) cow_prefix_hits_total: u64,
     free_list: VecDeque<usize>,
     effective_writable_blocks: usize,
     pub(super) sequences: BTreeMap<u64, BlockTable>,
@@ -184,6 +194,25 @@ impl GranulePagedKvAllocator {
         layout: PagedKvLayout,
         device: HalDevice,
     ) -> Result<Self, InferError> {
+        Self::init_pool(total_blocks, layout, device, false)
+    }
+
+    /// Creates a metadata-tracked device-resident allocator (for GPU Paged KV pools) with real
+    /// geometry and zero duplicate host `f32` block allocation unless host writes occur.
+    pub fn with_device_resident_blocks(
+        total_blocks: usize,
+        layout: PagedKvLayout,
+        device: HalDevice,
+    ) -> Result<Self, InferError> {
+        Self::init_pool(total_blocks, layout, device, true)
+    }
+
+    fn init_pool(
+        total_blocks: usize,
+        layout: PagedKvLayout,
+        device: HalDevice,
+        device_resident: bool,
+    ) -> Result<Self, InferError> {
         if total_blocks < 2 {
             return Err(InferError::InvalidRequest(
                 "GranulePagedKvAllocator requires at least 2 physical blocks (Block 0 + >= 1 writable)"
@@ -192,7 +221,11 @@ impl GranulePagedKvAllocator {
         }
         let block_floats = layout.block_floats()?;
         let block_bytes = layout.block_bytes()?;
-        let blocks = (0..total_blocks).map(|_| vec![0.0_f32; block_floats]).collect();
+        let blocks = if device_resident {
+            vec![Vec::new(); total_blocks]
+        } else {
+            (0..total_blocks).map(|_| vec![0.0_f32; block_floats]).collect()
+        };
         let mut allocated = vec![false; total_blocks];
         allocated[ZERO_PADDING_BLOCK_ID] = true;
         Ok(Self {
@@ -201,6 +234,12 @@ impl GranulePagedKvAllocator {
             block_bytes,
             blocks,
             allocated,
+            ref_counts: vec![0; total_blocks],
+            prefix_index: BTreeMap::new(),
+            physical_prefix_keys: vec![None; total_blocks],
+            device_resident,
+            cow_copies_total: 0,
+            cow_prefix_hits_total: 0,
             free_list: (1..total_blocks).collect(),
             effective_writable_blocks: total_blocks - 1,
             sequences: BTreeMap::new(),
@@ -311,16 +350,20 @@ impl GranulePagedKvAllocator {
                 "cannot write to unallocated physical block".to_owned(),
             ));
         }
+        if self.device_resident && self.blocks[physical_block_id].is_empty() {
+            self.blocks[physical_block_id].resize(self.block_floats, 0.0);
+        }
         Ok(&mut self.blocks[physical_block_id])
     }
 
-    fn alloc_physical_block(&mut self) -> Result<usize, InferError> {
+    pub(super) fn alloc_physical_block(&mut self) -> Result<usize, InferError> {
         if self.free_block_count() == 0 {
             return Err(InferError::TooManyRequests("paged KV physical block pool exhausted".to_owned()));
         }
         while let Some(id) = self.free_list.pop_front() {
             if id != ZERO_PADDING_BLOCK_ID && !self.allocated[id] {
                 self.allocated[id] = true;
+                self.ref_counts[id] = 1;
                 return Ok(id);
             }
         }
@@ -353,7 +396,11 @@ impl GranulePagedKvAllocator {
         Ok(phys)
     }
 
-    pub(super) fn free_physical_block(&mut self, block_id: usize, secure_zero: bool) -> Result<(), InferError> {
+    pub(super) fn free_physical_block_ref(
+        &mut self,
+        block_id: usize,
+        secure_zero: bool,
+    ) -> Result<bool, InferError> {
         if block_id == ZERO_PADDING_BLOCK_ID {
             return Err(InferError::InvalidRequest(
                 "Block 0 is permanently reserved and cannot be freed".to_owned(),
@@ -362,12 +409,21 @@ impl GranulePagedKvAllocator {
         if block_id >= self.blocks.len() || !self.allocated[block_id] {
             return Err(InferError::InvalidRequest("invalid or unallocated physical KV block".to_owned()));
         }
-        if secure_zero {
+        self.ref_counts[block_id] = self.ref_counts[block_id].saturating_sub(1);
+        if self.ref_counts[block_id] > 0 {
+            return Ok(false);
+        }
+        self.evict_physical_prefix_key(block_id);
+        if secure_zero && !self.blocks[block_id].is_empty() {
             self.device.secure_zero_f32(&mut self.blocks[block_id]);
         }
         self.allocated[block_id] = false;
         self.free_list.push_back(block_id);
-        Ok(())
+        Ok(true)
+    }
+
+    pub(super) fn free_physical_block(&mut self, block_id: usize, secure_zero: bool) -> Result<(), InferError> {
+        self.free_physical_block_ref(block_id, secure_zero).map(|_| ())
     }
 
     /// Allocates a new sequence `BlockTable` with capacity for `initial_tokens`.
@@ -449,11 +505,12 @@ impl GranulePagedKvAllocator {
         if k_vec.len() != self.layout.kv_dim || v_vec.len() != self.layout.kv_dim {
             return Err(InferError::InvalidRequest("KV vector dim mismatch".to_owned()));
         }
-        let (phys_id, offset) = self
+        let (_, offset) = self
             .sequences
             .get(&request_id)
             .and_then(|t| t.physical_for_token(token_pos))
             .ok_or_else(|| InferError::InvalidRequest("token_pos out of sequence range".to_owned()))?;
+        let phys_id = self.cow_ensure_writable(request_id, token_pos / KV_BLOCK_SIZE)?;
         let (k_off, v_off) = self.slot_offsets(layer_idx, offset)?;
         let dim = self.layout.kv_dim;
         let blk = self.write_block_mut(phys_id)?;
@@ -484,9 +541,13 @@ impl GranulePagedKvAllocator {
     pub fn release_sequence(&mut self, request_id: u64) -> usize {
         let mut freed = 0usize;
         if let Some(table) = self.sequences.remove(&request_id) {
-            freed = table.logical_to_physical.len();
             for phys_id in table.logical_to_physical {
-                let _ = self.free_physical_block(phys_id, table.no_disk_cache);
+                if self
+                    .free_physical_block_ref(phys_id, table.no_disk_cache)
+                    .unwrap_or(false)
+                {
+                    freed += 1;
+                }
             }
         }
         if let Some(mut pinned) = self.swapped_pinned.remove(&request_id) {

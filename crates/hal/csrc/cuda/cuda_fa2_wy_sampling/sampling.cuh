@@ -4,6 +4,108 @@
 
 #define CG_SAMPLE_NUM_TGS 64u
 #define CG_SAMPLE_TG_SIZE 256u
+#define CG_ARGMAX_BATCH_STAGE1_BLOCKS 64u
+
+__global__ __launch_bounds__(256, 2) void ck_argmax_batch_stage1(
+    const float* __restrict__ logits,
+    float* __restrict__ part_v,
+    uint32_t* __restrict__ part_i,
+    uint32_t vocab_size,
+    uint32_t num_outputs,
+    float softcap
+) {
+    uint32_t row = blockIdx.y;
+    if (row >= num_outputs) return;
+    __shared__ float best_v[8];
+    __shared__ uint32_t best_i[8];
+    __shared__ uint32_t best_ok[8];
+    uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5;
+    uint32_t lane = tid & 31u;
+    uint32_t stride = gridDim.x * blockDim.x;
+    const float* row_logits = logits + (size_t)row * vocab_size;
+    float my_v = -INFINITY;
+    uint32_t my_i = 0u;
+    uint32_t my_ok = 0u;
+    for (uint32_t i = blockIdx.x * blockDim.x + tid; i < vocab_size; i += stride) {
+        float v = __ldg(&row_logits[i]);
+        if (softcap > 0.0f) v = softcap * cg_safe_tanh(v / softcap);
+        if (!isnan(v) && (my_ok == 0u || v > my_v || (v == my_v && i < my_i))) {
+            my_v = v;
+            my_i = i;
+            my_ok = 1u;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, my_v, off);
+        uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, my_i, off);
+        uint32_t ook = __shfl_down_sync(0xFFFFFFFFu, my_ok, off);
+        if (ook != 0u && (my_ok == 0u || ov > my_v || (ov == my_v && oi < my_i))) {
+            my_v = ov;
+            my_i = oi;
+            my_ok = 1u;
+        }
+    }
+    if (lane == 0u) {
+        best_v[warp] = my_v;
+        best_i[warp] = my_i;
+        best_ok[warp] = my_ok;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float fv = -INFINITY;
+        uint32_t fi = 0xFFFFFFFFu;
+        uint32_t fok = 0u;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (best_ok[w] != 0u && (fok == 0u || best_v[w] > fv || (best_v[w] == fv && best_i[w] < fi))) {
+                fv = best_v[w];
+                fi = best_i[w];
+                fok = 1u;
+            }
+        }
+        size_t out_off = (size_t)row * gridDim.x + blockIdx.x;
+        part_v[out_off] = (fok != 0u) ? fv : -INFINITY;
+        part_i[out_off] = (fok != 0u) ? fi : 0xFFFFFFFFu;
+    }
+}
+
+__global__ __launch_bounds__(32, 8) void ck_argmax_batch_stage2(
+    const float* __restrict__ part_v,
+    const uint32_t* __restrict__ part_i,
+    uint32_t* __restrict__ out_idx,
+    uint32_t num_parts,
+    uint32_t num_outputs
+) {
+    uint32_t row = blockIdx.x;
+    if (row >= num_outputs) return;
+    uint32_t lane = threadIdx.x;
+    size_t base = (size_t)row * num_parts;
+    float my_v = -INFINITY;
+    uint32_t my_i = 0u;
+    uint32_t my_ok = 0u;
+    for (uint32_t p = lane; p < num_parts; p += 32u) {
+        uint32_t pi = part_i[base + p];
+        if (pi != 0xFFFFFFFFu) {
+            float v = part_v[base + p];
+            if (!isnan(v) && (my_ok == 0u || v > my_v || (v == my_v && pi < my_i))) {
+                my_v = v;
+                my_i = pi;
+                my_ok = 1u;
+            }
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, my_v, off);
+        uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, my_i, off);
+        uint32_t ook = __shfl_down_sync(0xFFFFFFFFu, my_ok, off);
+        if (ook != 0u && (my_ok == 0u || ov > my_v || (ov == my_v && oi < my_i))) {
+            my_v = ov;
+            my_i = oi;
+            my_ok = 1u;
+        }
+    }
+    if (lane == 0u) out_idx[row] = (my_ok != 0u) ? my_i : 0u;
+}
 
 typedef struct CgSampleParams {
     uint64_t rng_seed;
@@ -289,7 +391,7 @@ __device__ __forceinline__ uint32_t cg_sample_draw_top_k(
     return top_i[nuc - 1u];
 }
 
-__global__ void ck_sample_logits_fused_stage1(
+__device__ __forceinline__ void cg_sample_logits_fused_stage1_body(
     const float* __restrict__ logits,
     const uint32_t* __restrict__ history_tokens,
     const uint32_t* __restrict__ vocab_bitmask,
@@ -365,7 +467,18 @@ __global__ void ck_sample_logits_fused_stage1(
     }
 }
 
-__global__ void ck_sample_logits_fused_stage2(
+__global__ void ck_sample_logits_fused_stage1(
+    const float* __restrict__ logits,
+    const uint32_t* __restrict__ history_tokens,
+    const uint32_t* __restrict__ vocab_bitmask,
+    float* __restrict__ part_vals,
+    uint32_t* __restrict__ part_idx,
+    CgSampleParams p
+) {
+    cg_sample_logits_fused_stage1_body(logits, history_tokens, vocab_bitmask, part_vals, part_idx, p);
+}
+
+__device__ __forceinline__ void cg_sample_logits_fused_stage2_body(
     const float* __restrict__ logits,
     const uint32_t* __restrict__ history_tokens,
     const uint32_t* __restrict__ vocab_bitmask,
@@ -505,6 +618,100 @@ __global__ void ck_sample_logits_fused_stage2(
     if (tid == 0u) { out_buf[0] = top_i[0]; out_buf[1] = 0u; }
 }
 
+__global__ void ck_sample_logits_fused_stage2(
+    const float* __restrict__ logits,
+    const uint32_t* __restrict__ history_tokens,
+    const uint32_t* __restrict__ vocab_bitmask,
+    const float* __restrict__ part_vals,
+    const uint32_t* __restrict__ part_idx,
+    uint32_t* __restrict__ out_buf,
+    CgSampleParams p
+) {
+    cg_sample_logits_fused_stage2_body(logits, history_tokens, vocab_bitmask, part_vals, part_idx, out_buf, p);
+}
+
+typedef struct CgSampleBatchItem {
+    CgSampleParams p;
+    uint32_t hist_off;
+    uint32_t mask_off;
+} CgSampleBatchItem;
+
+__global__ void ck_sample_logits_fused_batch_stage1(
+    const float* __restrict__ logits,
+    const uint32_t* __restrict__ history_pool,
+    const uint32_t* __restrict__ bitmask_pool,
+    const uint32_t* __restrict__ d_fallback,
+    const CgSampleBatchItem* __restrict__ items,
+    float* __restrict__ part_vals,
+    uint32_t* __restrict__ part_idx,
+    uint32_t vocab_size,
+    uint32_t num_outputs
+) {
+    uint32_t o = blockIdx.y;
+    if (o >= num_outputs) return;
+    CgSampleBatchItem it = items[o];
+    const float* row_logits = logits + (size_t)o * vocab_size;
+    const uint32_t* eff_hist = (it.p.history_len > 0u) ? (history_pool + it.hist_off) : d_fallback;
+    const uint32_t* eff_mask = (it.p.vocab_bitmask_words > 0u) ? (bitmask_pool + it.mask_off) : d_fallback;
+    float* pv = part_vals + (size_t)o * (size_t)(CG_SAMPLE_NUM_TGS * 65u);
+    uint32_t* pi = part_idx + (size_t)o * (size_t)(CG_SAMPLE_NUM_TGS * 64u);
+    cg_sample_logits_fused_stage1_body(row_logits, eff_hist, eff_mask, pv, pi, it.p);
+}
+
+__global__ void ck_sample_logits_fused_batch_stage2(
+    const float* __restrict__ logits,
+    const uint32_t* __restrict__ history_pool,
+    const uint32_t* __restrict__ bitmask_pool,
+    const uint32_t* __restrict__ d_fallback,
+    const CgSampleBatchItem* __restrict__ items,
+    const float* __restrict__ part_vals,
+    const uint32_t* __restrict__ part_idx,
+    uint32_t* __restrict__ out_buf,
+    uint32_t vocab_size,
+    uint32_t num_outputs
+) {
+    uint32_t o = blockIdx.x;
+    if (o >= num_outputs) return;
+    CgSampleBatchItem it = items[o];
+    const float* row_logits = logits + (size_t)o * vocab_size;
+    const uint32_t* eff_hist = (it.p.history_len > 0u) ? (history_pool + it.hist_off) : d_fallback;
+    const uint32_t* eff_mask = (it.p.vocab_bitmask_words > 0u) ? (bitmask_pool + it.mask_off) : d_fallback;
+    const float* pv = part_vals + (size_t)o * (size_t)(CG_SAMPLE_NUM_TGS * 65u);
+    const uint32_t* pi = part_idx + (size_t)o * (size_t)(CG_SAMPLE_NUM_TGS * 64u);
+    cg_sample_logits_fused_stage2_body(row_logits, eff_hist, eff_mask, pv, pi, out_buf + (size_t)o * 2u, it.p);
+}
+
+typedef struct CgSampleBatchWorkspace {
+    float* d_part_vals;
+    uint32_t* d_part_idx;
+    uint32_t* d_out;
+    uint32_t* h_out_pinned;
+    CgSampleBatchItem* d_items;
+    CgSampleBatchItem* h_items_pinned;
+    uint32_t item_cap;
+    uint32_t* d_hist;
+    uint32_t* h_hist_pinned;
+    uint32_t hist_cap;
+    uint32_t* d_mask;
+    uint32_t* h_mask_pinned;
+    uint32_t mask_cap;
+} CgSampleBatchWorkspace;
+
+static inline void cg_sample_batch_ws_free(CgSampleBatchWorkspace* ws) {
+    if (!ws) return;
+    cudaFree(ws->d_part_vals);
+    cudaFree(ws->d_part_idx);
+    cudaFree(ws->d_out);
+    if (ws->h_out_pinned) cudaFreeHost(ws->h_out_pinned);
+    cudaFree(ws->d_items);
+    if (ws->h_items_pinned) cudaFreeHost(ws->h_items_pinned);
+    cudaFree(ws->d_hist);
+    if (ws->h_hist_pinned) cudaFreeHost(ws->h_hist_pinned);
+    cudaFree(ws->d_mask);
+    if (ws->h_mask_pinned) cudaFreeHost(ws->h_mask_pinned);
+    memset(ws, 0, sizeof(*ws));
+}
+
 typedef struct CgSampleWorkspace {
     float* d_part_vals;
     uint32_t* d_part_idx;
@@ -529,6 +736,99 @@ static inline int cg_sample_grow_u32_dev(uint32_t** ptr, uint32_t* cap, uint32_t
     *ptr = nb;
     *cap = ncap;
     return 1;
+}
+
+static inline int cg_sample_grow_u32_pinned(uint32_t** ptr, uint32_t* cap, uint32_t req, uint32_t min_cap) {
+    if (*ptr && req <= *cap) return 1;
+    uint32_t ncap = (*cap > 0u) ? *cap : min_cap;
+    while (ncap < req) ncap = (ncap > UINT32_MAX / 2u) ? req : (ncap * 2u);
+    uint32_t* nb = NULL;
+    if (cudaMallocHost((void**)&nb, (size_t)ncap * sizeof(uint32_t)) != cudaSuccess) return 0;
+    if (*ptr) cudaFreeHost(*ptr);
+    *ptr = nb;
+    *cap = ncap;
+    return 1;
+}
+
+static inline void cg_sample_ws_free(CgSampleWorkspace* ws) {
+    if (!ws) return;
+    cudaFree(ws->d_part_vals);
+    cudaFree(ws->d_part_idx);
+    cudaFree(ws->d_out);
+    if (ws->h_out_pinned) cudaFreeHost(ws->h_out_pinned);
+    cudaFree(ws->d_hist);
+    cudaFree(ws->d_mask);
+    memset(ws, 0, sizeof(*ws));
+}
+
+static inline int cg_sample_logits_fused_launch_async(
+    cudaStream_t stream,
+    CgSampleWorkspace* ws,
+    uint32_t** h_hist_pinned,
+    uint32_t* h_hist_cap,
+    uint32_t** h_mask_pinned,
+    uint32_t* h_mask_cap,
+    const float* d_logits,
+    const uint32_t* d_fallback,
+    uint32_t vocab_size,
+    const PrismMetalSampleParams* params,
+    uint32_t* d_out_pair,
+    uint32_t* h_out_pair_pinned
+) {
+    if (!ws || !d_logits || !params || !d_out_pair || !h_out_pair_pinned) return -1;
+    if ((params->history_len > 0u && !params->history_tokens) ||
+        (params->vocab_bitmask_words > 0u && !params->vocab_bitmask)) return -1;
+    if (!isfinite(params->temperature) || params->temperature < 0.0f ||
+        !isfinite(params->top_p) || !isfinite(params->min_p) ||
+        !isfinite(params->repetition_penalty) || !isfinite(params->frequency_penalty)) return -1;
+
+    uint32_t max_mask_words = (vocab_size + 31u) / 32u;
+    uint32_t eff_mask_words = (params->vocab_bitmask_words > max_mask_words) ? max_mask_words : params->vocab_bitmask_words;
+
+    if ((!ws->d_part_vals && cudaMalloc((void**)&ws->d_part_vals, (size_t)CG_SAMPLE_NUM_TGS * 65u * sizeof(float)) != cudaSuccess) ||
+        (!ws->d_part_idx && cudaMalloc((void**)&ws->d_part_idx, (size_t)CG_SAMPLE_NUM_TGS * 64u * sizeof(uint32_t)) != cudaSuccess)) {
+        return -1;
+    }
+    if (params->history_len > 0u) {
+        if (!cg_sample_grow_u32_dev(&ws->d_hist, &ws->hist_cap, params->history_len, 256u) ||
+            !cg_sample_grow_u32_pinned(h_hist_pinned, h_hist_cap, params->history_len, 256u)) {
+            return -1;
+        }
+        size_t hbytes = (size_t)params->history_len * sizeof(uint32_t);
+        memcpy(*h_hist_pinned, params->history_tokens, hbytes);
+        if (cudaMemcpyAsync(ws->d_hist, *h_hist_pinned, hbytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            return -1;
+        }
+    }
+    if (eff_mask_words > 0u) {
+        if (!cg_sample_grow_u32_dev(&ws->d_mask, &ws->mask_cap, eff_mask_words, 64u) ||
+            !cg_sample_grow_u32_pinned(h_mask_pinned, h_mask_cap, eff_mask_words, 64u)) {
+            return -1;
+        }
+        size_t mbytes = (size_t)eff_mask_words * sizeof(uint32_t);
+        memcpy(*h_mask_pinned, params->vocab_bitmask, mbytes);
+        if (cudaMemcpyAsync(ws->d_mask, *h_mask_pinned, mbytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            return -1;
+        }
+    }
+
+    CgSampleParams sp = {
+        params->rng_seed, vocab_size, params->temperature, params->top_p, params->min_p,
+        params->top_k, params->repetition_penalty, params->frequency_penalty,
+        params->history_len, eff_mask_words, 0u
+    };
+    const uint32_t* eff_hist = (params->history_len > 0u) ? ws->d_hist : d_fallback;
+    const uint32_t* eff_mask = (eff_mask_words > 0u) ? ws->d_mask : d_fallback;
+
+    ck_sample_logits_fused_stage1<<<CG_SAMPLE_NUM_TGS, CG_SAMPLE_TG_SIZE, 0, stream>>>(
+        d_logits, eff_hist, eff_mask, ws->d_part_vals, ws->d_part_idx, sp);
+    ck_sample_logits_fused_stage2<<<1, CG_SAMPLE_TG_SIZE, 0, stream>>>(
+        d_logits, eff_hist, eff_mask, ws->d_part_vals, ws->d_part_idx, d_out_pair, sp);
+
+    if (cudaMemcpyAsync(h_out_pair_pinned, d_out_pair, 2u * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        return -1;
+    }
+    return 0;
 }
 
 static inline int cg_sample_ensure_ws(CgSampleWorkspace* ws, uint32_t hlen, uint32_t mwords,
@@ -592,6 +892,173 @@ static inline int cg_sample_logits_fused_exec(
     }
     PRISM_MUTEX_UNLOCK(&g_cg_sample_mutex);
     return ok ? 0 : -1;
+}
+
+static inline int cg_sample_batch_ensure_items(CgSampleBatchWorkspace* ws, uint32_t req_items) {
+    if (!ws || req_items == 0u) return 0;
+    if (ws->item_cap >= req_items && ws->d_part_vals && ws->d_part_idx &&
+        ws->d_out && ws->h_out_pinned && ws->d_items && ws->h_items_pinned) {
+        return 1;
+    }
+    uint32_t ncap = (ws->item_cap > 0u) ? ws->item_cap : 16u;
+    while (ncap < req_items) ncap = (ncap > UINT32_MAX / 2u) ? req_items : (ncap * 2u);
+    float* dpv = NULL;
+    uint32_t* dpi = NULL;
+    uint32_t* dout = NULL;
+    uint32_t* hout = NULL;
+    CgSampleBatchItem* dit = NULL;
+    CgSampleBatchItem* hit = NULL;
+    if (cudaMalloc((void**)&dpv, (size_t)ncap * (size_t)(CG_SAMPLE_NUM_TGS * 65u) * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void**)&dpi, (size_t)ncap * (size_t)(CG_SAMPLE_NUM_TGS * 64u) * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc((void**)&dout, (size_t)ncap * 2u * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMallocHost((void**)&hout, (size_t)ncap * 2u * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc((void**)&dit, (size_t)ncap * sizeof(CgSampleBatchItem)) != cudaSuccess ||
+        cudaMallocHost((void**)&hit, (size_t)ncap * sizeof(CgSampleBatchItem)) != cudaSuccess) {
+        cudaFree(dpv);
+        cudaFree(dpi);
+        cudaFree(dout);
+        if (hout) cudaFreeHost(hout);
+        cudaFree(dit);
+        if (hit) cudaFreeHost(hit);
+        (void)cudaGetLastError();
+        return 0;
+    }
+    cudaFree(ws->d_part_vals);
+    cudaFree(ws->d_part_idx);
+    cudaFree(ws->d_out);
+    if (ws->h_out_pinned) cudaFreeHost(ws->h_out_pinned);
+    cudaFree(ws->d_items);
+    if (ws->h_items_pinned) cudaFreeHost(ws->h_items_pinned);
+    ws->d_part_vals = dpv;
+    ws->d_part_idx = dpi;
+    ws->d_out = dout;
+    ws->h_out_pinned = hout;
+    ws->d_items = dit;
+    ws->h_items_pinned = hit;
+    ws->item_cap = ncap;
+    return 1;
+}
+
+/*
+ * Async batched non-greedy sampling across all `num_outputs`:
+ * packs items + optional histories/bitmasks into contiguous H2D transfers,
+ * launches 2D stage1 + 1D stage2 once for the entire batch, and finishes with
+ * a single D2H cudaMemcpyAsync + a single cudaStreamSynchronize.
+ * Returns: 0 = ok, -1 = invalid args / runtime error, -2 = scratch OOM (caller may fallback).
+ */
+static inline int cg_sample_logits_fused_batch_exec(
+    cudaStream_t stream,
+    CgSampleBatchWorkspace* ws,
+    const float* d_logits,
+    const uint32_t* d_fallback,
+    uint32_t vocab_size,
+    uint32_t num_outputs,
+    const PrismMetalSampleParams* params_arr,
+    uint32_t* out_tokens
+) {
+    if (!ws || !d_logits || !params_arr || !out_tokens || num_outputs == 0u) return -1;
+    uint32_t max_mask_words = (vocab_size + 31u) / 32u;
+    size_t total_hist = 0u, total_mask = 0u;
+    for (uint32_t i = 0u; i < num_outputs; ++i) {
+        const PrismMetalSampleParams* p = &params_arr[i];
+        if ((p->history_len > 0u && !p->history_tokens) ||
+            (p->vocab_bitmask_words > 0u && !p->vocab_bitmask)) return -1;
+        if (!isfinite(p->temperature) || p->temperature < 0.0f ||
+            !isfinite(p->top_p) || !isfinite(p->min_p) ||
+            !isfinite(p->repetition_penalty) || !isfinite(p->frequency_penalty)) return -1;
+        uint32_t em = (p->vocab_bitmask_words > max_mask_words) ? max_mask_words : p->vocab_bitmask_words;
+        total_hist += (size_t)p->history_len;
+        total_mask += (size_t)em;
+    }
+    if (total_hist > (size_t)UINT32_MAX || total_mask > (size_t)UINT32_MAX) return -2;
+
+    if (!cg_sample_batch_ensure_items(ws, num_outputs)) return -2;
+    if (total_hist > 0u) {
+        uint32_t req_h = (uint32_t)total_hist;
+        uint32_t h_cap_d = ws->hist_cap;
+        uint32_t h_cap_p = ws->hist_cap;
+        if (!cg_sample_grow_u32_dev(&ws->d_hist, &h_cap_d, req_h, 256u) ||
+            !cg_sample_grow_u32_pinned(&ws->h_hist_pinned, &h_cap_p, req_h, 256u)) {
+            (void)cudaGetLastError();
+            return -2;
+        }
+        ws->hist_cap = (h_cap_d < h_cap_p) ? h_cap_d : h_cap_p;
+    }
+    if (total_mask > 0u) {
+        uint32_t req_m = (uint32_t)total_mask;
+        uint32_t m_cap_d = ws->mask_cap;
+        uint32_t m_cap_p = ws->mask_cap;
+        if (!cg_sample_grow_u32_dev(&ws->d_mask, &m_cap_d, req_m, 64u) ||
+            !cg_sample_grow_u32_pinned(&ws->h_mask_pinned, &m_cap_p, req_m, 64u)) {
+            (void)cudaGetLastError();
+            return -2;
+        }
+        ws->mask_cap = (m_cap_d < m_cap_p) ? m_cap_d : m_cap_p;
+    }
+
+    uint32_t h_off = 0u, m_off = 0u;
+    for (uint32_t i = 0u; i < num_outputs; ++i) {
+        const PrismMetalSampleParams* p = &params_arr[i];
+        uint32_t em = (p->vocab_bitmask_words > max_mask_words) ? max_mask_words : p->vocab_bitmask_words;
+        CgSampleBatchItem* dst = &ws->h_items_pinned[i];
+        dst->p.rng_seed = p->rng_seed;
+        dst->p.vocab_size = vocab_size;
+        dst->p.temperature = p->temperature;
+        dst->p.top_p = p->top_p;
+        dst->p.min_p = p->min_p;
+        dst->p.top_k = p->top_k;
+        dst->p.repetition_penalty = p->repetition_penalty;
+        dst->p.frequency_penalty = p->frequency_penalty;
+        dst->p.history_len = p->history_len;
+        dst->p.vocab_bitmask_words = em;
+        dst->p._pad = 0u;
+        dst->hist_off = h_off;
+        dst->mask_off = m_off;
+        if (p->history_len > 0u) {
+            memcpy(ws->h_hist_pinned + h_off, p->history_tokens, (size_t)p->history_len * sizeof(uint32_t));
+            h_off += p->history_len;
+        }
+        if (em > 0u) {
+            memcpy(ws->h_mask_pinned + m_off, p->vocab_bitmask, (size_t)em * sizeof(uint32_t));
+            m_off += em;
+        }
+    }
+
+    cudaError_t err = cudaMemcpyAsync(
+        ws->d_items, ws->h_items_pinned, (size_t)num_outputs * sizeof(CgSampleBatchItem),
+        cudaMemcpyHostToDevice, stream);
+    if (err == cudaSuccess && total_hist > 0u) {
+        err = cudaMemcpyAsync(
+            ws->d_hist, ws->h_hist_pinned, total_hist * sizeof(uint32_t),
+            cudaMemcpyHostToDevice, stream);
+    }
+    if (err == cudaSuccess && total_mask > 0u) {
+        err = cudaMemcpyAsync(
+            ws->d_mask, ws->h_mask_pinned, total_mask * sizeof(uint32_t),
+            cudaMemcpyHostToDevice, stream);
+    }
+    if (err != cudaSuccess) return -1;
+
+    const uint32_t* eff_hist_pool = (total_hist > 0u) ? ws->d_hist : d_fallback;
+    const uint32_t* eff_mask_pool = (total_mask > 0u) ? ws->d_mask : d_fallback;
+
+    ck_sample_logits_fused_batch_stage1<<<dim3(CG_SAMPLE_NUM_TGS, num_outputs), CG_SAMPLE_TG_SIZE, 0, stream>>>(
+        d_logits, eff_hist_pool, eff_mask_pool, d_fallback, ws->d_items,
+        ws->d_part_vals, ws->d_part_idx, vocab_size, num_outputs);
+    ck_sample_logits_fused_batch_stage2<<<num_outputs, CG_SAMPLE_TG_SIZE, 0, stream>>>(
+        d_logits, eff_hist_pool, eff_mask_pool, d_fallback, ws->d_items,
+        ws->d_part_vals, ws->d_part_idx, ws->d_out, vocab_size, num_outputs);
+
+    err = cudaMemcpyAsync(
+        ws->h_out_pinned, ws->d_out, (size_t)num_outputs * 2u * sizeof(uint32_t),
+        cudaMemcpyDeviceToHost, stream);
+    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) return -1;
+
+    for (uint32_t i = 0u; i < num_outputs; ++i) {
+        out_tokens[i] = ws->h_out_pinned[(size_t)i * 2u];
+    }
+    return 0;
 }
 
 #endif /* PRISM_HAL_CUDA_SAMPLING_CUH */

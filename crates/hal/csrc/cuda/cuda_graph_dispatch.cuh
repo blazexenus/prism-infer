@@ -19,6 +19,7 @@ static int cg_sample_logits_fused(
 /* ==================== Chunked FP16 Dequant + cuBLASLt Prefill ==================== */
 
 static void cg_dequant_chunk_to_f16(
+    const CudaGraphModel* m,
     cudaStream_t stream,
     CgWeightSpec spec,
     const uint8_t* w,
@@ -29,6 +30,40 @@ static void cg_dequant_chunk_to_f16(
     uint32_t in_dim,
     uint32_t gs
 ) {
+    if (spec.mode == PRISM_METAL_QUANT_GGML) {
+        const CgRepackedTensor* rt = cg_repack_lookup(m, w);
+        if (rt != NULL && rt->in_dim == in_dim && (size_t)row_off + rows <= rt->out_dim) {
+            if (rt->active == CG_REPACK_KIND_Q4_K) {
+                ck_dequant_repacked_q4_k_to_f16<<<(rows + 3u) / 4u, 128, 0, stream>>>(
+                    rt->d_qs, (const __half2*)rt->d_sm, dst_f16, row_off, rows, in_dim);
+                return;
+            }
+            if (rt->active == CG_REPACK_KIND_Q8_0) {
+                ck_dequant_repacked_q8_0_to_f16<<<(rows + 3u) / 4u, 128, 0, stream>>>(
+                    (const int8_t*)rt->d_qs, (const __half*)rt->d_sm, dst_f16, row_off, rows, in_dim, rt->sm_stride);
+                return;
+            }
+            if (rt->active == CG_REPACK_KIND_Q6_K) {
+                ck_dequant_repacked_q6_k_to_f16<<<(rows + 3u) / 4u, 128, 0, stream>>>(
+                    (const int8_t*)rt->d_qs, (const __half*)rt->d_sm, dst_f16, row_off, rows, in_dim);
+                return;
+            }
+            if (rt->active == CG_REPACK_KIND_Q5_K) {
+                ck_dequant_repacked_q5_k_to_f16<<<(rows + 3u) / 4u, 128, 0, stream>>>(
+                    rt->d_qs, (const __half2*)rt->d_sm, dst_f16, row_off, rows, in_dim);
+                return;
+            }
+            if (rt->active == CG_REPACK_KIND_Q4_0) {
+                ck_dequant_repacked_q4_0_to_f16<<<(rows + 3u) / 4u, 128, 0, stream>>>(
+                    rt->d_qs, (const __half*)rt->d_sm, dst_f16, row_off, rows, in_dim, rt->sm_stride);
+                return;
+            }
+        }
+    }
+    if (cg_is_repack_sentinel(m, w)) {
+        fprintf(stderr, "[prism_hal_cuda] FATAL: sentinel reached raw fallback kernel\n");
+        return;
+    }
     size_t row_bytes = cg_spec_row_bytes(spec, in_dim);
     const uint8_t* w_ptr = w + (size_t)row_off * row_bytes;
     uint32_t gpr = gs ? ((in_dim + gs - 1u) / gs) : 0u;
@@ -183,7 +218,7 @@ static int cg_cublaslt_prefill_spec(
         uint32_t rem = out_dim - row_off;
         uint32_t cur_rows = (rem < chunk_rows) ? rem : chunk_rows;
         const CgCublasLtCacheEntry* cur = (cur_rows != chunk_rows) ? e_tail : e_main;
-        cg_dequant_chunk_to_f16(m->stream, spec, w, s, m->buf_tc_w_f16, row_off, cur_rows, in_dim, gs);
+        cg_dequant_chunk_to_f16(m, m->stream, spec, w, s, m->buf_tc_w_f16, row_off, cur_rows, in_dim, gs);
         if (g_cublaslt.matmul(
                 g_cublaslt.handle, cur->op_desc, &alpha,
                 m->buf_tc_w_f16, cur->a_desc,
@@ -205,6 +240,165 @@ static int cg_cublaslt_prefill_spec(
 
 /* ==================== Unified Spec GEMV / GEMM / LM-Head Dispatch ==================== */
 
+static inline int cg_ggml_supports_prequant_q8_1(uint32_t ggml_kind, uint32_t in_dim) {
+    if (in_dim == 0u) return 0;
+    switch (ggml_kind) {
+        case CG_GGML_Q4_0:
+        case CG_GGML_Q4_1:
+        case CG_GGML_Q5_0:
+        case CG_GGML_Q5_1:
+        case CG_GGML_Q8_0:
+        case CG_GGML_IQ4_NL:
+        case CG_GGML_MXFP4:
+            return ((in_dim & 31u) == 0u) ? 1 : 0;
+        case CG_GGML_Q2_K:
+        case CG_GGML_Q3_K:
+        case CG_GGML_Q4_K:
+        case CG_GGML_Q5_K:
+        case CG_GGML_Q6_K:
+        case CG_GGML_IQ4_XS:
+            return ((in_dim & 255u) == 0u) ? 1 : 0;
+        default:
+            return 0;
+    }
+}
+
+static inline int cg_spec_uses_ggml_q8_1(CgWeightSpec spec, uint32_t in_dim) {
+    return (spec.mode == PRISM_METAL_QUANT_GGML && cg_ggml_supports_prequant_q8_1(spec.ggml_kind, in_dim)) ? 1 : 0;
+}
+
+#include "cuda_ggml_batch_dp4a.cuh"
+
+static inline void cg_dispatch_ggml_gemv_ex(
+    CudaGraphModel* m,
+    uint32_t ggml_kind,
+    const float* x,
+    const uint8_t* w,
+    const float* b,
+    float* y,
+    uint32_t out_dim,
+    uint32_t in_dim,
+    uint32_t add_residual,
+    int* io_ggml_q8_ready
+) {
+    if (cg_try_launch_repacked_gemv(m, ggml_kind, x, w, b, y, out_dim, in_dim, add_residual, io_ggml_q8_ready)) {
+        return;
+    }
+    if (cg_is_repack_sentinel(m, w)) {
+        fprintf(stderr, "[prism_hal_cuda] FATAL: sentinel reached raw fallback kernel\n");
+        return;
+    }
+    const float* bias_ptr = b ? b : m->dummy_bias;
+    uint32_t has_b = b ? 1u : 0u;
+    size_t rb = cg_ggml_row_bytes(ggml_kind, in_dim);
+    if (rb > 0u) {
+        if (ggml_kind == CG_GGML_F16) {
+            cg_launch_pdl_ex(m, dim3((out_dim + 7u) / 8u), dim3(128u), ck_gemv_ggml_f16_2r,
+                             x, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+            return;
+        }
+        if (ggml_kind == CG_GGML_BF16) {
+            cg_launch_pdl_ex(m, dim3((out_dim + 7u) / 8u), dim3(128u), ck_gemv_ggml_bf16_2r,
+                             x, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+            return;
+        }
+        if (ggml_kind == CG_GGML_F32) {
+            if (out_dim <= 512u) {
+                cg_launch_pdl_ex(m, dim3((out_dim + 1u) / 2u), dim3(64u), ck_gemv_ggml_f32_1r,
+                                 x, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+            } else {
+                cg_launch_pdl_ex(m, dim3((out_dim + 7u) / 8u), dim3(128u), ck_gemv_ggml_f32_2r,
+                                 x, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+            }
+            return;
+        }
+    }
+    int can_dp4a = (m->buf_xq != NULL && m->buf_q8_1_ds != NULL && in_dim > 0u && in_dim <= m->buf_xq_cap);
+    if (can_dp4a && cg_ggml_supports_prequant_q8_1(ggml_kind, in_dim)) {
+        if (!io_ggml_q8_ready || *io_ggml_q8_ready == 0) {
+            uint32_t n_blk32 = in_dim >> 5;
+            uint32_t q_blocks = (n_blk32 + 3u) / 4u;
+            cg_launch_pdl_ex(m, dim3(q_blocks), dim3(128u), ck_quantize_x_q8_1,
+                             x, m->buf_xq, m->buf_q8_1_ds, in_dim);
+            if (io_ggml_q8_ready) *io_ggml_q8_ready = 1;
+        }
+        uint32_t gemv_blocks = (out_dim + 3u) / 4u;
+        switch (ggml_kind) {
+            case CG_GGML_Q4_0:
+                cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_q4_0_dp4a,
+                                 m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                return;
+            case CG_GGML_Q4_1:
+                cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_q4_1_dp4a,
+                                 m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                return;
+            case CG_GGML_Q5_0:
+                cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_q5_0_dp4a,
+                                 m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                return;
+            case CG_GGML_Q5_1:
+                cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_q5_1_dp4a,
+                                 m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                return;
+            case CG_GGML_Q8_0:
+                if (out_dim >= 1024u) {
+                    cg_launch_pdl_ex(m, dim3((out_dim + 7u) / 8u), dim3(128u), ck_gemv_ggml_q8_0_dp4a_2r,
+                                     m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                } else {
+                    cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_q8_0_dp4a,
+                                     m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                }
+                return;
+            case CG_GGML_Q2_K:
+                cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_q2_k_dp4a,
+                                 m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                return;
+            case CG_GGML_Q3_K:
+                cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_q3_k_dp4a,
+                                 m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                return;
+            case CG_GGML_Q4_K:
+                if (out_dim >= 1024u) {
+                    cg_launch_pdl_ex(m, dim3((out_dim + 7u) / 8u), dim3(128u), ck_gemv_ggml_q4_k_dp4a_2r,
+                                     m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                } else {
+                    cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_q4_k_dp4a,
+                                     m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                }
+                return;
+            case CG_GGML_Q5_K:
+                cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_q5_k_dp4a,
+                                 m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                return;
+            case CG_GGML_Q6_K:
+                if (out_dim >= 1024u) {
+                    cg_launch_pdl_ex(m, dim3((out_dim + 7u) / 8u), dim3(128u), ck_gemv_ggml_q6_k_dp4a_2r,
+                                     m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                } else {
+                    cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_q6_k_dp4a,
+                                     m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                }
+                return;
+            case CG_GGML_IQ4_NL:
+                cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_iq4_nl_dp4a,
+                                 m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                return;
+            case CG_GGML_IQ4_XS:
+                cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_iq4_xs_dp4a,
+                                 m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                return;
+            case CG_GGML_MXFP4:
+                cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_mxfp4_dp4a,
+                                 m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+                return;
+            default:
+                break;
+        }
+    }
+    ck_gemv_ggml_4w<<<(out_dim + 3u) / 4u, 128, 0, m->stream>>>(
+        ggml_kind, x, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+}
+
 static inline void cg_dispatch_ggml_gemv(
     CudaGraphModel* m,
     uint32_t ggml_kind,
@@ -216,37 +410,48 @@ static inline void cg_dispatch_ggml_gemv(
     uint32_t in_dim,
     uint32_t add_residual
 ) {
-    const float* bias_ptr = b ? b : m->dummy_bias;
-    uint32_t has_b = b ? 1u : 0u;
-    size_t rb = cg_ggml_row_bytes(ggml_kind, in_dim);
-    int can_dp4a = (m->buf_xq != NULL && m->buf_q8_1_ds != NULL && in_dim > 0u && in_dim <= m->buf_xq_cap);
-    if (can_dp4a &&
-        ((ggml_kind == CG_GGML_Q4_0 && (in_dim & 31u) == 0u) ||
-         (ggml_kind == CG_GGML_Q8_0 && (in_dim & 31u) == 0u) ||
-         (ggml_kind == CG_GGML_Q4_K && (in_dim & 255u) == 0u) ||
-         (ggml_kind == CG_GGML_Q6_K && (in_dim & 255u) == 0u))) {
-        uint32_t n_blk32 = in_dim >> 5;
-        uint32_t q_blocks = (n_blk32 + 3u) / 4u;
-        uint32_t gemv_blocks = (out_dim + 3u) / 4u;
-        cg_launch_pdl_ex(m, dim3(q_blocks), dim3(128u), ck_quantize_x_q8_1,
-                         x, m->buf_xq, m->buf_q8_1_ds, in_dim);
-        if (ggml_kind == CG_GGML_Q4_0) {
-            cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_q4_0_dp4a,
-                             m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
-        } else if (ggml_kind == CG_GGML_Q8_0) {
-            cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_q8_0_dp4a,
-                             m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
-        } else if (ggml_kind == CG_GGML_Q4_K) {
-            cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_q4_k_dp4a,
-                             m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
-        } else {
-            cg_launch_pdl_ex(m, dim3(gemv_blocks), dim3(128u), ck_gemv_ggml_q6_k_dp4a,
-                             m->buf_xq, m->buf_q8_1_ds, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
-        }
+    cg_dispatch_ggml_gemv_ex(m, ggml_kind, x, w, b, y, out_dim, in_dim, add_residual, NULL);
+}
+
+static inline void cg_launch_gemv_spec_ex(
+    CudaGraphModel* m,
+    CgWeightSpec spec,
+    const float* x,
+    const void* w,
+    const void* s,
+    const float* b,
+    float* y,
+    uint32_t out_dim,
+    uint32_t in_dim,
+    uint32_t add_residual,
+    int* io_ggml_q8_ready
+) {
+    if (spec.mode == PRISM_METAL_QUANT_GGML) {
+        cg_dispatch_ggml_gemv_ex(m, spec.ggml_kind, x, (const uint8_t*)w, b, y, out_dim, in_dim, add_residual, io_ggml_q8_ready);
         return;
     }
-    ck_gemv_ggml_4w<<<(out_dim + 3u) / 4u, 128, 0, m->stream>>>(
-        ggml_kind, x, w, bias_ptr, y, out_dim, in_dim, rb, has_b, add_residual);
+    if (cg_is_repack_sentinel(m, w)) {
+        fprintf(stderr, "[prism_hal_cuda] FATAL: sentinel reached raw fallback kernel\n");
+        return;
+    }
+    if (spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128 || spec.mode == PRISM_METAL_QUANT_W8) {
+        if (io_ggml_q8_ready) *io_ggml_q8_ready = 0;
+        cg_launch_gemv(m, x, (const uint8_t*)w, (const __half*)s, b, y, out_dim, in_dim,
+                       (spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128) ? 1u : 0u, add_residual);
+        return;
+    }
+    const float* bias_ptr = b ? b : m->dummy_bias;
+    uint32_t has_b = b ? 1u : 0u;
+    uint32_t gs = m->cfg.group_size;
+    uint32_t gpr = (in_dim + gs - 1u) / gs;
+    if (spec.mode == PRISM_METAL_QUANT_NVFP4_E2M1) {
+        cg_launch_pdl_ex(m, dim3((out_dim + 3u) / 4u), dim3(128u), ck_gemv_nvfp4_4w,
+                         x, (const uint8_t*)w, s, bias_ptr, y, out_dim, in_dim, gs, gpr, 0u, has_b, add_residual);
+    } else {
+        cg_launch_pdl_ex(m, dim3((out_dim + 3u) / 4u), dim3(128u), ck_gemv_fp8_4w,
+                         x, (const uint8_t*)w, s, bias_ptr, y, out_dim, in_dim, gs, gpr,
+                         (spec.mode == PRISM_METAL_QUANT_FP8_UE8M0) ? 1u : 0u, has_b, add_residual);
+    }
 }
 
 static inline void cg_launch_gemv_spec(
@@ -261,27 +466,39 @@ static inline void cg_launch_gemv_spec(
     uint32_t in_dim,
     uint32_t add_residual
 ) {
-    if (spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128 || spec.mode == PRISM_METAL_QUANT_W8) {
-        cg_launch_gemv(m, x, (const uint8_t*)w, (const __half*)s, b, y, out_dim, in_dim,
-                       (spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128) ? 1u : 0u, add_residual);
+    cg_launch_gemv_spec_ex(m, spec, x, w, s, b, y, out_dim, in_dim, add_residual, NULL);
+}
+
+static inline void cg_launch_gemv_slot_ex(
+    CudaGraphModel* m,
+    CgWeightSpec spec,
+    int q8_ready,
+    int* io_ggml_q8_ready,
+    const float* x_raw,
+    const float* x_wht,
+    const void* w,
+    const void* s,
+    const float* b,
+    float* y,
+    uint32_t out_dim,
+    uint32_t in_dim,
+    uint32_t add_residual
+) {
+    if (spec.mode != PRISM_METAL_QUANT_GGML && cg_is_repack_sentinel(m, w)) {
+        fprintf(stderr, "[prism_hal_cuda] FATAL: sentinel reached raw fallback kernel\n");
         return;
     }
-    const float* bias_ptr = b ? b : m->dummy_bias;
-    uint32_t has_b = b ? 1u : 0u;
-    if (spec.mode == PRISM_METAL_QUANT_GGML) {
-        cg_dispatch_ggml_gemv(m, spec.ggml_kind, x, (const uint8_t*)w, b, y, out_dim, in_dim, add_residual);
+    int uses_wht = cg_spec_uses_wht(spec);
+    if (q8_ready && uses_wht && cg_can_dp4a(m, out_dim, in_dim, spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128)) {
+        if (cg_is_repack_sentinel(m, w)) {
+            fprintf(stderr, "[prism_hal_cuda] FATAL: sentinel reached raw fallback kernel\n");
+            return;
+        }
+        cg_launch_gemv_prequant(m, (const uint8_t*)w, (const __half*)s, b, y, out_dim, in_dim,
+                                (spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128) ? 1u : 0u, add_residual);
         return;
     }
-    uint32_t gs = m->cfg.group_size;
-    uint32_t gpr = (in_dim + gs - 1u) / gs;
-    if (spec.mode == PRISM_METAL_QUANT_NVFP4_E2M1) {
-        cg_launch_pdl_ex(m, dim3((out_dim + 3u) / 4u), dim3(128u), ck_gemv_nvfp4_4w,
-                         x, (const uint8_t*)w, s, bias_ptr, y, out_dim, in_dim, gs, gpr, 0u, has_b, add_residual);
-    } else {
-        cg_launch_pdl_ex(m, dim3((out_dim + 3u) / 4u), dim3(128u), ck_gemv_fp8_4w,
-                         x, (const uint8_t*)w, s, bias_ptr, y, out_dim, in_dim, gs, gpr,
-                         (spec.mode == PRISM_METAL_QUANT_FP8_UE8M0) ? 1u : 0u, has_b, add_residual);
-    }
+    cg_launch_gemv_spec_ex(m, spec, uses_wht ? x_wht : x_raw, w, s, b, y, out_dim, in_dim, add_residual, io_ggml_q8_ready);
 }
 
 static inline void cg_launch_gemv_slot(
@@ -298,16 +515,10 @@ static inline void cg_launch_gemv_slot(
     uint32_t in_dim,
     uint32_t add_residual
 ) {
-    int uses_wht = cg_spec_uses_wht(spec);
-    if (q8_ready && uses_wht && cg_can_dp4a(m, out_dim, in_dim, spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128)) {
-        cg_launch_gemv_prequant(m, (const uint8_t*)w, (const __half*)s, b, y, out_dim, in_dim,
-                                (spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128) ? 1u : 0u, add_residual);
-        return;
-    }
-    cg_launch_gemv_spec(m, spec, uses_wht ? x_wht : x_raw, w, s, b, y, out_dim, in_dim, add_residual);
+    cg_launch_gemv_slot_ex(m, spec, q8_ready, NULL, x_raw, x_wht, w, s, b, y, out_dim, in_dim, add_residual);
 }
 
-static inline void cg_launch_gemm_batch_spec(
+static inline void cg_launch_gemm_batch_spec_ex(
     CudaGraphModel* m,
     CgWeightSpec spec,
     const float* x,
@@ -318,13 +529,64 @@ static inline void cg_launch_gemm_batch_spec(
     uint32_t out_dim,
     uint32_t in_dim,
     uint32_t add_residual,
-    uint32_t batch_size
+    uint32_t batch_size,
+    int* io_ggml_q8_batch_ready
 ) {
     if (batch_size <= 1u) {
         cg_launch_gemv_spec(m, spec, x, w, s, b, y, out_dim, in_dim, add_residual);
         return;
     }
+    if (spec.mode == PRISM_METAL_QUANT_GGML && batch_size <= CG_BATCH_DP4A_MAX_B) {
+        if (cg_try_launch_repacked_gemm_batch(
+                m, spec.ggml_kind, x, (const uint8_t*)w, b, y, out_dim, in_dim,
+                add_residual, batch_size, io_ggml_q8_batch_ready)) {
+            return;
+        }
+        if (cg_is_repack_sentinel(m, w)) {
+            fprintf(stderr, "[prism_hal_cuda] FATAL: sentinel reached raw fallback kernel\n");
+            return;
+        }
+        if (cg_dispatch_ggml_batch_dp4a_ex(
+                m, spec.ggml_kind, x, (const uint8_t*)w, b, y, out_dim, in_dim,
+                add_residual, batch_size, io_ggml_q8_batch_ready)) {
+            return;
+        }
+    }
+    if (spec.mode != PRISM_METAL_QUANT_GGML && cg_is_repack_sentinel(m, w)) {
+        fprintf(stderr, "[prism_hal_cuda] FATAL: sentinel reached raw fallback kernel\n");
+        return;
+    }
+    if (spec.mode == PRISM_METAL_QUANT_W8 && batch_size <= 16u &&
+        cg_can_dp4a(m, out_dim, in_dim, 0u)) {
+        uint32_t gpr = (in_dim + m->cfg.group_size - 1u) / m->cfg.group_size;
+        const float* bias_ptr = b ? b : m->dummy_bias;
+        uint32_t has_b = b ? 1u : 0u;
+        ck_quantize_q8_64<<<dim3(in_dim >> 6, batch_size), 32, 0, m->stream>>>(x, m->buf_xq, m->buf_xs, in_dim);
+        if (batch_size <= 8u) {
+            dim3 grid((out_dim + 7u) / 8u, 1u);
+            ck_gemm_w8_dp4a_batch<<<grid, 128, 0, m->stream>>>(
+                m->buf_xq, m->buf_xs, (const int8_t*)w, (const __half*)s, bias_ptr, y,
+                out_dim, in_dim, gpr, has_b, add_residual, batch_size);
+        } else {
+            dim3 grid((out_dim + 3u) / 4u, 1u);
+            ck_gemm_w8_dp4a_batch16<<<grid, 128, 0, m->stream>>>(
+                m->buf_xq, m->buf_xs, (const int8_t*)w, (const __half*)s, bias_ptr, y,
+                out_dim, in_dim, gpr, has_b, add_residual, batch_size);
+        }
+        return;
+    }
     if (cg_cublaslt_prefill_spec(m, spec, x, (const uint8_t*)w, s, b, y, out_dim, in_dim, add_residual, batch_size)) {
+        return;
+    }
+    if (spec.mode == PRISM_METAL_QUANT_GGML) {
+        if (cg_try_launch_repacked_gemm_batch(
+                m, spec.ggml_kind, x, (const uint8_t*)w, b, y, out_dim, in_dim,
+                add_residual, batch_size, io_ggml_q8_batch_ready)) {
+            return;
+        }
+    }
+    if (cg_is_repack_sentinel(m, w)) {
+        fprintf(stderr, "[prism_hal_cuda] FATAL: sentinel reached raw fallback kernel\n");
         return;
     }
     if (spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128 || spec.mode == PRISM_METAL_QUANT_W8) {
@@ -353,6 +615,47 @@ static inline void cg_launch_gemm_batch_spec(
     }
 }
 
+static inline void cg_launch_gemm_batch_spec(
+    CudaGraphModel* m,
+    CgWeightSpec spec,
+    const float* x,
+    const void* w,
+    const void* s,
+    const float* b,
+    float* y,
+    uint32_t out_dim,
+    uint32_t in_dim,
+    uint32_t add_residual,
+    uint32_t batch_size
+) {
+    cg_launch_gemm_batch_spec_ex(m, spec, x, w, s, b, y, out_dim, in_dim, add_residual, batch_size, NULL);
+}
+
+static inline void cg_launch_gemm_batch_slot_ex(
+    CudaGraphModel* m,
+    CgWeightSpec spec,
+    int* io_ggml_q8_batch_ready,
+    const float* x_raw,
+    const float* x_wht,
+    const void* w,
+    const void* s,
+    const float* b,
+    float* y,
+    uint32_t out_dim,
+    uint32_t in_dim,
+    uint32_t add_residual,
+    uint32_t batch_size
+) {
+    if (spec.mode != PRISM_METAL_QUANT_GGML && cg_is_repack_sentinel(m, w)) {
+        fprintf(stderr, "[prism_hal_cuda] FATAL: sentinel reached raw fallback kernel\n");
+        return;
+    }
+    int uses_wht = cg_spec_uses_wht(spec);
+    cg_launch_gemm_batch_spec_ex(
+        m, spec, uses_wht ? x_wht : x_raw, w, s, b, y, out_dim, in_dim, add_residual, batch_size,
+        uses_wht ? NULL : io_ggml_q8_batch_ready);
+}
+
 static inline void cg_launch_gemm_batch_slot(
     CudaGraphModel* m,
     CgWeightSpec spec,
@@ -367,21 +670,26 @@ static inline void cg_launch_gemm_batch_slot(
     uint32_t add_residual,
     uint32_t batch_size
 ) {
-    cg_launch_gemm_batch_spec(
-        m, spec, cg_spec_uses_wht(spec) ? x_wht : x_raw, w, s, b, y, out_dim, in_dim, add_residual, batch_size);
+    cg_launch_gemm_batch_slot_ex(m, spec, NULL, x_raw, x_wht, w, s, b, y, out_dim, in_dim, add_residual, batch_size);
 }
 
 static inline int cg_has_separate_lm_head(const CudaGraphModel* m) {
-    return (m->lm_head_w && (!cg_spec_has_scales(m->lm_head_spec) || m->lm_head_s)) ? 1 : 0;
+    return (m && m->has_separate_lm_head && m->lm_head_w &&
+            (!cg_spec_has_scales(m->lm_head_spec) || m->lm_head_s)) ? 1 : 0;
+}
+
+static inline void cg_launch_lm_head_single_ex(CudaGraphModel* m, int ggml_q8_ready) {
+    uint32_t h = m->cfg.hidden_size;
+    if (cg_has_separate_lm_head(m)) {
+        int q8r = ggml_q8_ready;
+        cg_launch_gemv_spec_ex(m, m->lm_head_spec, m->buf_norm, m->lm_head_w, m->lm_head_s, NULL, m->buf_logits, m->cfg.vocab_size, h, 0u, &q8r);
+    } else if (m->embed_f16) {
+        ck_gemv_f16_4w<<<(m->cfg.vocab_size + 7u) / 8u, 128, 0, m->stream>>>(m->buf_norm, m->embed_f16, m->buf_logits, m->cfg.vocab_size, h);
+    }
 }
 
 static inline void cg_launch_lm_head_single(CudaGraphModel* m) {
-    uint32_t h = m->cfg.hidden_size;
-    if (cg_has_separate_lm_head(m)) {
-        cg_launch_gemv_spec(m, m->lm_head_spec, m->buf_norm, m->lm_head_w, m->lm_head_s, NULL, m->buf_logits, m->cfg.vocab_size, h, 0u);
-    } else {
-        ck_gemv_f16_4w<<<(m->cfg.vocab_size + 7u) / 8u, 128, 0, m->stream>>>(m->buf_norm, m->embed_f16, m->buf_logits, m->cfg.vocab_size, h);
-    }
+    cg_launch_lm_head_single_ex(m, 0);
 }
 
 __global__ __launch_bounds__(128, 4) void ck_gemm_f16_lm_head_batch(
@@ -415,26 +723,35 @@ __global__ __launch_bounds__(128, 4) void ck_gemm_f16_lm_head_batch(
             float2 b = __half22float2(h2[1]);
             float2 c = __half22float2(h2[2]);
             float2 d = __half22float2(h2[3]);
-            for (uint32_t t = 0u; t < nb; ++t) {
-                const float4* X4 = reinterpret_cast<const float4*>(X + (size_t)(b0 + t) * in_dim);
-                float4 xa = __ldg(&X4[i * 2u]);
-                float4 xb = __ldg(&X4[i * 2u + 1u]);
-                acc[t] += a.x * xa.x + a.y * xa.y + b.x * xa.z + b.y * xa.w
-                        + c.x * xb.x + c.y * xb.y + d.x * xb.z + d.y * xb.w;
+            #pragma unroll
+            for (uint32_t t = 0u; t < 16u; ++t) {
+                if (t < nb) {
+                    const float4* X4 = reinterpret_cast<const float4*>(X + (size_t)(b0 + t) * in_dim);
+                    float4 xa = __ldg(&X4[i * 2u]);
+                    float4 xb = __ldg(&X4[i * 2u + 1u]);
+                    acc[t] += a.x * xa.x + a.y * xa.y + b.x * xa.z + b.y * xa.w
+                            + c.x * xb.x + c.y * xb.y + d.x * xb.z + d.y * xb.w;
+                }
             }
         }
     } else {
         for (uint32_t i = lane; i < in_dim; i += 32u) {
             float wv = __half2float(__ldg(&Wrow[i]));
-            for (uint32_t t = 0u; t < nb; ++t) {
-                acc[t] = fmaf(wv, __ldg(&X[(size_t)(b0 + t) * in_dim + i]), acc[t]);
+            #pragma unroll
+            for (uint32_t t = 0u; t < 16u; ++t) {
+                if (t < nb) {
+                    acc[t] = fmaf(wv, __ldg(&X[(size_t)(b0 + t) * in_dim + i]), acc[t]);
+                }
             }
         }
     }
-    for (uint32_t t = 0u; t < nb; ++t) {
-        float s = cg_warp_sum(acc[t]);
-        if (lane == 0u) {
-            Y[(size_t)(b0 + t) * out_dim + row] = s;
+    #pragma unroll
+    for (uint32_t t = 0u; t < 16u; ++t) {
+        if (t < nb) {
+            float s = cg_warp_sum(acc[t]);
+            if (lane == 0u) {
+                Y[(size_t)(b0 + t) * out_dim + row] = s;
+            }
         }
     }
 }
@@ -450,10 +767,37 @@ static inline void cg_launch_lm_head_batch(
         cg_launch_gemm_batch_spec(
             m, m->lm_head_spec, x_in, m->lm_head_w, m->lm_head_s, NULL,
             y_out, m->cfg.vocab_size, h, 0u, batch_size);
-    } else if (batch_size <= 1u) {
+    } else if (m->embed_f16 && batch_size <= 1u) {
         ck_gemv_f16_4w<<<(m->cfg.vocab_size + 7u) / 8u, 128, 0, m->stream>>>(
             x_in, m->embed_f16, y_out, m->cfg.vocab_size, h);
-    } else {
+    } else if (m->embed_f16) {
+        if (batch_size >= 8u && m->buf_tc_x_f16 != NULL &&
+            (size_t)batch_size * h <= m->buf_tc_x_cap) {
+            ensure_cublaslt_loaded();
+            if (g_cublaslt.ready) {
+                const CgCublasLtCacheEntry* entry = cg_cublaslt_cache_get(
+                    &m->cublas_cache, m->cfg.vocab_size, h, batch_size, m->cfg.vocab_size,
+                    PRISM_CUDA_R_16F, PRISM_CUDA_R_16F, PRISM_CUBLAS_COMPUTE_32F, NULL, NULL);
+                if (entry) {
+                    size_t x_elems = (size_t)batch_size * h;
+                    uint32_t x_blocks = (uint32_t)(((x_elems + 3ull) / 4ull + 255ull) / 256ull);
+                    ck_f32_to_f16_vec<<<x_blocks, 256, 0, m->stream>>>(x_in, m->buf_tc_x_f16, x_elems);
+                    float alpha = 1.0f;
+                    float beta = 0.0f;
+                    if (g_cublaslt.matmul(
+                            g_cublaslt.handle, entry->op_desc, &alpha,
+                            m->embed_f16, entry->a_desc,
+                            m->buf_tc_x_f16, entry->b_desc, &beta,
+                            y_out, entry->c_desc,
+                            y_out, entry->c_desc,
+                            &entry->algo,
+                            g_cublaslt.workspace, g_cublaslt.workspace_bytes,
+                            m->stream) == 0) {
+                        return;
+                    }
+                }
+            }
+        }
         dim3 grid((m->cfg.vocab_size + 3u) / 4u, (batch_size + 15u) / 16u);
         ck_gemm_f16_lm_head_batch<<<grid, 128, 0, m->stream>>>(
             x_in, m->embed_f16, y_out, m->cfg.vocab_size, h, batch_size);
@@ -485,7 +829,7 @@ static inline void cg_launch_act_mul(
     }
 }
 
-static inline void cg_prep_norm_inputs(
+static inline void cg_prep_norm_inputs_ex(
     CudaGraphModel* m,
     const float* x_in,
     const float* norm_w,
@@ -495,12 +839,15 @@ static inline void cg_prep_norm_inputs(
     int need_raw,
     int need_wht,
     int try_fused_q8,
+    int try_ggml_q8,
     const float** out_raw,
     const float** out_wht,
-    int* out_q8_ready
+    int* out_q8_ready,
+    int* out_ggml_q8_ready
 ) {
     float eps = m->cfg.rms_norm_eps;
     *out_q8_ready = 0;
+    if (out_ggml_q8_ready) *out_ggml_q8_ready = 0;
     if (need_wht && !need_raw) {
         if (try_fused_q8 && batch_size == 1u) {
             cg_launch_pdl_ex(m, dim3(1u), dim3(256u), ck_rmsnorm_wht128_q8,
@@ -515,8 +862,15 @@ static inline void cg_prep_norm_inputs(
         return;
     }
     if (need_raw && !need_wht) {
-        cg_launch_pdl_ex(m, dim3(batch_size), dim3(256u), ck_rmsnorm_wht,
-                         x_in, norm_w, m->buf_norm, h, eps, 1u);
+        if (try_ggml_q8 && batch_size == 1u && out_ggml_q8_ready &&
+            m->buf_xq && m->buf_q8_1_ds && h <= m->buf_xq_cap && (h & 31u) == 0u) {
+            cg_launch_pdl_ex(m, dim3(1u), dim3(256u), ck_rmsnorm_q8_1,
+                             x_in, norm_w, m->buf_norm, m->buf_xq, m->buf_q8_1_ds, h, eps);
+            *out_ggml_q8_ready = 1;
+        } else {
+            cg_launch_pdl_ex(m, dim3(batch_size), dim3(256u), ck_rmsnorm_wht,
+                             x_in, norm_w, m->buf_norm, h, eps, 1u);
+        }
         *out_raw = m->buf_norm;
         *out_wht = m->buf_norm;
         return;
@@ -532,6 +886,24 @@ static inline void cg_prep_norm_inputs(
     }
     *out_raw = m->buf_norm_raw;
     *out_wht = m->buf_norm;
+}
+
+static inline void cg_prep_norm_inputs(
+    CudaGraphModel* m,
+    const float* x_in,
+    const float* norm_w,
+    uint32_t h,
+    uint32_t h_wht,
+    uint32_t batch_size,
+    int need_raw,
+    int need_wht,
+    int try_fused_q8,
+    const float** out_raw,
+    const float** out_wht,
+    int* out_q8_ready
+) {
+    cg_prep_norm_inputs_ex(m, x_in, norm_w, h, h_wht, batch_size, need_raw, need_wht,
+                           try_fused_q8, 0, out_raw, out_wht, out_q8_ready, NULL);
 }
 
 static inline int cg_host_stage_acquire_chunk(CudaGraphModel* m, uint32_t* out_chunk) {
@@ -597,6 +969,53 @@ __global__ void ck_fill_resident_ggml_descs(
     d.gate_w = gate_up_all + (size_t)eid * (size_t)(2u * mi) * gu_row_bytes;
     d.up_w = d.gate_w;
     d.down_w = down_all + (size_t)eid * (size_t)h * dn_row_bytes;
+    d.gate_bias = gate_bias_all ? (gate_bias_all + (size_t)eid * mi) : NULL;
+    d.up_bias = up_bias_all ? (up_bias_all + (size_t)eid * mi) : NULL;
+    d.down_bias = down_bias_all ? (down_bias_all + (size_t)eid * h) : NULL;
+    d.gate_ggml_kind = gu_ggml_kind;
+    d.up_ggml_kind = gu_ggml_kind;
+    d.down_ggml_kind = dn_ggml_kind;
+    d.split_gate_up = 0u;
+    d.interleaved_gate_up = interleaved_gate_up;
+    d.gate_row_bytes = gu_row_bytes;
+    d.up_row_bytes = gu_row_bytes;
+    d.down_row_bytes = dn_row_bytes;
+    descs[k] = d;
+}
+
+__global__ void ck_fill_cached_ggml_descs(
+    const uint32_t* __restrict__ top_idx,
+    const int32_t* __restrict__ slot_map,
+    CgExtExpertExecDesc* __restrict__ descs,
+    const uint8_t* __restrict__ vram_gate_up,
+    const uint8_t* __restrict__ vram_down,
+    const uint8_t* __restrict__ host_gate_up,
+    const uint8_t* __restrict__ host_down,
+    const float* __restrict__ gate_bias_all,
+    const float* __restrict__ up_bias_all,
+    const float* __restrict__ down_bias_all,
+    uint32_t gu_ggml_kind,
+    uint32_t dn_ggml_kind,
+    uint32_t interleaved_gate_up,
+    size_t gu_row_bytes,
+    size_t dn_row_bytes,
+    uint32_t mi,
+    uint32_t h,
+    uint32_t tk
+) {
+    uint32_t k = threadIdx.x;
+    if (k >= tk) return;
+    uint32_t eid = top_idx[k];
+    int32_t slot = slot_map[k];
+    const uint8_t* gu_base = (slot >= 0) ? vram_gate_up : host_gate_up;
+    const uint8_t* dn_base = (slot >= 0) ? vram_down : host_down;
+    uint32_t idx = (slot >= 0)
+        ? (uint32_t)slot
+        : ((slot <= -2) ? (uint32_t)(-slot - 2) : eid);
+    CgExtExpertExecDesc d;
+    d.gate_w = gu_base + (size_t)idx * (size_t)(2u * mi) * gu_row_bytes;
+    d.up_w = d.gate_w;
+    d.down_w = dn_base + (size_t)idx * (size_t)h * dn_row_bytes;
     d.gate_bias = gate_bias_all ? (gate_bias_all + (size_t)eid * mi) : NULL;
     d.up_bias = up_bias_all ? (up_bias_all + (size_t)eid * mi) : NULL;
     d.down_bias = down_bias_all ? (down_bias_all + (size_t)eid * h) : NULL;
@@ -739,10 +1158,15 @@ static int cg_ext_fetch_and_upload_misses(
     uint32_t layer_idx,
     const CudaLayerState* lb,
     uint32_t miss_n,
-    int32_t* out_slots
+    int32_t* out_slots,
+    int skip_stream_wait = 0,
+    int defer_stream_wait_event = 0
 ) {
     if (!m || !lb || !m->ext_moe_fetch_fn || miss_n == 0u || miss_n > 256u || !out_slots) {
         return -1;
+    }
+    if (m->ext_moe_prefetch_async_fn) {
+        (void)m->ext_moe_prefetch_async_fn(m->ext_moe_user_ctx, layer_idx, m->h_ext_miss_ids, miss_n, 0u);
     }
     if (m->ext_moe_fetch_fn(m->ext_moe_user_ctx, layer_idx, m->h_ext_miss_ids, miss_n, m->h_ext_miss_slices) != 0) {
         return -1;
@@ -794,8 +1218,9 @@ static int cg_ext_fetch_and_upload_misses(
     int use_stage = (m->h_ext_stage_buf != NULL && total_copy <= m->ext_stage_cap) ? 1 : 0;
     int async_copy = cg_ext_ensure_copy_sync(m);
     cudaStream_t xfer = async_copy ? m->copy_stream : m->stream;
-    if (async_copy && ((use_stage && cudaStreamSynchronize(m->copy_stream) != cudaSuccess) ||
-                       !cg_ext_wait_router_on_copy(m))) {
+    if (async_copy && !skip_stream_wait &&
+        ((use_stage && cudaStreamSynchronize(m->copy_stream) != cudaSuccess) ||
+         !cg_ext_wait_router_on_copy(m))) {
         if (m->ext_moe_release_fn) m->ext_moe_release_fn(m->ext_moe_user_ctx);
         return -1;
     }
@@ -852,9 +1277,16 @@ static int cg_ext_fetch_and_upload_misses(
 
     cudaError_t sync_err = cudaSuccess;
     if (async_copy && err == cudaSuccess) {
-        sync_err = cudaEventRecord(m->copy_done_event, m->copy_stream);
-        if (sync_err == cudaSuccess && !use_stage) sync_err = cudaEventSynchronize(m->copy_done_event);
-        if (sync_err == cudaSuccess) sync_err = cudaStreamWaitEvent(m->stream, m->copy_done_event, 0);
+        if (!use_stage) {
+            sync_err = cudaEventRecord(m->copy_done_event, m->copy_stream);
+            if (sync_err == cudaSuccess) sync_err = cudaEventSynchronize(m->copy_done_event);
+            if (sync_err == cudaSuccess && !defer_stream_wait_event) {
+                sync_err = cudaStreamWaitEvent(m->stream, m->copy_done_event, 0);
+            }
+        } else if (!defer_stream_wait_event) {
+            sync_err = cudaEventRecord(m->copy_done_event, m->copy_stream);
+            if (sync_err == cudaSuccess) sync_err = cudaStreamWaitEvent(m->stream, m->copy_done_event, 0);
+        }
     } else if (err == cudaSuccess && !use_stage) {
         sync_err = cudaStreamSynchronize(m->stream);
     }
@@ -864,33 +1296,152 @@ static int cg_ext_fetch_and_upload_misses(
     return (err == cudaSuccess && sync_err == cudaSuccess) ? 0 : -1;
 }
 
-static int cg_exec_external_tiered_moe_token(
+typedef struct CgExtTokenAsyncState {
+    int async_copy;
+    int has_lookahead;
+    uint32_t next_layer_idx;
+} CgExtTokenAsyncState;
+
+typedef struct CgExtBatchAsyncState {
+    int async_copy;
+} CgExtBatchAsyncState;
+
+static inline int cg_ext_launch_lookahead_router_token(
+    CudaGraphModel* m,
+    const CudaLayerState* lb,
+    const float* r_in,
+    uint32_t* out_next_layer_idx
+) {
+    if (out_next_layer_idx) *out_next_layer_idx = UINT32_MAX;
+    if (!m || !lb || !r_in || m->capturing_graph) return 0;
+    if (!m->ext_moe_prefetch_async_fn ||
+        !m->d_lookahead_logits || !m->d_lookahead_top_idx ||
+        !m->d_lookahead_top_w || !m->h_lookahead_top_idx_pinned) {
+        return 0;
+    }
+    uint32_t next_l = lb->next_ext_moe_layer_idx;
+    if (next_l == UINT32_MAX || next_l >= m->cfg.num_layers) return 0;
+    const CudaLayerState* next_lb = &m->layers[next_l];
+    if (!next_lb->moe_router_proj_f16) return 0;
+    PrismMetalModelConfig c = m->cfg;
+    uint32_t ne = c.moe_num_experts;
+    uint32_t tk = c.moe_top_k;
+    uint32_t h = c.hidden_size;
+    if (ne == 0u || ne > 1024u || tk == 0u || tk > 16u) return 0;
+    uint32_t no_norm_tk = (c.attn_flags & 32u) ? 1u : 0u;
+    ck_gemv_f16_4w<<<(ne + 7u) / 8u, 128, 0, m->stream>>>(
+        r_in, next_lb->moe_router_proj_f16, m->d_lookahead_logits, ne, h);
+    if (next_lb->moe_router_linear_bias) {
+        ck_add_bias_batch<<<(ne + 255u) / 256u, 256, 0, m->stream>>>(
+            m->d_lookahead_logits, next_lb->moe_router_linear_bias, ne, 1u);
+    }
+    if (ne > 256u) {
+        ck_sparse_router_topk_large<<<1, 32, 0, m->stream>>>(
+            m->d_lookahead_logits, next_lb->moe_router_bias, next_lb->moe_per_expert_scale,
+            m->d_lookahead_top_idx, m->d_lookahead_top_w, ne, tk, next_lb->eff_moe_mode, no_norm_tk);
+    } else {
+        ck_sparse_router_topk<<<1, 32, 0, m->stream>>>(
+            m->d_lookahead_logits, next_lb->moe_router_bias, next_lb->moe_per_expert_scale,
+            m->d_lookahead_top_idx, m->d_lookahead_top_w, ne, tk, next_lb->eff_moe_mode, no_norm_tk);
+    }
+    if (out_next_layer_idx) *out_next_layer_idx = next_l;
+    return 1;
+}
+
+/* Phase 1 of Dual-Stream External Tiered MoE (single token):
+ * Optionally launches lightweight L+1 lookahead router into isolated scratch, records
+ * router_ready_event on m->stream, and queues non-blocking D2H on m->copy_stream so
+ * m->stream can immediately execute shared_expert in parallel with CPU + NVMe/RAM + PCIe H2D. */
+static int cg_ext_moe_token_begin_d2h(
+    CudaGraphModel* m,
+    const CudaLayerState* lb,
+    const float* lookahead_r_in,
+    CgExtTokenAsyncState* st
+) {
+    if (!m || !lb || !st || m->capturing_graph || !m->ext_moe_fetch_fn) return -1;
+    uint32_t tk = m->cfg.moe_top_k;
+    if (tk == 0u || tk > 16u || m->ext_pool_num_slots < tk || !m->h_moe_top_idx ||
+        !m->h_ext_descs || !m->d_ext_descs || !m->h_ext_miss_ids || !m->h_ext_miss_slices) {
+        return -1;
+    }
+    st->async_copy = 0;
+    st->has_lookahead = 0;
+    st->next_layer_idx = UINT32_MAX;
+    if (lookahead_r_in != NULL) {
+        st->has_lookahead = cg_ext_launch_lookahead_router_token(m, lb, lookahead_r_in, &st->next_layer_idx);
+    }
+    st->async_copy = cg_ext_ensure_copy_sync(m);
+    if (st->async_copy) {
+        if (!cg_ext_wait_router_on_copy(m)) return -1;
+        if (cudaMemcpyAsync(m->h_moe_top_idx, m->buf_moe_top_idx, (size_t)tk * sizeof(uint32_t),
+                            cudaMemcpyDeviceToHost, m->copy_stream) != cudaSuccess) {
+            return -1;
+        }
+        if (st->has_lookahead &&
+            cudaMemcpyAsync(m->h_lookahead_top_idx_pinned, m->d_lookahead_top_idx,
+                            (size_t)tk * sizeof(uint32_t), cudaMemcpyDeviceToHost, m->copy_stream) != cudaSuccess) {
+            return -1;
+        }
+        if (cudaEventRecord(m->copy_done_event, m->copy_stream) != cudaSuccess) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Phase 2 of Dual-Stream External Tiered MoE (single token):
+ * Syncs ONLY copy_done_event (never stalls for shared_expert on m->stream!), dispatches L+1
+ * speculative prefetch first, fetches & uploads L exact misses + descriptors on copy_stream,
+ * then orders m->stream via cudaStreamWaitEvent and launches routed expert kernels. */
+static int cg_ext_moe_token_finish_and_launch(
     CudaGraphModel* m,
     uint32_t layer_idx,
     const CudaLayerState* lb,
+    const CgExtTokenAsyncState* st,
     const float* exp_in_f32,
     float* out_dst
 ) {
-    if (!m || !lb || m->capturing_graph) return -1;
+    if (!m || !lb || !st || m->capturing_graph) return -1;
     PrismMetalModelConfig c = m->cfg;
     uint32_t h = c.hidden_size;
     uint32_t mi = c.moe_inter_dim;
     uint32_t tk = c.moe_top_k;
     uint32_t ne = c.moe_num_experts;
-    if (tk == 0u || tk > 16u || m->ext_pool_num_slots < tk || !m->h_moe_top_idx ||
-        !m->h_ext_descs || !m->d_ext_descs || !m->h_ext_miss_ids || !m->h_ext_miss_slices) {
-        return -1;
+    cudaStream_t xfer = st->async_copy ? m->copy_stream : m->stream;
+
+    if (st->async_copy) {
+        if (cudaEventSynchronize(m->copy_done_event) != cudaSuccess) return -1;
+    } else {
+        if (cudaMemcpyAsync(m->h_moe_top_idx, m->buf_moe_top_idx, (size_t)tk * sizeof(uint32_t),
+                            cudaMemcpyDeviceToHost, m->stream) != cudaSuccess) {
+            return -1;
+        }
+        if (st->has_lookahead &&
+            cudaMemcpyAsync(m->h_lookahead_top_idx_pinned, m->d_lookahead_top_idx,
+                            (size_t)tk * sizeof(uint32_t), cudaMemcpyDeviceToHost, m->stream) != cudaSuccess) {
+            return -1;
+        }
+        if (cudaStreamSynchronize(m->stream) != cudaSuccess) return -1;
     }
-    int async_copy = cg_ext_ensure_copy_sync(m);
-    cudaStream_t xfer = async_copy ? m->copy_stream : m->stream;
-    if (async_copy && !cg_ext_wait_router_on_copy(m)) return -1;
-    if (cudaMemcpyAsync(m->h_moe_top_idx, m->buf_moe_top_idx, (size_t)tk * sizeof(uint32_t),
-                        cudaMemcpyDeviceToHost, xfer) != cudaSuccess) return -1;
-    cudaError_t d2h_err = async_copy
-        ? ((cudaEventRecord(m->copy_done_event, m->copy_stream) == cudaSuccess)
-               ? cudaEventSynchronize(m->copy_done_event) : cudaErrorUnknown)
-        : cudaStreamSynchronize(m->stream);
-    if (d2h_err != cudaSuccess) return -1;
+
+    if (st->has_lookahead && m->ext_moe_prefetch_async_fn &&
+        st->next_layer_idx != UINT32_MAX && m->h_lookahead_top_idx_pinned) {
+        uint32_t la_ids[16];
+        uint32_t n_la = 0u;
+        for (uint32_t k = 0u; k < tk; ++k) {
+            uint32_t eid = m->h_lookahead_top_idx_pinned[k];
+            if (eid >= ne) eid = 0u;
+            if (cg_ext_hash_find(m, cg_ext_make_key(st->next_layer_idx, eid)) >= 0) continue;
+            int dup = 0;
+            for (uint32_t j = 0u; j < n_la; ++j) {
+                if (la_ids[j] == eid) { dup = 1; break; }
+            }
+            if (!dup && n_la < 16u) la_ids[n_la++] = eid;
+        }
+        if (n_la > 0u) {
+            (void)m->ext_moe_prefetch_async_fn(m->ext_moe_user_ctx, st->next_layer_idx, la_ids, n_la, 1u);
+        }
+    }
 
     m->ext_step_seq++;
     int32_t active_slots[16];
@@ -927,7 +1478,11 @@ static int cg_exec_external_tiered_moe_token(
 
     if (miss_n > 0u) {
         int32_t miss_slots[16];
-        if (cg_ext_fetch_and_upload_misses(m, layer_idx, lb, miss_n, miss_slots) != 0) {
+        /* When st->async_copy != 0, copy_done_event already proved L-1 completed on m->stream
+         * and copy_stream is idle, so skip_stream_wait=1 keeps shared_expert overlapped! */
+        if (cg_ext_fetch_and_upload_misses(
+                m, layer_idx, lb, miss_n, miss_slots,
+                st->async_copy ? 1 : 0, st->async_copy ? 1 : 0) != 0) {
             return -1;
         }
         for (uint32_t k = 0u; k < tk; ++k) {
@@ -964,8 +1519,8 @@ static int cg_exec_external_tiered_moe_token(
 
     if (cudaMemcpyAsync(m->d_ext_descs, m->h_ext_descs, (size_t)tk * sizeof(CgExtExpertExecDesc),
                         cudaMemcpyHostToDevice, xfer) != cudaSuccess) return -1;
-    if (async_copy && (cudaEventRecord(m->copy_done_event, m->copy_stream) != cudaSuccess ||
-                       cudaStreamWaitEvent(m->stream, m->copy_done_event, 0) != cudaSuccess)) return -1;
+    if (st->async_copy && (cudaEventRecord(m->copy_done_event, m->copy_stream) != cudaSuccess ||
+                           cudaStreamWaitEvent(m->stream, m->copy_done_event, 0) != cudaSuccess)) return -1;
     ck_moe_ggml_ext_gate_up<<<dim3((mi + 3u) / 4u, tk), 128, 0, m->stream>>>(
         exp_in_f32, m->d_ext_descs, m->buf_moe_act, mi, h, c.act_kind, c.swiglu_limit);
     ck_moe_ggml_ext_down_reduce<<<(h + 3u) / 4u, 128, 0, m->stream>>>(
@@ -973,27 +1528,42 @@ static int cg_exec_external_tiered_moe_token(
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
 
-static int cg_exec_external_tiered_moe_batch(
+static int cg_exec_external_tiered_moe_token(
     CudaGraphModel* m,
     uint32_t layer_idx,
     const CudaLayerState* lb,
-    const float* n_raw,
-    const float* n_wht,
-    uint32_t batch_size,
-    float post_mlp_scalar,
-    int dense_ran,
-    float* custom_out_dst = NULL
+    const float* exp_in_f32,
+    float* out_dst,
+    const float* lookahead_r_in = NULL
 ) {
-    if (!m || !lb || m->capturing_graph) return -1;
+    CgExtTokenAsyncState st;
+    if (cg_ext_moe_token_begin_d2h(m, lb, lookahead_r_in, &st) != 0) {
+        return -1;
+    }
+    return cg_ext_moe_token_finish_and_launch(m, layer_idx, lb, &st, exp_in_f32, out_dst);
+}
+
+/* Phase 1 of Dual-Stream External Tiered MoE (batch_size >= 2):
+ * Runs batch router on m->stream and kicks off non-blocking D2H of top_idx/top_w on m->copy_stream
+ * so m->stream can run shared_expert GEMM while CPU buckets experts & copy_stream uploads wave 0.
+ * Returns 1 if ready for Phase 2, 0 if batch scratch unavailable (caller falls back), -1 on error. */
+static int cg_ext_moe_batch_begin_d2h(
+    CudaGraphModel* m,
+    const CudaLayerState* lb,
+    const float* n_raw,
+    uint32_t batch_size,
+    CgExtBatchAsyncState* st
+) {
+    if (!m || !lb || !st || m->capturing_graph) return -1;
     PrismMetalModelConfig c = m->cfg;
     uint32_t h = c.hidden_size;
     uint32_t ne = c.moe_num_experts;
     uint32_t tk = c.moe_top_k;
-    uint32_t mi = c.moe_inter_dim;
-    float eps = c.rms_norm_eps;
     uint32_t no_norm_tk = (c.attn_flags & 32u) ? 1u : 0u;
+    uint32_t max_batch = (m->varlen_act_cap > CUDA_GRAPH_PREFILL_CHUNK)
+        ? m->varlen_act_cap : CUDA_GRAPH_PREFILL_CHUNK;
 
-    if (batch_size < 2u || batch_size > CUDA_GRAPH_PREFILL_CHUNK ||
+    if (batch_size < 2u || batch_size > max_batch ||
         ne == 0u || ne > 1024u || tk == 0u || tk > 16u || m->ext_pool_num_slots < tk ||
         !m->h_moe_dispatch_counts || !m->h_moe_dispatch_offsets ||
         !m->h_moe_dispatch_cursor || !m->h_moe_dispatch_active_experts ||
@@ -1027,13 +1597,53 @@ static int cg_exec_external_tiered_moe_batch(
             m->buf_moe_batch_top_idx, m->buf_moe_batch_top_w, ne, tk, lb->eff_moe_mode, no_norm_tk);
     }
 
+    st->async_copy = cg_ext_ensure_copy_sync(m);
+    if (st->async_copy) {
+        size_t bt_count = (size_t)batch_size * tk;
+        if (!cg_ext_wait_router_on_copy(m) ||
+            cudaMemcpyAsync(m->h_moe_batch_top_idx, m->buf_moe_batch_top_idx, bt_count * sizeof(uint32_t),
+                            cudaMemcpyDeviceToHost, m->copy_stream) != cudaSuccess ||
+            cudaMemcpyAsync(m->h_moe_batch_top_w, m->buf_moe_batch_top_w, bt_count * sizeof(float),
+                            cudaMemcpyDeviceToHost, m->copy_stream) != cudaSuccess ||
+            cudaEventRecord(m->copy_done_event, m->copy_stream) != cudaSuccess) {
+            return -1;
+        }
+    }
+    return 1;
+}
+
+static int cg_ext_moe_batch_finish_and_launch(
+    CudaGraphModel* m,
+    uint32_t layer_idx,
+    const CudaLayerState* lb,
+    const float* n_raw,
+    const float* n_wht,
+    uint32_t batch_size,
+    float post_mlp_scalar,
+    int dense_ran,
+    const CgExtBatchAsyncState* st,
+    float* custom_out_dst = NULL
+) {
+    if (!m || !lb || !st || m->capturing_graph) return -1;
+    PrismMetalModelConfig c = m->cfg;
+    uint32_t h = c.hidden_size;
+    uint32_t ne = c.moe_num_experts;
+    uint32_t tk = c.moe_top_k;
+    uint32_t mi = c.moe_inter_dim;
+    float eps = c.rms_norm_eps;
     size_t bt_count = (size_t)batch_size * tk;
-    if (cudaMemcpyAsync(m->h_moe_batch_top_idx, m->buf_moe_batch_top_idx, bt_count * sizeof(uint32_t),
-                        cudaMemcpyDeviceToHost, m->stream) != cudaSuccess ||
-        cudaMemcpyAsync(m->h_moe_batch_top_w, m->buf_moe_batch_top_w, bt_count * sizeof(float),
-                        cudaMemcpyDeviceToHost, m->stream) != cudaSuccess ||
-        cudaStreamSynchronize(m->stream) != cudaSuccess) {
-        return -1;
+    cudaStream_t xfer = st->async_copy ? m->copy_stream : m->stream;
+
+    if (st->async_copy) {
+        if (cudaEventSynchronize(m->copy_done_event) != cudaSuccess) return -1;
+    } else {
+        if (cudaMemcpyAsync(m->h_moe_batch_top_idx, m->buf_moe_batch_top_idx, bt_count * sizeof(uint32_t),
+                            cudaMemcpyDeviceToHost, m->stream) != cudaSuccess ||
+            cudaMemcpyAsync(m->h_moe_batch_top_w, m->buf_moe_batch_top_w, bt_count * sizeof(float),
+                            cudaMemcpyDeviceToHost, m->stream) != cudaSuccess ||
+            cudaStreamSynchronize(m->stream) != cudaSuccess) {
+            return -1;
+        }
     }
 
     uint32_t* counts = m->h_moe_dispatch_counts;
@@ -1072,13 +1682,15 @@ static int cg_exec_external_tiered_moe_batch(
     if (cudaMemsetAsync(m->buf_moe_batch_out, 0, (size_t)batch_size * h * sizeof(float), m->stream) != cudaSuccess) {
         return -1;
     }
+    int copy_stream_pending = 0;
     if (running_off > 0u) {
         if (cudaMemcpyAsync(m->buf_moe_bucket_tok, m->h_moe_bucket_tok, (size_t)running_off * sizeof(uint32_t),
-                            cudaMemcpyHostToDevice, m->stream) != cudaSuccess ||
+                            cudaMemcpyHostToDevice, xfer) != cudaSuccess ||
             cudaMemcpyAsync(m->buf_moe_bucket_w, m->h_moe_bucket_w, (size_t)running_off * sizeof(float),
-                            cudaMemcpyHostToDevice, m->stream) != cudaSuccess) {
+                            cudaMemcpyHostToDevice, xfer) != cudaSuccess) {
             return -1;
         }
+        if (st->async_copy) copy_stream_pending = 1;
     }
 
     const float* X_exp_all = cg_spec_uses_wht(lb->moe_gu_spec) ? n_wht : n_raw;
@@ -1113,14 +1725,22 @@ static int cg_exec_external_tiered_moe_batch(
             }
         }
         if (miss_n > 0u) {
-            if (cg_ext_fetch_and_upload_misses(m, layer_idx, lb, miss_n, miss_slots) != 0) {
+            int skip_wait = (w0 == 0u && st->async_copy) ? 1 : 0;
+            if (cg_ext_fetch_and_upload_misses(m, layer_idx, lb, miss_n, miss_slots, skip_wait, 0) != 0) {
                 return -1;
             }
+            copy_stream_pending = 0;
             for (uint32_t wi = 0u; wi < wn; ++wi) {
                 if (wave_slots[wi] < 0) {
                     wave_slots[wi] = miss_slots[-1 - wave_slots[wi]];
                 }
             }
+        } else if (copy_stream_pending) {
+            if (cudaEventRecord(m->copy_done_event, m->copy_stream) != cudaSuccess ||
+                cudaStreamWaitEvent(m->stream, m->copy_done_event, 0) != cudaSuccess) {
+                return -1;
+            }
+            copy_stream_pending = 0;
         }
         if (m->h_moe_cache_stats) {
             m->h_moe_cache_stats[0] += wave_hits;
@@ -1201,6 +1821,24 @@ static int cg_exec_external_tiered_moe_batch(
     return (cudaGetLastError() == cudaSuccess) ? 1 : -1;
 }
 
+static int cg_exec_external_tiered_moe_batch(
+    CudaGraphModel* m,
+    uint32_t layer_idx,
+    const CudaLayerState* lb,
+    const float* n_raw,
+    const float* n_wht,
+    uint32_t batch_size,
+    float post_mlp_scalar,
+    int dense_ran,
+    float* custom_out_dst = NULL
+) {
+    CgExtBatchAsyncState st;
+    int brc = cg_ext_moe_batch_begin_d2h(m, lb, n_raw, batch_size, &st);
+    if (brc <= 0) return brc;
+    return cg_ext_moe_batch_finish_and_launch(
+        m, layer_idx, lb, n_raw, n_wht, batch_size, post_mlp_scalar, dense_ran, &st, custom_out_dst);
+}
+
 static inline void cg_launch_moe_experts(
     CudaGraphModel* m,
     CudaLayerState* lb,
@@ -1227,20 +1865,24 @@ static inline void cg_launch_moe_experts(
     int exact_w8_pair = (lb->moe_gu_spec.mode == PRISM_METAL_QUANT_W8 &&
                          lb->moe_dn_spec.mode == PRISM_METAL_QUANT_W8);
 
-    int use_cache = (allow_w4_dp4a && exact_w4_pair && lb->moe_on_host &&
-                     lb->moe_cache_slots >= 4u &&
-                     gs == 64u && (h & 255u) == 0u && (mi & 63u) == 0u &&
-                     m->buf_xq && h <= m->buf_xq_cap && mi <= m->buf_xq_cap &&
-                     m->buf_moe_slot_map && m->buf_moe_need_fill);
+    int use_w4_dp4a_cache = (allow_w4_dp4a && exact_w4_pair && lb->moe_on_host && !lb->moe_external_tiered &&
+                             lb->moe_cache_slots >= 4u &&
+                             gs == 64u && (h & 255u) == 0u && (mi & 63u) == 0u &&
+                             m->buf_xq && h <= m->buf_xq_cap && mi <= m->buf_xq_cap &&
+                             m->buf_moe_slot_map && m->buf_moe_need_fill);
+    int use_generic_cache = (!use_w4_dp4a_cache && lb->moe_on_host && !lb->moe_external_tiered &&
+                             lb->moe_cache_slots >= 4u &&
+                             m->buf_moe_slot_map && m->buf_moe_need_fill);
+    int use_cache = (use_w4_dp4a_cache || use_generic_cache);
 
-    /* Path A-Cached: Pageable host-memory W4 MoE with VRAM ExpertCachePool + HOST_STAGE 1-2 miss fast-lane. */
+    /* Path A-Cached: Pageable host-memory MoE (W4, GGML, W8, FP8, NVFP4) with VRAM ExpertCachePool + HOST_STAGE fast-lane. */
     if (use_cache && lb->moe_host_is_pinned == 0u) {
-        size_t gu_w_e = cg_weight_bytes(2u * mi, h, 1u);
-        size_t gu_s_e = (size_t)(2u * mi) * g_h_m * sizeof(__half);
-        size_t dn_w_e = cg_weight_bytes(h, mi, 1u);
-        size_t dn_s_e = (size_t)h * g_m * sizeof(__half);
+        size_t gu_w_e = cg_spec_weight_bytes(lb->moe_gu_spec, 2u * mi, h);
+        size_t gu_s_e = cg_spec_scale_bytes(lb->moe_gu_spec, 2u * mi, h, gs);
+        size_t dn_w_e = cg_spec_weight_bytes(lb->moe_dn_spec, h, mi);
+        size_t dn_s_e = cg_spec_scale_bytes(lb->moe_dn_spec, h, mi, gs);
         if (!m->h_moe_top_idx || !m->h_moe_slot_map || !m->h_moe_need_fill || !m->h_moe_exec_slot_map ||
-            tk == 0u || tk > 16u) {
+            tk == 0u || tk > 16u || gu_w_e == 0u || dn_w_e == 0u) {
             goto pageable_uncached_fallback;
         }
         if (m->prefetch_done_event) {
@@ -1249,7 +1891,7 @@ static inline void cg_launch_moe_experts(
         ck_moe_cache_resolve<<<1, 32, 0, m->stream>>>(
             m->buf_moe_top_idx, lb->moe_cache_tags, lb->moe_cache_rr,
             m->buf_moe_slot_map, m->buf_moe_need_fill, m->d_moe_cache_stats, tk, lb->moe_cache_slots);
-        if (!q8_ready) {
+        if (use_w4_dp4a_cache && !q8_ready) {
             ck_quantize_q8_64<<<dim3(h >> 6, 1u), 32, 0, m->stream>>>(exp_in_f32, m->buf_xq, m->buf_xs, h);
             q8_ready = 1;
         }
@@ -1414,18 +2056,52 @@ static inline void cg_launch_moe_experts(
             }
         }
 
-        ck_moe_gate_up_w4_cached_dp4a<<<dim3((mi + 3u) / 4u, tk), 64, 0, m->stream>>>(
-            m->buf_xq, m->buf_xs,
-            lb->moe_cache_gu_w, lb->moe_cache_gu_s, host_gu_w_ptr, host_gu_s_ptr,
-            m->buf_moe_top_idx, m->buf_moe_slot_map, m->buf_moe_act, mi, h, g_h_m, c.act_kind, c.swiglu_limit);
-        if (cg_spec_uses_wht(lb->moe_dn_spec) && lb->moe_down_wht > 1u && (mi % lb->moe_down_wht) == 0u) {
-            cg_launch_wht_inplace(m, m->buf_moe_act, tk * mi, lb->moe_down_wht);
+        if (use_w4_dp4a_cache) {
+            ck_moe_gate_up_w4_cached_dp4a<<<dim3((mi + 3u) / 4u, tk), 64, 0, m->stream>>>(
+                m->buf_xq, m->buf_xs,
+                lb->moe_cache_gu_w, (const __half*)lb->moe_cache_gu_s, host_gu_w_ptr, host_gu_s_ptr,
+                m->buf_moe_top_idx, m->buf_moe_slot_map, m->buf_moe_act, mi, h, g_h_m, c.act_kind, c.swiglu_limit);
+            if (cg_spec_uses_wht(lb->moe_dn_spec) && lb->moe_down_wht > 1u && (mi % lb->moe_down_wht) == 0u) {
+                cg_launch_wht_inplace(m, m->buf_moe_act, tk * mi, lb->moe_down_wht);
+            }
+            ck_quantize_q8_64<<<dim3(mi >> 6, tk), 32, 0, m->stream>>>(m->buf_moe_act, m->buf_xq, m->buf_xs, mi);
+            ck_moe_down_reduce_w4_cached_dp4a<<<(h + 7u) / 8u, 128, 0, m->stream>>>(
+                m->buf_xq, m->buf_xs,
+                lb->moe_cache_dn_w, (const __half*)lb->moe_cache_dn_s, host_dn_w_ptr, host_dn_s_ptr,
+                m->buf_moe_top_idx, m->buf_moe_slot_map, m->buf_moe_top_w, out_dst, h, mi, g_m, tk);
+        } else if (lb->moe_gu_spec.mode == PRISM_METAL_QUANT_GGML &&
+                   lb->moe_dn_spec.mode == PRISM_METAL_QUANT_GGML &&
+                   (lb->moe_gate_bias || lb->moe_up_bias || lb->moe_down_bias || lb->moe_interleaved_gate_up) &&
+                   m->d_ext_descs != NULL) {
+            size_t gu_wb = cg_spec_row_bytes(lb->moe_gu_spec, h);
+            size_t dn_wb = cg_spec_row_bytes(lb->moe_dn_spec, mi);
+            ck_fill_cached_ggml_descs<<<1, 32, 0, m->stream>>>(
+                m->buf_moe_top_idx, m->buf_moe_slot_map, m->d_ext_descs,
+                lb->moe_cache_gu_w, lb->moe_cache_dn_w, host_gu_w_ptr, host_dn_w_ptr,
+                lb->moe_gate_bias, lb->moe_up_bias, lb->moe_down_bias,
+                lb->moe_gu_spec.ggml_kind, lb->moe_dn_spec.ggml_kind,
+                lb->moe_interleaved_gate_up, gu_wb, dn_wb, mi, h, tk);
+            ck_moe_ggml_ext_gate_up<<<dim3((mi + 3u) / 4u, tk), 128, 0, m->stream>>>(
+                exp_in_f32, m->d_ext_descs, m->buf_moe_act, mi, h, c.act_kind, c.swiglu_limit);
+            ck_moe_ggml_ext_down_reduce<<<(h + 3u) / 4u, 128, 0, m->stream>>>(
+                m->buf_moe_act, m->d_ext_descs, m->buf_moe_top_w, out_dst, h, mi, tk);
+        } else {
+            size_t gu_wb = cg_spec_row_bytes(lb->moe_gu_spec, h);
+            size_t gu_sb = (size_t)g_h_m * cg_spec_scale_elem_size(lb->moe_gu_spec);
+            size_t dn_wb = cg_spec_row_bytes(lb->moe_dn_spec, mi);
+            size_t dn_sb = (size_t)g_m * cg_spec_scale_elem_size(lb->moe_dn_spec);
+            ck_moe_gate_up_quant_cached<<<dim3((mi + 3u) / 4u, tk), 128, 0, m->stream>>>(
+                exp_in_f32, lb->moe_cache_gu_w, lb->moe_cache_gu_s, host_gu_w_ptr, (const void*)host_gu_s_ptr,
+                m->buf_moe_top_idx, m->buf_moe_slot_map, m->buf_moe_act,
+                mi, h, gs, gu_wb, gu_sb, lb->moe_gu_spec.mode, lb->moe_gu_spec.ggml_kind, c.act_kind, c.swiglu_limit);
+            if (cg_spec_uses_wht(lb->moe_dn_spec) && lb->moe_down_wht > 1u && (mi % lb->moe_down_wht) == 0u) {
+                cg_launch_wht_inplace(m, m->buf_moe_act, tk * mi, lb->moe_down_wht);
+            }
+            ck_moe_down_reduce_quant_cached<<<(h + 3u) / 4u, 128, 0, m->stream>>>(
+                m->buf_moe_act, lb->moe_cache_dn_w, lb->moe_cache_dn_s, host_dn_w_ptr, (const void*)host_dn_s_ptr,
+                m->buf_moe_top_idx, m->buf_moe_slot_map, m->buf_moe_top_w, out_dst,
+                h, mi, gs, dn_wb, dn_sb, lb->moe_dn_spec.mode, lb->moe_dn_spec.ggml_kind, tk);
         }
-        ck_quantize_q8_64<<<dim3(mi >> 6, tk), 32, 0, m->stream>>>(m->buf_moe_act, m->buf_xq, m->buf_xs, mi);
-        ck_moe_down_reduce_w4_cached_dp4a<<<(h + 7u) / 8u, 128, 0, m->stream>>>(
-            m->buf_xq, m->buf_xs,
-            lb->moe_cache_dn_w, lb->moe_cache_dn_s, host_dn_w_ptr, host_dn_s_ptr,
-            m->buf_moe_top_idx, m->buf_moe_slot_map, m->buf_moe_top_w, out_dst, h, mi, g_m, tk);
         if (using_host_stage_fast && m->host_stage_events[used_chunk]) {
             cudaEventRecord(m->host_stage_events[used_chunk], m->stream);
         }
@@ -1605,10 +2281,10 @@ pageable_uncached_fallback:
     }
 
     if (use_cache) {
-        size_t gu_w_e = cg_weight_bytes(2u * mi, h, 1u);
-        size_t gu_s_e = (size_t)(2u * mi) * g_h_m;
-        size_t dn_w_e = cg_weight_bytes(h, mi, 1u);
-        size_t dn_s_e = (size_t)h * g_m;
+        size_t gu_w_e = cg_spec_weight_bytes(lb->moe_gu_spec, 2u * mi, h);
+        size_t gu_s_e = cg_spec_scale_bytes(lb->moe_gu_spec, 2u * mi, h, gs);
+        size_t dn_w_e = cg_spec_weight_bytes(lb->moe_dn_spec, h, mi);
+        size_t dn_s_e = cg_spec_scale_bytes(lb->moe_dn_spec, h, mi, gs);
         if (!m->capturing_graph && m->prefetch_done_event) {
             cudaStreamWaitEvent(m->stream, m->prefetch_done_event, 0);
         }
@@ -1620,34 +2296,72 @@ pageable_uncached_fallback:
         if (allow_async_fill && !m->capturing_graph && async_stream && m->router_ready_event && done_ev) {
             cudaEventRecord(m->router_ready_event, m->stream);
             cudaStreamWaitEvent(async_stream, m->router_ready_event, 0);
-            ck_moe_cache_fill_w4<<<dim3(64, tk), 256, 0, async_stream>>>(
+            ck_moe_cache_fill_bytes<<<dim3(64, tk), 256, 0, async_stream>>>(
                 m->buf_moe_top_idx, m->buf_moe_slot_map, m->buf_moe_need_fill,
-                lb->moe_gate_up_w, (const __half*)lb->moe_gate_up_s, lb->moe_down_w, (const __half*)lb->moe_down_s,
-                lb->moe_cache_gu_w, lb->moe_cache_gu_s, lb->moe_cache_dn_w, lb->moe_cache_dn_s,
+                lb->moe_gate_up_w, (const uint8_t*)lb->moe_gate_up_s, lb->moe_down_w, (const uint8_t*)lb->moe_down_s,
+                lb->moe_cache_gu_w, (uint8_t*)lb->moe_cache_gu_s, lb->moe_cache_dn_w, (uint8_t*)lb->moe_cache_dn_s,
                 gu_w_e, gu_s_e, dn_w_e, dn_s_e);
             cudaEventRecord(done_ev, async_stream);
-            if (!q8_ready) ck_quantize_q8_64<<<dim3(h >> 6, 1u), 32, 0, m->stream>>>(exp_in_f32, m->buf_xq, m->buf_xs, h);
+            if (use_w4_dp4a_cache && !q8_ready) {
+                ck_quantize_q8_64<<<dim3(h >> 6, 1u), 32, 0, m->stream>>>(exp_in_f32, m->buf_xq, m->buf_xs, h);
+            }
             cudaStreamWaitEvent(m->stream, done_ev, 0);
         } else {
-            ck_moe_cache_fill_w4<<<dim3(64, tk), 256, 0, m->stream>>>(
+            ck_moe_cache_fill_bytes<<<dim3(64, tk), 256, 0, m->stream>>>(
                 m->buf_moe_top_idx, m->buf_moe_slot_map, m->buf_moe_need_fill,
-                lb->moe_gate_up_w, (const __half*)lb->moe_gate_up_s, lb->moe_down_w, (const __half*)lb->moe_down_s,
-                lb->moe_cache_gu_w, lb->moe_cache_gu_s, lb->moe_cache_dn_w, lb->moe_cache_dn_s,
+                lb->moe_gate_up_w, (const uint8_t*)lb->moe_gate_up_s, lb->moe_down_w, (const uint8_t*)lb->moe_down_s,
+                lb->moe_cache_gu_w, (uint8_t*)lb->moe_cache_gu_s, lb->moe_cache_dn_w, (uint8_t*)lb->moe_cache_dn_s,
                 gu_w_e, gu_s_e, dn_w_e, dn_s_e);
-            if (!q8_ready) ck_quantize_q8_64<<<dim3(h >> 6, 1u), 32, 0, m->stream>>>(exp_in_f32, m->buf_xq, m->buf_xs, h);
+            if (use_w4_dp4a_cache && !q8_ready) {
+                ck_quantize_q8_64<<<dim3(h >> 6, 1u), 32, 0, m->stream>>>(exp_in_f32, m->buf_xq, m->buf_xs, h);
+            }
         }
-        ck_moe_gate_up_w4_cached_dp4a<<<dim3((mi + 3u) / 4u, tk), 64, 0, m->stream>>>(
-            m->buf_xq, m->buf_xs,
-            lb->moe_cache_gu_w, lb->moe_cache_gu_s, lb->moe_gate_up_w, (const __half*)lb->moe_gate_up_s,
-            m->buf_moe_top_idx, m->buf_moe_slot_map, m->buf_moe_act, mi, h, g_h_m, c.act_kind, c.swiglu_limit);
-        if (cg_spec_uses_wht(lb->moe_dn_spec) && lb->moe_down_wht > 1u && (mi % lb->moe_down_wht) == 0u) {
-            cg_launch_wht_inplace(m, m->buf_moe_act, tk * mi, lb->moe_down_wht);
+        if (use_w4_dp4a_cache) {
+            ck_moe_gate_up_w4_cached_dp4a<<<dim3((mi + 3u) / 4u, tk), 64, 0, m->stream>>>(
+                m->buf_xq, m->buf_xs,
+                lb->moe_cache_gu_w, (const __half*)lb->moe_cache_gu_s, lb->moe_gate_up_w, (const __half*)lb->moe_gate_up_s,
+                m->buf_moe_top_idx, m->buf_moe_slot_map, m->buf_moe_act, mi, h, g_h_m, c.act_kind, c.swiglu_limit);
+            if (cg_spec_uses_wht(lb->moe_dn_spec) && lb->moe_down_wht > 1u && (mi % lb->moe_down_wht) == 0u) {
+                cg_launch_wht_inplace(m, m->buf_moe_act, tk * mi, lb->moe_down_wht);
+            }
+            ck_quantize_q8_64<<<dim3(mi >> 6, tk), 32, 0, m->stream>>>(m->buf_moe_act, m->buf_xq, m->buf_xs, mi);
+            ck_moe_down_reduce_w4_cached_dp4a<<<(h + 7u) / 8u, 128, 0, m->stream>>>(
+                m->buf_xq, m->buf_xs,
+                lb->moe_cache_dn_w, (const __half*)lb->moe_cache_dn_s, lb->moe_down_w, (const __half*)lb->moe_down_s,
+                m->buf_moe_top_idx, m->buf_moe_slot_map, m->buf_moe_top_w, out_dst, h, mi, g_m, tk);
+        } else if (lb->moe_gu_spec.mode == PRISM_METAL_QUANT_GGML &&
+                   lb->moe_dn_spec.mode == PRISM_METAL_QUANT_GGML &&
+                   (lb->moe_gate_bias || lb->moe_up_bias || lb->moe_down_bias || lb->moe_interleaved_gate_up) &&
+                   m->d_ext_descs != NULL) {
+            size_t gu_wb = cg_spec_row_bytes(lb->moe_gu_spec, h);
+            size_t dn_wb = cg_spec_row_bytes(lb->moe_dn_spec, mi);
+            ck_fill_cached_ggml_descs<<<1, 32, 0, m->stream>>>(
+                m->buf_moe_top_idx, m->buf_moe_slot_map, m->d_ext_descs,
+                lb->moe_cache_gu_w, lb->moe_cache_dn_w, lb->moe_gate_up_w, lb->moe_down_w,
+                lb->moe_gate_bias, lb->moe_up_bias, lb->moe_down_bias,
+                lb->moe_gu_spec.ggml_kind, lb->moe_dn_spec.ggml_kind,
+                lb->moe_interleaved_gate_up, gu_wb, dn_wb, mi, h, tk);
+            ck_moe_ggml_ext_gate_up<<<dim3((mi + 3u) / 4u, tk), 128, 0, m->stream>>>(
+                exp_in_f32, m->d_ext_descs, m->buf_moe_act, mi, h, c.act_kind, c.swiglu_limit);
+            ck_moe_ggml_ext_down_reduce<<<(h + 3u) / 4u, 128, 0, m->stream>>>(
+                m->buf_moe_act, m->d_ext_descs, m->buf_moe_top_w, out_dst, h, mi, tk);
+        } else {
+            size_t gu_wb = cg_spec_row_bytes(lb->moe_gu_spec, h);
+            size_t gu_sb = (size_t)g_h_m * cg_spec_scale_elem_size(lb->moe_gu_spec);
+            size_t dn_wb = cg_spec_row_bytes(lb->moe_dn_spec, mi);
+            size_t dn_sb = (size_t)g_m * cg_spec_scale_elem_size(lb->moe_dn_spec);
+            ck_moe_gate_up_quant_cached<<<dim3((mi + 3u) / 4u, tk), 128, 0, m->stream>>>(
+                exp_in_f32, lb->moe_cache_gu_w, lb->moe_cache_gu_s, lb->moe_gate_up_w, lb->moe_gate_up_s,
+                m->buf_moe_top_idx, m->buf_moe_slot_map, m->buf_moe_act,
+                mi, h, gs, gu_wb, gu_sb, lb->moe_gu_spec.mode, lb->moe_gu_spec.ggml_kind, c.act_kind, c.swiglu_limit);
+            if (cg_spec_uses_wht(lb->moe_dn_spec) && lb->moe_down_wht > 1u && (mi % lb->moe_down_wht) == 0u) {
+                cg_launch_wht_inplace(m, m->buf_moe_act, tk * mi, lb->moe_down_wht);
+            }
+            ck_moe_down_reduce_quant_cached<<<(h + 3u) / 4u, 128, 0, m->stream>>>(
+                m->buf_moe_act, lb->moe_cache_dn_w, lb->moe_cache_dn_s, lb->moe_down_w, lb->moe_down_s,
+                m->buf_moe_top_idx, m->buf_moe_slot_map, m->buf_moe_top_w, out_dst,
+                h, mi, gs, dn_wb, dn_sb, lb->moe_dn_spec.mode, lb->moe_dn_spec.ggml_kind, tk);
         }
-        ck_quantize_q8_64<<<dim3(mi >> 6, tk), 32, 0, m->stream>>>(m->buf_moe_act, m->buf_xq, m->buf_xs, mi);
-        ck_moe_down_reduce_w4_cached_dp4a<<<(h + 7u) / 8u, 128, 0, m->stream>>>(
-            m->buf_xq, m->buf_xs,
-            lb->moe_cache_dn_w, lb->moe_cache_dn_s, lb->moe_down_w, (const __half*)lb->moe_down_s,
-            m->buf_moe_top_idx, m->buf_moe_slot_map, m->buf_moe_top_w, out_dst, h, mi, g_m, tk);
         return;
     }
 
@@ -1727,29 +2441,26 @@ static inline void cg_lookahead_handoff_to_layer(CudaGraphModel* m, uint32_t l) 
     cudaEventRecord(m->lookahead_ready_event, m->stream);
     cudaStreamWaitEvent(m->prefetch_stream, m->lookahead_ready_event, 0);
 
-    if (lb->moe_host_is_pinned && lb->moe_cache_slots >= 4u && lb->moe_last_top_count > 0u &&
-        m->buf_moe_lookahead_idx && m->buf_moe_lookahead_slot_map && m->buf_moe_lookahead_need_fill &&
-        lb->moe_gu_spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128 &&
-        lb->moe_dn_spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128) {
+    if (lb->moe_host_is_pinned && !lb->moe_external_tiered && lb->moe_cache_slots >= 4u && lb->moe_last_top_count > 0u &&
+        m->buf_moe_lookahead_idx && m->buf_moe_lookahead_slot_map && m->buf_moe_lookahead_need_fill) {
         uint32_t tk = lb->moe_last_top_count;
         uint32_t h = m->cfg.hidden_size;
         uint32_t mi = m->cfg.moe_inter_dim;
         uint32_t gs = m->cfg.group_size;
-        uint32_t g_h_m = (h + gs - 1u) / gs;
-        uint32_t g_m = (mi + gs - 1u) / gs;
-        size_t gu_w_e = cg_weight_bytes(2u * mi, h, 1u);
-        size_t gu_s_e = (size_t)(2u * mi) * g_h_m;
-        size_t dn_w_e = cg_weight_bytes(h, mi, 1u);
-        size_t dn_s_e = (size_t)h * g_m;
-        if (cudaMemcpyAsync(m->buf_moe_lookahead_idx, lb->moe_last_top_idx,
+        size_t gu_w_e = cg_spec_weight_bytes(lb->moe_gu_spec, 2u * mi, h);
+        size_t gu_s_e = cg_spec_scale_bytes(lb->moe_gu_spec, 2u * mi, h, gs);
+        size_t dn_w_e = cg_spec_weight_bytes(lb->moe_dn_spec, h, mi);
+        size_t dn_s_e = cg_spec_scale_bytes(lb->moe_dn_spec, h, mi, gs);
+        if (gu_w_e > 0u && dn_w_e > 0u &&
+            cudaMemcpyAsync(m->buf_moe_lookahead_idx, lb->moe_last_top_idx,
                             (size_t)tk * sizeof(uint32_t), cudaMemcpyHostToDevice, m->prefetch_stream) == cudaSuccess) {
             ck_moe_cache_resolve<<<1, 32, 0, m->prefetch_stream>>>(
                 m->buf_moe_lookahead_idx, lb->moe_cache_tags, lb->moe_cache_rr,
                 m->buf_moe_lookahead_slot_map, m->buf_moe_lookahead_need_fill, NULL, tk, lb->moe_cache_slots);
-            ck_moe_cache_fill_w4<<<dim3(64, tk), 256, 0, m->prefetch_stream>>>(
+            ck_moe_cache_fill_bytes<<<dim3(64, tk), 256, 0, m->prefetch_stream>>>(
                 m->buf_moe_lookahead_idx, m->buf_moe_lookahead_slot_map, m->buf_moe_lookahead_need_fill,
-                lb->moe_gate_up_w, (const __half*)lb->moe_gate_up_s, lb->moe_down_w, (const __half*)lb->moe_down_s,
-                lb->moe_cache_gu_w, lb->moe_cache_gu_s, lb->moe_cache_dn_w, lb->moe_cache_dn_s,
+                lb->moe_gate_up_w, (const uint8_t*)lb->moe_gate_up_s, lb->moe_down_w, (const uint8_t*)lb->moe_down_s,
+                lb->moe_cache_gu_w, (uint8_t*)lb->moe_cache_gu_s, lb->moe_cache_dn_w, (uint8_t*)lb->moe_cache_dn_s,
                 gu_w_e, gu_s_e, dn_w_e, dn_s_e);
         }
     }

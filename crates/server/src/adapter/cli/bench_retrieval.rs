@@ -9,15 +9,18 @@ use prism_protocol::EngineSubmitEnvelope;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::app::proc_metrics::{sample_self_open_fds, sample_self_rss_bytes};
+
 use super::super::CliError;
 use super::super::client::PrismHttpClient;
 use super::super::client_dto::{ClientEnvelopeHeaders, EmbedClientRequest, RerankClientRequest};
-use super::super::format::sample_process_rss_bytes;
-use super::bench_modes::{
-    BenchExecConfig, sample_http_vram_bytes, sample_in_process_vram_bytes,
+use super::bench_metrics::{
+    BenchProbeClient, HttpResourceMonitor, max_opt, sample_in_process_disk_read_bytes,
 };
+use super::bench_modes::{BenchExecConfig, sample_in_process_vram_bytes};
 use super::{
-    BenchMode, BenchReport, BenchRunSample, BenchSummaryMeta, BenchTask, build_context_prompt, summarize_bench,
+    BenchMode, BenchReport, BenchRunSample, BenchSummaryMeta, BenchTask, build_context_prompt,
+    summarize_bench,
 };
 
 fn build_rerank_docs(count: usize, words_per_doc: usize, base: Option<&str>) -> Vec<String> {
@@ -39,7 +42,8 @@ pub(super) fn run_in_process_retrieval(
     cancel: &Arc<AtomicBool>,
 ) -> Result<BenchReport, CliError> {
     let mut peak_vram = sample_in_process_vram_bytes(engine);
-    let mut peak_rss = sample_process_rss_bytes();
+    let mut peak_rss = sample_self_rss_bytes();
+    let mut peak_open_fds = sample_self_open_fds();
     let docs = build_rerank_docs(cfg.rerank_docs, cfg.prompt_len, cfg.base_prompt.as_deref());
 
     for idx in 0..cfg.warmup {
@@ -54,6 +58,7 @@ pub(super) fn run_in_process_retrieval(
         run_in_process_retrieval_once(engine, model_id, cfg.task, &cfg.prompt_text, &docs, &env)?;
     }
 
+    let start_disk_read = sample_in_process_disk_read_bytes(engine);
     let wall_start = Instant::now();
     let prompts: Vec<String> = match cfg.mode {
         BenchMode::LongContext => cfg
@@ -66,7 +71,12 @@ pub(super) fn run_in_process_retrieval(
             .collect(),
         BenchMode::MultiTurn => {
             return Err(CliError::usage(
-                "--mode multi-turn is only supported for --task chat",
+                "--mode multi-turn is only supported for --task chat or --task messages",
+            ));
+        }
+        BenchMode::DecodeFloor => {
+            return Err(CliError::usage(
+                "--mode decode-floor runs standalone hardware benchmarks without a model target",
             ));
         }
     };
@@ -174,8 +184,10 @@ pub(super) fn run_in_process_retrieval(
     };
 
     let wall_elapsed_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
+    let end_disk_read = sample_in_process_disk_read_bytes(engine);
     peak_vram = max_opt(peak_vram, sample_in_process_vram_bytes(engine));
-    peak_rss = max_opt(peak_rss, sample_process_rss_bytes());
+    peak_rss = max_opt(peak_rss, sample_self_rss_bytes());
+    peak_open_fds = max_opt(peak_open_fds, sample_self_open_fds());
 
     Ok(summarize_bench(
         BenchSummaryMeta {
@@ -188,6 +200,8 @@ pub(super) fn run_in_process_retrieval(
             wall_elapsed_ms,
             peak_vram_bytes: peak_vram,
             peak_rss_bytes: peak_rss,
+            peak_open_fds,
+            physical_disk_read_bytes: Some(end_disk_read.saturating_sub(start_disk_read)),
         },
         samples,
     ))
@@ -215,7 +229,7 @@ fn run_in_process_retrieval_once(
             }
             total
         }
-        BenchTask::Chat => 0,
+        BenchTask::Chat | BenchTask::Messages => 0,
     };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok((toks, elapsed_ms))
@@ -227,8 +241,6 @@ pub(super) async fn run_http_retrieval(
     cfg: &BenchExecConfig,
     cancel: &Arc<AtomicBool>,
 ) -> Result<BenchReport, CliError> {
-    let mut peak_vram = sample_http_vram_bytes(&client).await;
-    let mut peak_rss = sample_process_rss_bytes();
     let docs = build_rerank_docs(cfg.rerank_docs, cfg.prompt_len, cfg.base_prompt.as_deref());
 
     for idx in 0..cfg.warmup {
@@ -253,11 +265,17 @@ pub(super) async fn run_http_retrieval(
             .collect(),
         BenchMode::MultiTurn => {
             return Err(CliError::usage(
-                "--mode multi-turn is only supported for --task chat",
+                "--mode multi-turn is only supported for --task chat or --task messages",
+            ));
+        }
+        BenchMode::DecodeFloor => {
+            return Err(CliError::usage(
+                "--mode decode-floor runs standalone hardware benchmarks without a model target",
             ));
         }
     };
 
+    let monitor = HttpResourceMonitor::start(BenchProbeClient::Prism(client.clone())).await;
     let wall_start = Instant::now();
     let samples = if cfg.mode == BenchMode::Concurrent {
         let sem = Arc::new(Semaphore::new(cfg.concurrency.max(1)));
@@ -340,8 +358,7 @@ pub(super) async fn run_http_retrieval(
     };
 
     let wall_elapsed_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
-    peak_vram = max_opt(peak_vram, sample_http_vram_bytes(&client).await);
-    peak_rss = max_opt(peak_rss, sample_process_rss_bytes());
+    let resources = monitor.finish().await;
 
     Ok(summarize_bench(
         BenchSummaryMeta {
@@ -352,8 +369,10 @@ pub(super) async fn run_http_retrieval(
             concurrency: cfg.concurrency,
             warmup: cfg.warmup,
             wall_elapsed_ms,
-            peak_vram_bytes: peak_vram,
-            peak_rss_bytes: peak_rss,
+            peak_vram_bytes: resources.peak_vram_bytes,
+            peak_rss_bytes: resources.peak_rss_bytes,
+            peak_open_fds: resources.peak_open_fds,
+            physical_disk_read_bytes: resources.physical_disk_read_bytes,
         },
         samples,
     ))
@@ -396,16 +415,8 @@ async fn run_http_retrieval_once(
                 .await?;
             resp.usage.prompt_tokens
         }
-        BenchTask::Chat => 0,
+        BenchTask::Chat | BenchTask::Messages => 0,
     };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok((toks, elapsed_ms))
-}
-
-fn max_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.max(y)),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
 }

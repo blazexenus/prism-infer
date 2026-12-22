@@ -5,6 +5,41 @@ All notable changes to `prism-infer` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0] - 2026-12-22
+
+First general-availability (`0.1.0`) open-source release of `prism-infer` (MIT License): a single-binary, zero-Python local LLM and embedding/rerank inference engine and desktop Studio written in Rust, supporting Apple Silicon (Metal 4 / Metal 3), NVIDIA CUDA (`cuda13` / `cuda12` dynamic plugins on Windows & Linux/WSL2), Vulkan, and runtime-dispatched CPU SIMD.
+
+### Added
+
+- **Phase 2 Continuous Varlen Batching & CoW PagedKV**:
+  - Unified continuous variable-length batching up to 64 concurrent sequences across Metal and CUDA with copy-on-write (`CoW`) PagedKV prefix sharing, APC retained prefix reuse, and ABI `210` `block_size` validation.
+  - Universal PLE (`Gemma-4 PLE` & `Qwen4 q4_ple`) and External Tiered MoE Varlen batching, plus CUDA QSA Varlen pure-decode kernels (`max_seq_toks == 1`) enabling `qsa + external_tiered_moe` batched execution.
+  - Dual-backend varlen chunkwise GDN prefill and 16-slot GDN recurrent state management across Metal and CUDA.
+- **Dual-Backend Attention, Weight Repack & Kernel Fusions**:
+  - Dual-backend SRAM-tiled Bidirectional Encoder FlashAttention-2 (`enc_bidir_varlen_attn_fa2` on Metal, `ck_enc_bidir_varlen_fa2` WMMA on CUDA), Paged Varlen FA2, and GQA-grouped Split-K Flash-Decode.
+  - **Apple Silicon (Metal 4 / Metal 3)**: Adaptive In-Place weight repack (`Q4_K`, `Q8_0`, `Q6_K` 4-row SOA, `Q5_K`, `Q4_0`) automatically avoiding UMA memory doubling on large models (saving `16.76 GB` UMA on `gemma-4-31B`), unlocked `B >= 17` & Metal 4 `matmul2d` (`BK=64`), 2D batched argmax/sampling with inline softcap (reducing `c=32` dispatches from 65 to 2), and fused small operators.
+  - **NVIDIA CUDA**: In-Place weight repack (`Q4_K`, `Q8_0`, `Q6_K` lossless `m16n8k16`, `Q5_K`, `Q4_0`), INT8 TensorCore MMA (`dp4a`/`mma`), cuBLASLt TensorCore tied FP16 `lm_head`, zero-redundant-SMEM `float4` GDN pure-decode kernel, packed single-H2D metadata, and async batched non-greedy sampling (eliminating per-sequence `cudaStreamSynchronize` barriers).
+  - Direct GGML VRAM embedding lookup (`embed_tokens`) and zero-F32 tied weight loading across Metal and CUDA.
+- **Over-Memory / Over-VRAM Offload & Resident GPU Encoders**:
+  - Backward-compatible ABI `210` `PrismExternalMoeProviderV2Desc` (`struct_size` guard + optional async prefetch with v1 fallback), explicit candidate prefetch (`DueParked` > `ReadAhead`), zero-sleep `Condvar` In-Flight Direct-IO coalescing, and sliding-window backoff/auto-recovery guard.
+  - Dual-backend (Metal dual-`MTLCommandBuffer` & CUDA dual-stream) intra-layer `SharedExpert` / I-O overlap and cross-layer lightweight lookahead router (`nextExtMoeLayerIdx`) for over-memory MoE offload (72 GB `Qwen3.5-122B-A10B` on 64 GB UMA at `6.41 tok/s` `c=1` / `7.56 tok/s` `c=4`, `8.31 s` load; `Qwen4-35B-A3B` on 16 GB RTX 5080 at `16.71–17.58 tok/s`, `7.25 s` load).
+  - CUDA ping-pong async DMA dense offload (`gemma-4-31B` on 16 GB RTX 5080 at `8.14–8.39 tok/s`), parallel GGUF loading, CUDA MoE WDDM VRAM guard, and Windows working-set trimming.
+  - Resident GPU Bidirectional Encoder Graph and zero-wait embedding micro-batcher for `bge-m3` (`1,216–1,712 texts/s` on RTX 5080; `1,010.8 texts/s` on Apple M5 Pro) and `Qwen3-Embedding-0.6B` (`841.1 texts/s`).
+- **Benchmarking, Verification & Release Tooling**:
+  - Wave P0 `stress-bench` harness (`cargo xtask stress-bench`), Decode Floor ledger, expanded `cargo xtask verify-version` multi-manifest check (`VERSION`, `Cargo.toml`, root/SDK/web `package.json`, `spirv-gen/Cargo.toml`), synced OpenAPI TypeScript SDK (`packages/sdk/src/generated/schema.d.ts`), and refreshed `config/schema/engine.schema.json`.
+
+### Fixed
+
+- Resolved GDN AB-BA lock-order deadlock, varlen leader starvation, CoW prefix hit mismatches, Metal multi-model MPS concurrent encoding race (`g_enc_exec_mutex`), and Metal/CUDA encoder LayerNorm shared-memory reduction WAR race (`enc_tg_sum` / `enc_block_sum_256`).
+- Generalized GDN/MoE/KV-slot-budget/embedding paths (removing model-specific sentinels, eliminating unused PagedKV/repack overhead on offload, freeing duplicate CPU `embed`/`lm_head` buffers, and honoring `PRISM_ALLOW_DEGRADED_OFFLOAD` in `serve`).
+- Hardened Linux & WSL2 CUDA 13 compatibility (`-std=c++17`, `cuda_glibc_compat.h` for glibc 2.41+, `-lpthread`) uniformly across `scripts/build-linux-hal.sh`, `scripts/build-windows-hal.cmd`, `deploy/docker/Dockerfile`, and `.github/workflows/release.yml`.
+- Eliminated all C/CUDA compiler UB and truncation warnings (`prism_hal_cpu_simd.h` loop-wrap UB, `ck_vec_add_f32` `-Wrestrict` UB, `cudaLaunchConfig_t` `-Wclass-memaccess`, CUDA/Vulkan `-Wformat-truncation`).
+
+### Known Limitations (`0.1.0` Scope Boundaries)
+
+- **Planned for `0.2.x`**: ROCm / Ascend / NPU runtime plugins, multi-GPU tensor/pipeline parallelism, `SubprocessShm` multi-process worker isolation, and standalone Audio TTS / ASR endpoints (multimodal audio input decoding via `symphonia` is included in `0.1.0`).
+- **macOS Desktop signing**: Prebuilt macOS `.dmg` and CLI archives are currently ad-hoc signed (not Apple notarized); run `xattr -dr com.apple.quarantine` on first launch if blocked by Gatekeeper.
+
 ## [0.1.0-alpha2] - 2026-12-17
 
 Local Coding Agent & shared-desktop workhorse pre-release of `prism-infer` (MIT License): closes all `alpha1` P0 defects, delivers full OpenAI/Anthropic/Predicted-Outputs/multimodal protocol parity, upgrades Desktop to isolated `prism serve` Sidecar supervision, breaks `B = 1` serialization with `< 10ms` cascading cancel, adds shared-desktop step-boundary memory yield & Direct-IO async cancel, completes Qwen4 CUDA/Metal full-GPU support (including QSA & batched prefill), and delivers the practical Vulkan cut.

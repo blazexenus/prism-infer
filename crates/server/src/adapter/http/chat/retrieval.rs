@@ -25,15 +25,15 @@ pub(super) enum RetrievalEngine {
 }
 
 impl RetrievalEngine {
-    pub(super) fn embed_text_with_policy(
+    pub(super) fn embed_batch_with_policy(
         &self,
         pool: &ModelPool,
-        text: &str,
+        texts: &[String],
         no_disk_cache: bool,
-    ) -> Result<(Vec<f32>, usize), InferError> {
+    ) -> Result<Vec<(Vec<f32>, usize)>, InferError> {
         match self {
-            Self::Causal(m) => m.embed_last_token_with_policy(text, no_disk_cache),
-            Self::Encoder(m) => m.embed(pool.device(), text, None),
+            Self::Causal(m) => m.embed_batch_last_hidden_with_policy(texts, no_disk_cache),
+            Self::Encoder(m) => m.embed_batch_with_policy(pool.device(), texts, None, no_disk_cache),
         }
     }
 
@@ -47,14 +47,7 @@ impl RetrievalEngine {
         match self {
             Self::Causal(m) => m.rerank_batch_yes_no_with_policy(query, documents, no_disk_cache),
             Self::Encoder(m) => {
-                let mut scores = Vec::with_capacity(documents.len());
-                let mut total_toks = 0usize;
-                for doc in documents {
-                    let (score, toks) = m.rerank_score(pool.device(), query, doc)?;
-                    scores.push(score);
-                    total_toks = total_toks.saturating_add(toks);
-                }
-                Ok((scores, total_toks))
+                m.rerank_batch_with_policy(pool.device(), query, documents, no_disk_cache)
             }
         }
     }

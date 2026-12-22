@@ -517,4 +517,171 @@ static inline int prism_qsa_encode_attention(
     return 0;
 }
 
+
+static inline int prism_qsa_encode_varlen_decode_attention(
+    id<MTLComputeCommandEncoder> enc,
+    PrismMetalGraphModel* m,
+    PrismMetalLayerBuffers* lb,
+    PrismMetalLayerBuffers* kv_lb,
+    id<MTLBuffer> in_raw,
+    id<MTLBuffer> in_wht,
+    id<MTLBuffer> q_buf_used,
+    uint32_t q_stride,
+    uint32_t total_tokens,
+    uint32_t num_seqs,
+    uint32_t max_kv_end,
+    const uint32_t* seq_slots,
+    const uint32_t* seq_lens,
+    uint32_t use_paged,
+    uint32_t bs,
+    uint32_t bshift,
+    uint32_t bmask,
+    uint32_t nphys,
+    id<MTLBuffer> k_cache,
+    id<MTLBuffer> v_cache,
+    id<MTLBuffer> k_scale,
+    id<MTLBuffer> v_scale
+) {
+    if (!g_p_qsa_k_append_varlen || !g_p_qsa_block_mean_varlen ||
+        !g_p_qsa_select_varlen || !g_p_qsa_sparse_attn_varlen) {
+        m.encodeError = YES;
+        return -1;
+    }
+    PrismMetalModelConfig c = m.cfg;
+    uint32_t h = c.hidden_size;
+    uint32_t ratio = (lb.qsaCompressRatio > 0u) ? lb.qsaCompressRatio : 1u;
+    uint32_t max_blocks = (max_kv_end + ratio - 1u) / ratio;
+    uint32_t budget = lb.qsaBudget;
+    uint32_t need_sub = (total_tokens < PRISM_QSA_SUB_CHUNK) ? total_tokens : PRISM_QSA_SUB_CHUNK;
+    uint32_t bit_words = (max_kv_end + 31u) / 32u;
+    if (!prism_qsa_ensure_batch_scratch_locked(
+            m, total_tokens, need_sub, max_blocks, budget + ratio, bit_words, budget > 0u ? budget : 16u)) {
+        m.encodeError = YES;
+        return -1;
+    }
+
+    uint32_t qsa_k_dim = lb.qsaKvHeads * lb.qsaHeadDim;
+    uint32_t qsa_q_dim = lb.qsaNHeads * lb.qsaHeadDim;
+    id<MTLBuffer> k_in = prism_quant_spec_uses_wht(lb.qsaKSpec) ? in_wht : in_raw;
+    encode_gemm_quant_batch_spec_off(
+        enc, m, k_in, 0u, lb.qsaKW, lb.qsaKS, nil, m.bufQsaK, 0u,
+        qsa_k_dim, h, c.group_size, lb.qsaKSpec, 0u, total_tokens);
+
+    C_QsaVarlenKAppendP kap = {
+        lb.qsaKvHeads, lb.qsaHeadDim, lb.qsaCap, lb.qsaKNormWLen, lb.qsaKNormBLen,
+        lb.qsaEps, (lb.qsaKNormW != nil) ? 1u : 0u,
+        (lb.qsaKNormW != nil && lb.qsaKNormB != nil) ? 1u : 0u
+    };
+    [enc setComputePipelineState:g_p_qsa_k_append_varlen];
+    [enc setBuffer:m.bufQsaK offset:0 atIndex:0];
+    [enc setBuffer:(lb.qsaKNormW ?: m.dummyBias) offset:0 atIndex:1];
+    [enc setBuffer:(lb.qsaKNormB ?: m.dummyBias) offset:0 atIndex:2];
+    [enc setBuffer:lb.qsaTokenKeys offset:0 atIndex:3];
+    [enc setBytes:&kap length:sizeof(kap) atIndex:4];
+    [enc setBuffer:m.bufVarlenPos offset:0 atIndex:5];
+    [enc setBuffer:m.bufVarlenSeqIdx offset:0 atIndex:6];
+    [enc setBuffer:m.bufVarlenSeqSlots offset:0 atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(lb.qsaKvHeads, total_tokens, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+    C_QsaVarlenBlockMeanP bmp = {
+        lb.qsaKvHeads, lb.qsaHeadDim, ratio, lb.qsaCap, lb.qsaBlockCap
+    };
+    [enc setComputePipelineState:g_p_qsa_block_mean_varlen];
+    [enc setBuffer:lb.qsaTokenKeys offset:0 atIndex:0];
+    [enc setBuffer:lb.qsaBlockKeys offset:0 atIndex:1];
+    [enc setBytes:&bmp length:sizeof(bmp) atIndex:2];
+    [enc setBuffer:m.bufVarlenSeqSlots offset:0 atIndex:3];
+    [enc setBuffer:m.bufVarlenSeqLens offset:0 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(num_seqs, lb.qsaKvHeads, 1)
+        threadsPerThreadgroup:MTLSizeMake(lb.qsaHeadDim < 64u ? lb.qsaHeadDim : 64u, 1, 1)];
+
+    if (seq_slots && seq_lens) {
+        for (uint32_t s = 0u; s < num_seqs; ++s) {
+            [lb setQsaSeqLen:seq_lens[s] forSlot:seq_slots[s]];
+        }
+    }
+
+    if (budget == 0u || max_kv_end <= budget) {
+        return 0;
+    }
+
+    id<MTLBuffer> q_in = prism_quant_spec_uses_wht(lb.qsaQSpec) ? in_wht : in_raw;
+    encode_gemm_quant_batch_spec_off(
+        enc, m, q_in, 0u, lb.qsaQW, lb.qsaQS, nil, m.bufQsaQ, 0u,
+        qsa_q_dim, h, c.group_size, lb.qsaQSpec, 0u, total_tokens);
+    if (lb.qsaHasWeightsProj && lb.qsaWeightsW) {
+        id<MTLBuffer> w_in = prism_quant_spec_uses_wht(lb.qsaWeightsSpec) ? in_wht : in_raw;
+        encode_gemm_quant_batch_spec_off(
+            enc, m, w_in, 0u, lb.qsaWeightsW, lb.qsaWeightsS, nil, m.bufQsaW, 0u,
+            lb.qsaNHeads, h, c.group_size, lb.qsaWeightsSpec, 0u, total_tokens);
+    }
+
+    uint32_t l_head_dim = lb.headDim;
+    uint32_t l_kv_heads = kv_lb.numKvHeads;
+    float attn_scale = (c.attn_flags & 2u) ? 1.0f : (1.0f / sqrtf((float)l_head_dim));
+    uint32_t has_sinks = (lb.attnSinks != nil) ? 1u : 0u;
+
+    for (uint32_t sub = 0u; sub < total_tokens; sub += PRISM_QSA_SUB_CHUNK) {
+        uint32_t sub_cnt = total_tokens - sub;
+        if (sub_cnt > PRISM_QSA_SUB_CHUNK) sub_cnt = PRISM_QSA_SUB_CHUNK;
+        C_QsaVarlenSelectP sp = {
+            lb.qsaNHeads, lb.qsaKvHeads, lb.qsaHeadDim, budget, ratio,
+            sub, sub_cnt, lb.slidingWindow,
+            lb.qsaEps, lb.qsaQNormLen, lb.qsaHasWeightsProj,
+            lb.qsaCap, lb.qsaBlockCap,
+            m.qsaSelBlockCap, m.qsaSelCandCap, m.qsaSelBitWordsCap, m.qsaSelActiveCap
+        };
+        [enc setComputePipelineState:g_p_qsa_select_varlen];
+        [enc setBuffer:m.bufQsaQ offset:0 atIndex:0];
+        [enc setBuffer:m.bufQsaW offset:0 atIndex:1];
+        [enc setBuffer:(lb.qsaQNorm ?: m.dummyBias) offset:0 atIndex:2];
+        [enc setBuffer:lb.qsaTokenKeys offset:0 atIndex:3];
+        [enc setBuffer:lb.qsaBlockKeys offset:0 atIndex:4];
+        [enc setBuffer:m.bufQsaActiveIdx offset:0 atIndex:5];
+        [enc setBuffer:m.bufQsaActiveCnt offset:0 atIndex:6];
+        [enc setBuffer:m.bufQsaBlockScores offset:0 atIndex:7];
+        [enc setBuffer:m.bufQsaBlockOrder offset:0 atIndex:8];
+        [enc setBuffer:m.bufQsaCandPos offset:0 atIndex:9];
+        [enc setBuffer:m.bufQsaCandScore offset:0 atIndex:10];
+        [enc setBuffer:m.bufQsaSelectedBits offset:0 atIndex:11];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:12];
+        [enc setBuffer:m.bufVarlenPos offset:0 atIndex:13];
+        [enc setBuffer:m.bufVarlenSeqIdx offset:0 atIndex:14];
+        [enc setBuffer:m.bufVarlenSeqSlots offset:0 atIndex:15];
+        [enc setBuffer:m.bufVarlenSeqLens offset:0 atIndex:16];
+        [enc dispatchThreadgroups:MTLSizeMake(sub_cnt, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        C_QsaVarlenSparseAttnP sap = {
+            c.num_q_heads, l_kv_heads, l_head_dim,
+            sub, lb.slidingWindow,
+            attn_scale, c.attn_logit_softcap, q_stride, kv_lb.kvCap,
+            m.kvDtype, has_sinks, m.qsaSelActiveCap,
+            use_paged, bs, bshift, bmask, nphys
+        };
+        [enc setComputePipelineState:g_p_qsa_sparse_attn_varlen];
+        [enc setBuffer:q_buf_used offset:0 atIndex:0];
+        [enc setBuffer:k_cache offset:0 atIndex:1];
+        [enc setBuffer:v_cache offset:0 atIndex:2];
+        [enc setBuffer:m.bufAttn offset:0 atIndex:3];
+        [enc setBuffer:m.bufQsaActiveIdx offset:0 atIndex:4];
+        [enc setBuffer:m.bufQsaActiveCnt offset:0 atIndex:5];
+        [enc setBytes:&sap length:sizeof(sap) atIndex:6];
+        [enc setBuffer:k_scale offset:0 atIndex:7];
+        [enc setBuffer:v_scale offset:0 atIndex:8];
+        [enc setBuffer:(lb.attnSinks ?: m.dummyBias) offset:0 atIndex:9];
+        [enc setBuffer:m.bufVarlenPos offset:0 atIndex:10];
+        [enc setBuffer:m.bufVarlenSeqIdx offset:0 atIndex:11];
+        [enc setBuffer:m.bufVarlenSeqSlots offset:0 atIndex:12];
+        [enc setBuffer:m.bufVarlenSeqLens offset:0 atIndex:13];
+        [enc setBuffer:m.bufVarlenSeqBtOff offset:0 atIndex:14];
+        [enc setBuffer:m.bufVarlenSeqNumBlks offset:0 atIndex:15];
+        [enc setBuffer:m.bufVarlenBlockTables offset:0 atIndex:16];
+        [enc dispatchThreadgroups:MTLSizeMake(c.num_q_heads, sub_cnt, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    return 1;
+}
+
 #endif /* PRISM_HAL_METAL_QSA_H */

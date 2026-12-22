@@ -19,6 +19,22 @@ static inline size_t cg_kv_elem_bytes(uint32_t kv_dtype) {
     return (kv_dtype == PRISM_KV_DTYPE_FP16) ? 2u : 1u;
 }
 
+#define CG_REPACK_MAX_SLOTS      17u
+#define CG_REPACK_HASH_CAP       4096u
+#define CG_REPACK_SENTINEL_MAGIC 0x52504B31u /* "RPK1" */
+
+typedef struct CgRepackedTensor {
+    uint32_t magic;
+    uint32_t active;
+    uint32_t out_dim;
+    uint32_t in_dim;
+    uint32_t sm_stride;
+    uint8_t inplace_freed;
+    uint8_t* d_qs;
+    void* d_sm;
+    size_t total_bytes;
+} CgRepackedTensor;
+
 /* ==================== Model State & Host Management ==================== */
 
 typedef struct CudaLayerState {
@@ -45,6 +61,8 @@ typedef struct CudaLayerState {
     CgWeightSpec moe_dn_spec;
     uint32_t eff_moe_mode;
     uint32_t has_dense_mlp;
+    uint8_t has_down_w;
+    uint8_t has_ple_weights;
 
     float* input_norm;
     float* post_attn_norm;
@@ -92,6 +110,12 @@ typedef struct CudaLayerState {
     CgWeightSpec ple_proj_spec;
     float* ple_post_norm;
 
+    /* Dense Partial Layer Offload (1 = Zero-Copy Pinned-RAM, 2 = Pageable RAM + VRAM staging) */
+    uint32_t dense_on_host;
+    void* dense_host_ptrs[6];
+    size_t dense_host_bytes[6];
+    size_t dense_host_pinned_bytes;
+
     /* Gemma-4 Parallel & General Sparse MoE per-layer (VRAM or zero-copy Pinned-RAM Offload) */
     __half* moe_router_proj_f16;
     float* moe_router_bias;
@@ -112,6 +136,7 @@ typedef struct CudaLayerState {
     uint32_t moe_down_wht;
     uint32_t moe_on_host;
     uint32_t moe_external_tiered;
+    uint32_t next_ext_moe_layer_idx;
     uint32_t moe_split_gate_up;
     uint32_t moe_interleaved_gate_up;
     float* moe_router_linear_bias;
@@ -126,12 +151,12 @@ typedef struct CudaLayerState {
     size_t moe_dn_s_bytes;
     uint32_t moe_last_top_idx[16];
     uint32_t moe_last_top_count;
-    /* GPU-Resident 4-Way Set-Associative VRAM ExpertCachePool for Pinned-RAM offload layers */
+    /* GPU-Resident 4-Way Set-Associative VRAM ExpertCachePool for Host-Offloaded MoE layers (W4/GGML/W8/FP8/NVFP4) */
     uint32_t moe_cache_slots;
     uint8_t* moe_cache_gu_w;
-    __half* moe_cache_gu_s;
+    void* moe_cache_gu_s;
     uint8_t* moe_cache_dn_w;
-    __half* moe_cache_dn_s;
+    void* moe_cache_dn_s;
     uint32_t* moe_cache_tags;
     uint32_t* moe_cache_rr;
 
@@ -143,6 +168,10 @@ typedef struct CudaLayerState {
     __half* v_scale;
 
     /* Gated DeltaNet (GDN) weights & recurrent state */
+    uint32_t gdn_in_fused;
+    CgWeightSpec gdn_in_fused_spec;
+    uint8_t* gdn_in_w;
+    void* gdn_in_s;
     uint8_t* gdn_qkv_w;
     void* gdn_qkv_s;
     uint8_t* gdn_z_w;
@@ -161,6 +190,8 @@ typedef struct CudaLayerState {
     float* gdn_ssm_state;
     float* gdn_conv_shadow;
     float* gdn_ssm_shadow;
+    size_t gdn_conv_slot_elems;
+    size_t gdn_ssm_slot_elems;
 
     /* Qwen4 Hyper-Connections & Shared Expert Gate */
     float* q4_attn_hc_norm;
@@ -206,6 +237,15 @@ typedef struct CudaLayerState {
     uint32_t qsa_seq_len[PRISM_MAX_KV_SLOTS];
     uint32_t qsa_seq_len_shadow;
     uint32_t qsa_shadow_slot;
+
+    /* Phase 2 Paged KV physical block pool + load-time repacked SOA sidecars */
+    int8_t* paged_k_cache;
+    int8_t* paged_v_cache;
+    __half* paged_k_scale;
+    __half* paged_v_scale;
+    uint32_t paged_kv_num_blocks;
+    uint32_t paged_kv_block_size;
+    CgRepackedTensor repacked_slots[CG_REPACK_MAX_SLOTS];
 } CudaLayerState;
 
 typedef struct CgExtVramSlot {
@@ -235,6 +275,18 @@ typedef struct CgGraphSegment {
     int capture_disabled[CG_GRAPH_SLOTS];
 } CgGraphSegment;
 
+typedef struct CgVarlenGraphKey {
+    uint32_t kv_cap;
+    uint32_t paged_kv_enabled;
+    uint32_t paged_kv_num_blocks;
+    uint32_t varlen_block_cap;
+    uint32_t ple_batch_cap;
+    uint32_t logits_cap;
+    uint8_t use_ple_table;
+    uint8_t varlen_split_ready;
+    uint8_t argmax_batch_ready;
+} CgVarlenGraphKey;
+
 typedef struct CudaGraphModel {
     PrismMetalModelConfig cfg;
     PrismMutex model_mutex;
@@ -251,6 +303,15 @@ typedef struct CudaGraphModel {
     uint32_t max_inter_dim;
 
     __half* embed_f16;
+    void* embed_f16_host;
+    uint32_t embed_f16_is_host_mapped;
+    /* Direct GGML GPU embedding lookup (ABI 210 Wave 2C) */
+    uint8_t* embed_ggml_w;
+    size_t embed_ggml_bytes;
+    size_t embed_ggml_row_bytes;
+    uint32_t embed_ggml_abi_kind;
+    uint32_t embed_ggml_type;
+    uint32_t embed_ggml_reuses_lm_head;
     float* final_norm;
     float* rope_inv_freq_global;
     float* rope_inv_freq_local;
@@ -260,6 +321,8 @@ typedef struct CudaGraphModel {
     CgWeightSpec lm_head_spec;
     uint32_t lm_head_is_w4;
     uint32_t lm_head_no_wht;
+    uint8_t has_separate_lm_head;
+    uint8_t repack_inplace_active;
 
     /* Gemma-4 PLE global */
     uint8_t* ple_model_proj_w;
@@ -274,6 +337,13 @@ typedef struct CudaGraphModel {
     float* buf_ple_act;
     float* h_ple_tok_pinned;
     CgPleBatchState ple_batch;
+    /* GPU-resident PLE TableLookup (ABI 210 Phase 1) */
+    uint8_t* d_ple_table;
+    size_t ple_table_bytes;
+    size_t ple_table_row_bytes;
+    uint32_t ple_table_num_rows;
+    uint32_t ple_table_abi_kind;
+    float ple_table_embed_scale;
 
     /* Gemma-4 Parallel MoE scratch */
     float* buf_moe_router_in;
@@ -347,6 +417,12 @@ typedef struct CudaGraphModel {
     cudaEvent_t moe_batch_comp_done[2];
     uint64_t moe_pinned_budget_bytes;
     uint64_t moe_pinned_allocated_bytes;
+    uint8_t* dense_stage_w[2];
+    void* dense_stage_s[2];
+    size_t dense_stage_w_cap;
+    size_t dense_stage_s_cap;
+    cudaEvent_t dense_stage_ready[2];
+    cudaEvent_t dense_stage_consumed[2];
     int has_host_moe_layers;
     uint64_t* h_moe_cache_stats;
     uint64_t* d_moe_cache_stats;
@@ -354,13 +430,21 @@ typedef struct CudaGraphModel {
     uint32_t* h_moe_dispatch_offsets;
     uint32_t* h_moe_dispatch_cursor;
     uint32_t* h_moe_dispatch_active_experts;
+    uint32_t* d_moe_dispatch_packed;
+    uint32_t* h_moe_dispatch_packed;
     uint32_t moe_dispatch_cap;
 
     /* Global VRAM GGML Hot Expert LRU Pool (External Tiered MoE) */
     uint32_t has_ext_tiered_moe;
     PrismExternalMoeFetchFn ext_moe_fetch_fn;
     PrismExternalMoeReleaseFn ext_moe_release_fn;
+    PrismExternalMoePrefetchAsyncFn ext_moe_prefetch_async_fn;
+    uint32_t ext_moe_v2_flags;
     void* ext_moe_user_ctx;
+    uint32_t* d_lookahead_top_idx;
+    float* d_lookahead_top_w;
+    float* d_lookahead_logits;
+    uint32_t* h_lookahead_top_idx_pinned;
     size_t ext_slot_gate_bytes;
     size_t ext_slot_up_bytes;
     size_t ext_slot_down_bytes;
@@ -383,6 +467,7 @@ typedef struct CudaGraphModel {
     size_t ext_stage_cap;
 
     /* GDN scratch */
+    float* buf_gdn_in;
     float* buf_gdn_qkv;
     float* buf_gdn_z;
     float* buf_gdn_a;
@@ -409,7 +494,12 @@ typedef struct CudaGraphModel {
     uint32_t q4_ple_conv_kernel;
     uint32_t q4_ple_conv_dilation;
     uint32_t q4_ple_conv_slen;
-    uint32_t q4_ple_conv_cursor;
+    uint32_t q4_ple_conv_cursor[PRISM_MAX_KV_SLOTS];
+    uint32_t q4_ple_next_pos[PRISM_MAX_KV_SLOTS];
+    uint32_t q4_ple_needs_reset[PRISM_MAX_KV_SLOTS];
+    uint32_t q4_ple_next_pos_shadow;
+    uint32_t q4_ple_needs_reset_shadow;
+    uint32_t q4_ple_shadow_slot;
     uint8_t* q4_ple_key_w;
     __half* q4_ple_key_s;
     uint32_t q4_ple_key_w4;
@@ -427,6 +517,11 @@ typedef struct CudaGraphModel {
     float* buf_q4_ple_key;
     float* buf_q4_ple_val;
     float* h_q4_ple_pinned;
+    uint32_t q4_ple_batch_cap;
+    float* buf_q4_ple_embed_batch;
+    float* buf_q4_ple_wht_batch;
+    float* buf_q4_ple_key_batch;
+    float* buf_q4_ple_val_batch;
 
     /* Scratch activations (sized for CUDA_GRAPH_PREFILL_CHUNK) */
     float* buf_x;
@@ -457,6 +552,9 @@ typedef struct CudaGraphModel {
     uint32_t* buf_doc_starts;
     uint32_t* buf_tree_positions;
     uint64_t* buf_tree_masks;
+    uint32_t* d_batch_tok_ids;
+    uint32_t* d_batch_positions;
+    uint32_t* d_batch_kv_slots;
     uint32_t* buf_gather_src;
     uint32_t* buf_gather_dst;
     float* buf_rerank_out;
@@ -465,6 +563,8 @@ typedef struct CudaGraphModel {
     int8_t* buf_xq;
     float* buf_xs;
     float2* buf_q8_1_ds;
+    int8_t* buf_xq_batch;
+    float2* buf_q8_1_ds_batch;
     uint32_t buf_xq_cap;
     __half* buf_tc_w_f16;
     size_t buf_tc_w_cap;
@@ -477,6 +577,9 @@ typedef struct CudaGraphModel {
     uint32_t kv_cache_dtype;
     uint32_t kv_slot_count;
     uint32_t active_kv_slot;
+    uint32_t gdn_shadow_slot;
+    uint32_t has_dense_on_host;
+    uint32_t has_dense_on_host_pageable;
     CgCublasLtCache cublas_cache;
 
     /* Zero-recapture Piecewise Segmented CUDA Graph capture/replay (4 split-K buckets x 2 modes: greedy / logits) */
@@ -487,6 +590,25 @@ typedef struct CudaGraphModel {
     int graph_capture_disabled[CG_GRAPH_SLOTS];
     CgGraphSegment* segments;
     uint32_t num_segments;
+
+    /* Zero-overhead async decode pipeline (ABI 210 Phase 1) */
+    cudaEvent_t async_done_ev;
+    uint32_t* d_async_out;
+    uint32_t* h_async_out;
+    int async_pending;
+    CgSampleWorkspace async_sample_ws;
+    uint32_t* h_async_hist_pinned;
+    uint32_t h_async_hist_cap;
+    uint32_t* h_async_mask_pinned;
+    uint32_t h_async_mask_cap;
+
+    /* Bucketed CUDA Graph capture for B in 2..=PRISM_MAX_KV_SLOTS batched decode */
+    cudaGraphExec_t batch_graph_exec[PRISM_MAX_KV_SLOTS + 1];
+    uint32_t batch_graph_kv_cap[PRISM_MAX_KV_SLOTS + 1];
+    int batch_graph_capture_disabled[PRISM_MAX_KV_SLOTS + 1];
+    uint8_t batch_graph_use_ple_table[PRISM_MAX_KV_SLOTS + 1];
+    uint32_t* h_batch_meta_pinned;
+    uint32_t* h_batch_argmax_pinned;
 
     /* QSA Sparse Attention shared scratch buffers */
     uint32_t has_qsa;
@@ -512,8 +634,58 @@ typedef struct CudaGraphModel {
     uint32_t* buf_qsa_active_idx;
     uint32_t* buf_qsa_active_cnt;
 
+    /* Phase 2 Paged KV, Varlen Mixed Batch & Weight Repacking state */
+    uint32_t phase2_flags;
+    uint32_t paged_kv_enabled;
+    uint32_t paged_kv_block_size;
+    uint32_t paged_kv_num_blocks;
+    uint32_t weight_repack_active;
+    uint32_t repacked_layer_count;
+    uint64_t repacked_bytes;
+    CgRepackedTensor lm_head_repacked;
+    const void* repack_hash_keys[CG_REPACK_HASH_CAP];
+    const CgRepackedTensor* repack_hash_vals[CG_REPACK_HASH_CAP];
+
+    uint32_t* d_varlen_meta_slab;
+    uint32_t* d_varlen_tok_ids;
+    uint32_t* d_varlen_rope_pos;
+    uint32_t* d_varlen_seq_ids;
+    uint32_t* d_varlen_tok_seq;
+    uint32_t* d_varlen_seq_tok_off;
+    uint32_t* d_varlen_seq_tok_cnt;
+    uint32_t* d_varlen_seq_blk_off;
+    uint32_t* d_varlen_seq_num_blks;
+    uint32_t* d_varlen_block_tables;
+    uint32_t* d_varlen_out_tok_idx;
+    uint32_t* d_varlen_out_dst_idx;
+    uint32_t varlen_block_cap;
+    uint32_t varlen_act_cap;
+    uint32_t buf_argmax_cap;
+    uint32_t* d_varlen_iota;
+    uint32_t* d_varlen_ones;
+    float* d_varlen_argmax_pv;
+    uint32_t* d_varlen_argmax_pi;
+    float* d_varlen_split_o;
+    float* d_varlen_split_m;
+    float* d_varlen_split_l;
+    uint32_t varlen_split_ready;
+    CgSampleBatchWorkspace varlen_sample_ws;
+    uint32_t* h_varlen_meta_pinned;
+    uint32_t* h_varlen_bt_pinned;
+    uint32_t h_varlen_bt_cap;
+    uint32_t* d_varlen_q4_ple_meta;
+    uint32_t* h_varlen_q4_ple_meta_pinned;
+    cudaGraphExec_t varlen_graph_exec[PRISM_MAX_PAGED_SEQS + 1];
+    CgVarlenGraphKey varlen_graph_key[PRISM_MAX_PAGED_SEQS + 1];
+    int varlen_graph_capture_disabled[PRISM_MAX_PAGED_SEQS + 1];
+    cudaGraphExec_t varlen_graph_logits_exec[PRISM_MAX_PAGED_SEQS + 1];
+    CgVarlenGraphKey varlen_graph_logits_key[PRISM_MAX_PAGED_SEQS + 1];
+    int varlen_graph_logits_capture_disabled[PRISM_MAX_PAGED_SEQS + 1];
+
     CudaLayerState* layers;
 } CudaGraphModel;
+
+static void cg_reset_paged_kv_locked(CudaGraphModel* m);
 
 static PrismMutex g_cg_mutex = PRISM_MUTEX_INIT;
 static CudaGraphModel* g_cg_models[CUDA_GRAPH_MAX_MODELS];
@@ -521,6 +693,37 @@ static int g_moe_pinned_budget_has_override = 0;
 static uint64_t g_moe_pinned_budget_override_bytes = 0ull;
 static uint64_t g_moe_pinned_allocated_bytes = 0ull;
 static uint64_t g_vram_reserve_override_bytes = 0ull;
+
+static void cg_invalidate_batch_graphs(CudaGraphModel* m) {
+    if (!m) return;
+    for (uint32_t b = 0u; b <= PRISM_MAX_KV_SLOTS; ++b) {
+        if (m->batch_graph_exec[b]) {
+            cudaGraphExecDestroy(m->batch_graph_exec[b]);
+            m->batch_graph_exec[b] = NULL;
+        }
+        m->batch_graph_kv_cap[b] = 0u;
+        m->batch_graph_capture_disabled[b] = 0;
+        m->batch_graph_use_ple_table[b] = 0u;
+    }
+}
+
+static void cg_invalidate_varlen_graphs(CudaGraphModel* m) {
+    if (!m) return;
+    for (uint32_t b = 0u; b <= PRISM_MAX_PAGED_SEQS; ++b) {
+        if (m->varlen_graph_exec[b]) {
+            cudaGraphExecDestroy(m->varlen_graph_exec[b]);
+            m->varlen_graph_exec[b] = NULL;
+        }
+        memset(&m->varlen_graph_key[b], 0, sizeof(m->varlen_graph_key[b]));
+        m->varlen_graph_capture_disabled[b] = 0;
+        if (m->varlen_graph_logits_exec[b]) {
+            cudaGraphExecDestroy(m->varlen_graph_logits_exec[b]);
+            m->varlen_graph_logits_exec[b] = NULL;
+        }
+        memset(&m->varlen_graph_logits_key[b], 0, sizeof(m->varlen_graph_logits_key[b]));
+        m->varlen_graph_logits_capture_disabled[b] = 0;
+    }
+}
 
 static void cg_invalidate_graphs(CudaGraphModel* m) {
     if (!m) return;
@@ -542,6 +745,18 @@ static void cg_invalidate_graphs(CudaGraphModel* m) {
             }
         }
     }
+    cg_invalidate_batch_graphs(m);
+    cg_invalidate_varlen_graphs(m);
+}
+
+static inline void cg_drain_pending_async_locked(CudaGraphModel* m) {
+    if (!m || !m->async_pending) return;
+    if (m->async_done_ev) {
+        (void)cudaEventSynchronize(m->async_done_ev);
+    } else if (m->stream) {
+        (void)cudaStreamSynchronize(m->stream);
+    }
+    m->async_pending = 0;
 }
 
 static inline int cg_layer_has_moe_weights(const CudaLayerState* lb) {
@@ -554,6 +769,7 @@ static inline int cg_layer_has_moe_weights(const CudaLayerState* lb) {
 static int cg_state_shadow_op(CudaGraphModel* m, int is_rollback) {
     if (!m) return -1;
     PRISM_MUTEX_LOCK(&g_cg_mutex);
+    cg_drain_pending_async_locked(m);
     if (is_rollback && !m->shadow_captured) {
         PRISM_MUTEX_UNLOCK(&g_cg_mutex);
         return -1;
@@ -567,18 +783,27 @@ static int cg_state_shadow_op(CudaGraphModel* m, int is_rollback) {
     size_t conv_bytes = (size_t)conv_dim * conv_sl * sizeof(float);
     size_t ssm_bytes = (size_t)c.gdn_num_v_heads * c.gdn_k_head_dim * c.gdn_v_head_dim * sizeof(float);
 
+    uint32_t gdn_slot = m->active_kv_slot;
+    if (gdn_slot >= m->kv_slot_count) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+    int has_gdn_layers = 0;
     for (uint32_t l = 0u; l < c.num_layers; ++l) {
         CudaLayerState* lb = &m->layers[l];
         if (lb->layer_kind != PRISM_METAL_LAYER_LINEAR_GDN || !lb->gdn_conv_state || !lb->gdn_ssm_state) {
             continue;
         }
+        has_gdn_layers = 1;
+        float* conv_slot = lb->gdn_conv_state + (size_t)gdn_slot * lb->gdn_conv_slot_elems;
+        float* ssm_slot = lb->gdn_ssm_state + (size_t)gdn_slot * lb->gdn_ssm_slot_elems;
         if (is_rollback) {
-            if (!lb->gdn_conv_shadow || !lb->gdn_ssm_shadow) {
+            if (m->gdn_shadow_slot != gdn_slot || !lb->gdn_conv_shadow || !lb->gdn_ssm_shadow) {
                 PRISM_MUTEX_UNLOCK(&g_cg_mutex);
                 return -1;
             }
-            if (cudaMemcpyAsync(lb->gdn_conv_state, lb->gdn_conv_shadow, conv_bytes, cudaMemcpyDeviceToDevice, m->stream) != cudaSuccess ||
-                cudaMemcpyAsync(lb->gdn_ssm_state, lb->gdn_ssm_shadow, ssm_bytes, cudaMemcpyDeviceToDevice, m->stream) != cudaSuccess) {
+            if (cudaMemcpyAsync(conv_slot, lb->gdn_conv_shadow, conv_bytes, cudaMemcpyDeviceToDevice, m->stream) != cudaSuccess ||
+                cudaMemcpyAsync(ssm_slot, lb->gdn_ssm_shadow, ssm_bytes, cudaMemcpyDeviceToDevice, m->stream) != cudaSuccess) {
                 PRISM_MUTEX_UNLOCK(&g_cg_mutex);
                 return -1;
             }
@@ -589,25 +814,32 @@ static int cg_state_shadow_op(CudaGraphModel* m, int is_rollback) {
                 PRISM_MUTEX_UNLOCK(&g_cg_mutex);
                 return -1;
             }
-            if (cudaMemcpyAsync(lb->gdn_conv_shadow, lb->gdn_conv_state, conv_bytes, cudaMemcpyDeviceToDevice, m->stream) != cudaSuccess ||
-                cudaMemcpyAsync(lb->gdn_ssm_shadow, lb->gdn_ssm_state, ssm_bytes, cudaMemcpyDeviceToDevice, m->stream) != cudaSuccess) {
+            if (cudaMemcpyAsync(lb->gdn_conv_shadow, conv_slot, conv_bytes, cudaMemcpyDeviceToDevice, m->stream) != cudaSuccess ||
+                cudaMemcpyAsync(lb->gdn_ssm_shadow, ssm_slot, ssm_bytes, cudaMemcpyDeviceToDevice, m->stream) != cudaSuccess) {
                 PRISM_MUTEX_UNLOCK(&g_cg_mutex);
                 return -1;
             }
         }
     }
+    if (!is_rollback && has_gdn_layers) {
+        m->gdn_shadow_slot = gdn_slot;
+    }
     if (m->q4_ple_conv_ring && m->q4_ple_conv_slen > 0u) {
-        size_t ring_bytes = (size_t)m->q4_ple_conv_slen * c.qwen4_hc_count * c.hidden_size * sizeof(float);
+        size_t ring_elems = (size_t)m->q4_ple_conv_slen * c.qwen4_hc_count * c.hidden_size;
+        size_t ring_bytes = ring_elems * sizeof(float);
+        float* ring_slot = m->q4_ple_conv_ring + (size_t)gdn_slot * ring_elems;
         if (is_rollback) {
-            if (!m->q4_ple_conv_ring_shadow) {
+            if (m->q4_ple_shadow_slot != gdn_slot || !m->q4_ple_conv_ring_shadow) {
                 PRISM_MUTEX_UNLOCK(&g_cg_mutex);
                 return -1;
             }
-            if (cudaMemcpyAsync(m->q4_ple_conv_ring, m->q4_ple_conv_ring_shadow, ring_bytes, cudaMemcpyDeviceToDevice, m->stream) != cudaSuccess) {
+            if (cudaMemcpyAsync(ring_slot, m->q4_ple_conv_ring_shadow, ring_bytes, cudaMemcpyDeviceToDevice, m->stream) != cudaSuccess) {
                 PRISM_MUTEX_UNLOCK(&g_cg_mutex);
                 return -1;
             }
-            m->q4_ple_conv_cursor = m->q4_ple_conv_cursor_shadow;
+            m->q4_ple_conv_cursor[gdn_slot] = m->q4_ple_conv_cursor_shadow;
+            m->q4_ple_next_pos[gdn_slot] = m->q4_ple_next_pos_shadow;
+            m->q4_ple_needs_reset[gdn_slot] = m->q4_ple_needs_reset_shadow;
         } else {
             if (!m->q4_ple_conv_ring_shadow) {
                 m->q4_ple_conv_ring_shadow = (float*)cg_alloc_zero(ring_bytes);
@@ -616,11 +848,14 @@ static int cg_state_shadow_op(CudaGraphModel* m, int is_rollback) {
                     return -1;
                 }
             }
-            if (cudaMemcpyAsync(m->q4_ple_conv_ring_shadow, m->q4_ple_conv_ring, ring_bytes, cudaMemcpyDeviceToDevice, m->stream) != cudaSuccess) {
+            if (cudaMemcpyAsync(m->q4_ple_conv_ring_shadow, ring_slot, ring_bytes, cudaMemcpyDeviceToDevice, m->stream) != cudaSuccess) {
                 PRISM_MUTEX_UNLOCK(&g_cg_mutex);
                 return -1;
             }
-            m->q4_ple_conv_cursor_shadow = m->q4_ple_conv_cursor;
+            m->q4_ple_shadow_slot = gdn_slot;
+            m->q4_ple_conv_cursor_shadow = m->q4_ple_conv_cursor[gdn_slot];
+            m->q4_ple_next_pos_shadow = m->q4_ple_next_pos[gdn_slot];
+            m->q4_ple_needs_reset_shadow = m->q4_ple_needs_reset[gdn_slot];
         }
     }
     if (m->has_qsa) {
@@ -701,6 +936,59 @@ static int cg_state_shadow_op(CudaGraphModel* m, int is_rollback) {
     return 0;
 }
 
+static int cg_qsa_ensure_capacity(CudaGraphModel* m, uint32_t min_len) {
+    if (!m || !m->has_qsa) return 1;
+    if (min_len > m->cfg.max_seq_len) return 0;
+    int reallocated = 0;
+    uint32_t kv_slots = (m->kv_slot_count > 0u) ? m->kv_slot_count : 1u;
+    for (uint32_t l = 0u; l < m->cfg.num_layers; ++l) {
+        CudaLayerState* lb = &m->layers[l];
+        if (!lb->has_qsa || lb->qsa_cap >= min_len) continue;
+        uint32_t new_cap = lb->qsa_cap ? lb->qsa_cap : 4096u;
+        while (new_cap < min_len && new_cap < m->cfg.max_seq_len) {
+            new_cap = (new_cap <= m->cfg.max_seq_len / 2u) ? (new_cap * 2u) : m->cfg.max_seq_len;
+        }
+        if (new_cap > m->cfg.max_seq_len) new_cap = m->cfg.max_seq_len;
+        uint32_t ratio = (lb->qsa_compress_ratio > 0u) ? lb->qsa_compress_ratio : 1u;
+        uint32_t new_blk_cap = (new_cap + ratio - 1u) / ratio;
+        size_t stride = (size_t)lb->qsa_kv_heads * (size_t)lb->qsa_head_dim;
+        size_t new_slot_tok = (size_t)new_cap * stride;
+        size_t old_slot_tok = (size_t)lb->qsa_cap * stride;
+        size_t new_slot_blk = (size_t)new_blk_cap * stride;
+        size_t old_slot_blk = (size_t)lb->qsa_block_cap * stride;
+        float* ntok = (float*)cg_alloc_zero((size_t)kv_slots * new_slot_tok * sizeof(float));
+        float* nblk = (float*)cg_alloc_zero((size_t)kv_slots * new_slot_blk * sizeof(float));
+        if (!ntok || !nblk) {
+            cudaFree(ntok); cudaFree(nblk);
+            if (reallocated) cg_invalidate_graphs(m);
+            return 0;
+        }
+        if (lb->qsa_cap > 0u && lb->qsa_token_keys && lb->qsa_block_keys) {
+            for (uint32_t s = 0u; s < kv_slots; ++s) {
+                cudaMemcpy(ntok + (size_t)s * new_slot_tok,
+                           lb->qsa_token_keys + (size_t)s * old_slot_tok,
+                           old_slot_tok * sizeof(float), cudaMemcpyDeviceToDevice);
+                cudaMemcpy(nblk + (size_t)s * new_slot_blk,
+                           lb->qsa_block_keys + (size_t)s * old_slot_blk,
+                           old_slot_blk * sizeof(float), cudaMemcpyDeviceToDevice);
+            }
+        }
+        cudaFree(lb->qsa_token_keys); cudaFree(lb->qsa_block_keys);
+        cudaFree(lb->qsa_token_keys_shadow); cudaFree(lb->qsa_block_keys_shadow);
+        lb->qsa_token_keys = ntok;
+        lb->qsa_block_keys = nblk;
+        lb->qsa_token_keys_shadow = NULL;
+        lb->qsa_block_keys_shadow = NULL;
+        lb->qsa_seq_len_shadow = 0u;
+        m->shadow_captured = 0;
+        lb->qsa_cap = new_cap;
+        lb->qsa_block_cap = new_blk_cap;
+        reallocated = 1;
+    }
+    if (reallocated) cg_invalidate_graphs(m);
+    return 1;
+}
+
 static int cg_ensure_kv_capacity(CudaGraphModel* m, uint32_t needed, int include_swa) {
     if (needed > m->cfg.max_seq_len) return 0;
     int reallocated = 0;
@@ -760,65 +1048,59 @@ static int cg_ensure_kv_capacity(CudaGraphModel* m, uint32_t needed, int include
         lb->kv_cap = new_cap;
         reallocated = 1;
     }
-    if (m->has_qsa) {
-        for (uint32_t l = 0u; l < m->cfg.num_layers; ++l) {
-            CudaLayerState* lb = &m->layers[l];
-            if (!lb->has_qsa || lb->qsa_cap >= needed) continue;
-            uint32_t new_cap = lb->qsa_cap ? lb->qsa_cap : 4096u;
-            while (new_cap < needed && new_cap < m->cfg.max_seq_len) {
-                new_cap = (new_cap <= m->cfg.max_seq_len / 2u) ? (new_cap * 2u) : m->cfg.max_seq_len;
-            }
-            if (new_cap > m->cfg.max_seq_len) new_cap = m->cfg.max_seq_len;
-            uint32_t ratio = (lb->qsa_compress_ratio > 0u) ? lb->qsa_compress_ratio : 1u;
-            uint32_t new_blk_cap = (new_cap + ratio - 1u) / ratio;
-            size_t stride = (size_t)lb->qsa_kv_heads * (size_t)lb->qsa_head_dim;
-            size_t new_slot_tok = (size_t)new_cap * stride;
-            size_t old_slot_tok = (size_t)lb->qsa_cap * stride;
-            size_t new_slot_blk = (size_t)new_blk_cap * stride;
-            size_t old_slot_blk = (size_t)lb->qsa_block_cap * stride;
-            float* ntok = (float*)cg_alloc_zero((size_t)kv_slots * new_slot_tok * sizeof(float));
-            float* nblk = (float*)cg_alloc_zero((size_t)kv_slots * new_slot_blk * sizeof(float));
-            if (!ntok || !nblk) {
-                cudaFree(ntok); cudaFree(nblk);
-                if (reallocated) cg_invalidate_graphs(m);
-                return 0;
-            }
-            if (lb->qsa_cap > 0u && lb->qsa_token_keys && lb->qsa_block_keys) {
-                for (uint32_t s = 0u; s < kv_slots; ++s) {
-                    cudaMemcpy(ntok + (size_t)s * new_slot_tok,
-                               lb->qsa_token_keys + (size_t)s * old_slot_tok,
-                               old_slot_tok * sizeof(float), cudaMemcpyDeviceToDevice);
-                    cudaMemcpy(nblk + (size_t)s * new_slot_blk,
-                               lb->qsa_block_keys + (size_t)s * old_slot_blk,
-                               old_slot_blk * sizeof(float), cudaMemcpyDeviceToDevice);
-                }
-            }
-            cudaFree(lb->qsa_token_keys); cudaFree(lb->qsa_block_keys);
-            cudaFree(lb->qsa_token_keys_shadow); cudaFree(lb->qsa_block_keys_shadow);
-            lb->qsa_token_keys = ntok;
-            lb->qsa_block_keys = nblk;
-            lb->qsa_token_keys_shadow = NULL;
-            lb->qsa_block_keys_shadow = NULL;
-            lb->qsa_seq_len_shadow = 0u;
-            m->shadow_captured = 0;
-            lb->qsa_cap = new_cap;
-            lb->qsa_block_cap = new_blk_cap;
-            reallocated = 1;
+    if (reallocated) cg_invalidate_graphs(m);
+    if (m->has_qsa && !cg_qsa_ensure_capacity(m, needed)) {
+        return 0;
+    }
+    return 1;
+}
+
+static inline int cg_is_repack_sentinel(const CudaGraphModel* m, const void* ptr) {
+    if (!m || !ptr) return 0;
+    if (ptr == (const void*)&m->lm_head_repacked) {
+        return (m->lm_head_repacked.magic == CG_REPACK_SENTINEL_MAGIC) ? 1 : 0;
+    }
+    if (m->layers && m->cfg.num_layers > 0u) {
+        uintptr_t p = (uintptr_t)ptr;
+        uintptr_t lo = (uintptr_t)m->layers;
+        uintptr_t hi = (uintptr_t)(m->layers + m->cfg.num_layers);
+        if (p >= lo && p < hi) {
+            const CgRepackedTensor* rt = (const CgRepackedTensor*)ptr;
+            return (rt->magic == CG_REPACK_SENTINEL_MAGIC) ? 1 : 0;
         }
     }
-    if (reallocated) cg_invalidate_graphs(m);
-    return 1;
+    return 0;
+}
+
+static inline void cg_cuda_free_orig_w(const CudaGraphModel* m, void* ptr) {
+    if (!ptr) return;
+    if (cg_is_repack_sentinel(m, ptr)) return;
+    cudaFree(ptr);
 }
 
 static void cg_free_model(CudaGraphModel* m) {
     if (!m) return;
+    cg_drain_pending_async_locked(m);
     if (m->stream) (void)cudaStreamSynchronize(m->stream);
+    if (m->copy_stream) (void)cudaStreamSynchronize(m->copy_stream);
     if (m->prefetch_stream) (void)cudaStreamSynchronize(m->prefetch_stream);
     cg_invalidate_graphs(m);
     cg_cublaslt_cache_destroy(&m->cublas_cache);
     free(m->segments);
     m->segments = NULL;
     m->num_segments = 0u;
+    if (m->async_done_ev) cudaEventDestroy(m->async_done_ev);
+    cudaFree(m->d_async_out);
+    if (m->h_async_out) cudaFreeHost(m->h_async_out);
+    cg_sample_ws_free(&m->async_sample_ws);
+    if (m->h_async_hist_pinned) cudaFreeHost(m->h_async_hist_pinned);
+    if (m->h_async_mask_pinned) cudaFreeHost(m->h_async_mask_pinned);
+    if (m->h_batch_meta_pinned) cudaFreeHost(m->h_batch_meta_pinned);
+    if (m->h_batch_argmax_pinned) cudaFreeHost(m->h_batch_argmax_pinned);
+    for (int i = 0; i < 2; ++i) {
+        if (m->dense_stage_ready[i]) cudaEventDestroy(m->dense_stage_ready[i]);
+        if (m->dense_stage_consumed[i]) cudaEventDestroy(m->dense_stage_consumed[i]);
+    }
     if (m->copy_done_event) cudaEventDestroy(m->copy_done_event);
     if (m->router_ready_event) cudaEventDestroy(m->router_ready_event);
     if (m->prefetch_done_event) cudaEventDestroy(m->prefetch_done_event);
@@ -829,11 +1111,27 @@ static void cg_free_model(CudaGraphModel* m) {
     cudaFree(m->d_step_params);
     if (m->h_step_params) cudaFreeHost(m->h_step_params);
     if (m->h_argmax_pinned) cudaFreeHost(m->h_argmax_pinned);
-    cudaFree(m->embed_f16);
+    if (m->embed_f16_is_host_mapped) {
+        if (m->embed_f16_host) cudaFreeHost(m->embed_f16_host);
+    } else {
+        cudaFree(m->embed_f16);
+    }
+    m->embed_f16 = NULL;
+    m->embed_f16_host = NULL;
+    m->embed_f16_is_host_mapped = 0u;
+    if (m->embed_ggml_w && m->embed_ggml_reuses_lm_head == 0u) {
+        cg_cuda_free_orig_w(m, m->embed_ggml_w);
+    }
+    m->embed_ggml_w = NULL;
+    m->embed_ggml_bytes = 0u;
+    m->embed_ggml_row_bytes = 0u;
+    m->embed_ggml_abi_kind = 0u;
+    m->embed_ggml_type = 0u;
+    m->embed_ggml_reuses_lm_head = 0u;
     cudaFree(m->final_norm);
     cudaFree(m->rope_inv_freq_global);
     cudaFree(m->rope_inv_freq_local);
-    cudaFree(m->lm_head_w);
+    cg_cuda_free_orig_w(m, m->lm_head_w);
     cudaFree(m->lm_head_s);
     cudaFree(m->ple_model_proj_w);
     cudaFree(m->ple_model_proj_s);
@@ -845,6 +1143,7 @@ static void cg_free_model(CudaGraphModel* m) {
     cudaFree(m->buf_ple_act);
     if (m->h_ple_tok_pinned) cudaFreeHost(m->h_ple_tok_pinned);
     cg_ple_batch_free(&m->ple_batch);
+    cudaFree(m->d_ple_table);
     cudaFree(m->buf_moe_router_in);
     cudaFree(m->buf_moe_router_logits);
     cudaFree(m->buf_moe_top_idx);
@@ -853,6 +1152,12 @@ static void cg_free_model(CudaGraphModel* m) {
     cudaFree(m->buf_moe_act);
     cudaFree(m->buf_moe_out);
     cudaFree(m->buf_moe_accum);
+    for (int i = 0; i < 2; ++i) {
+        cudaFree(m->dense_stage_w[i]);
+        cudaFree(m->dense_stage_s[i]);
+        m->dense_stage_w[i] = NULL;
+        m->dense_stage_s[i] = NULL;
+    }
     cudaFree(m->buf_moe_slot_map);
     cudaFree(m->buf_moe_need_fill);
     cudaFree(m->buf_moe_lookahead_idx);
@@ -903,6 +1208,8 @@ static void cg_free_model(CudaGraphModel* m) {
     free(m->h_moe_dispatch_offsets);
     free(m->h_moe_dispatch_cursor);
     free(m->h_moe_dispatch_active_experts);
+    cudaFree(m->d_moe_dispatch_packed);
+    if (m->h_moe_dispatch_packed) cudaFreeHost(m->h_moe_dispatch_packed);
     cudaFree(m->buf_qsa_q);
     cudaFree(m->buf_qsa_k);
     cudaFree(m->buf_qsa_w);
@@ -915,7 +1222,13 @@ static void cg_free_model(CudaGraphModel* m) {
     cudaFree(m->buf_qsa_active_cnt);
     m->ext_moe_fetch_fn = NULL;
     m->ext_moe_release_fn = NULL;
+    m->ext_moe_prefetch_async_fn = NULL;
+    m->ext_moe_v2_flags = 0u;
     m->ext_moe_user_ctx = NULL;
+    cudaFree(m->d_lookahead_top_idx); m->d_lookahead_top_idx = NULL;
+    cudaFree(m->d_lookahead_top_w); m->d_lookahead_top_w = NULL;
+    cudaFree(m->d_lookahead_logits); m->d_lookahead_logits = NULL;
+    if (m->h_lookahead_top_idx_pinned) { cudaFreeHost(m->h_lookahead_top_idx_pinned); m->h_lookahead_top_idx_pinned = NULL; }
     for (uint32_t s = 0u; s < m->ext_pool_num_slabs && s < 64u; ++s) {
         cudaFree(m->ext_pool_slabs[s]);
         m->ext_pool_slabs[s] = NULL;
@@ -928,6 +1241,7 @@ static void cg_free_model(CudaGraphModel* m) {
     free(m->h_ext_miss_slices);
     free(m->h_ext_miss_ids);
     if (m->h_ext_stage_buf) cudaFreeHost(m->h_ext_stage_buf);
+    cudaFree(m->buf_gdn_in);
     cudaFree(m->buf_gdn_qkv);
     cudaFree(m->buf_gdn_z);
     cudaFree(m->buf_gdn_a);
@@ -957,6 +1271,10 @@ static void cg_free_model(CudaGraphModel* m) {
     cudaFree(m->buf_q4_ple_key);
     cudaFree(m->buf_q4_ple_val);
     if (m->h_q4_ple_pinned) cudaFreeHost(m->h_q4_ple_pinned);
+    cudaFree(m->buf_q4_ple_embed_batch);
+    cudaFree(m->buf_q4_ple_wht_batch);
+    cudaFree(m->buf_q4_ple_key_batch);
+    cudaFree(m->buf_q4_ple_val_batch);
     cudaFree(m->buf_x);
     cudaFree(m->buf_norm);
     cudaFree(m->buf_norm_raw);
@@ -973,6 +1291,33 @@ static void cg_free_model(CudaGraphModel* m) {
     cudaFree(m->buf_act);
     cudaFree(m->buf_logits);
     cudaFree(m->buf_verify_logits);
+    cudaFree(m->d_varlen_meta_slab);
+    m->d_varlen_meta_slab = NULL;
+    m->d_varlen_tok_ids = NULL;
+    m->d_varlen_rope_pos = NULL;
+    m->d_varlen_seq_ids = NULL;
+    m->d_varlen_tok_seq = NULL;
+    m->d_varlen_seq_tok_off = NULL;
+    m->d_varlen_seq_tok_cnt = NULL;
+    m->d_varlen_seq_blk_off = NULL;
+    m->d_varlen_seq_num_blks = NULL;
+    m->d_varlen_out_tok_idx = NULL;
+    cudaFree(m->d_varlen_block_tables);
+    cudaFree(m->d_varlen_out_dst_idx);
+    cudaFree(m->d_varlen_iota);
+    cudaFree(m->d_varlen_ones);
+    cudaFree(m->d_varlen_argmax_pv);
+    cudaFree(m->d_varlen_argmax_pi);
+    cudaFree(m->d_varlen_split_o);
+    cudaFree(m->d_varlen_split_m);
+    cudaFree(m->d_varlen_split_l);
+    cg_sample_batch_ws_free(&m->varlen_sample_ws);
+    if (m->h_varlen_meta_pinned) cudaFreeHost(m->h_varlen_meta_pinned);
+    if (m->h_varlen_bt_pinned) cudaFreeHost(m->h_varlen_bt_pinned);
+    cudaFree(m->d_varlen_q4_ple_meta); m->d_varlen_q4_ple_meta = NULL;
+    if (m->h_varlen_q4_ple_meta_pinned) { cudaFreeHost(m->h_varlen_q4_ple_meta_pinned); m->h_varlen_q4_ple_meta_pinned = NULL; }
+    cudaFree(m->lm_head_repacked.d_qs);
+    cudaFree(m->lm_head_repacked.d_sm);
     cudaFree(m->buf_argmax);
     cudaFree(m->buf_argmax_pv);
     cudaFree(m->buf_argmax_pi);
@@ -984,6 +1329,9 @@ static void cg_free_model(CudaGraphModel* m) {
     cudaFree(m->buf_doc_starts);
     cudaFree(m->buf_tree_positions);
     cudaFree(m->buf_tree_masks);
+    cudaFree(m->d_batch_tok_ids);
+    cudaFree(m->d_batch_positions);
+    cudaFree(m->d_batch_kv_slots);
     cudaFree(m->buf_gather_src);
     cudaFree(m->buf_gather_dst);
     cudaFree(m->buf_rerank_out);
@@ -991,6 +1339,8 @@ static void cg_free_model(CudaGraphModel* m) {
     cudaFree(m->buf_xq);
     cudaFree(m->buf_xs);
     cudaFree(m->buf_q8_1_ds);
+    cudaFree(m->buf_xq_batch);
+    cudaFree(m->buf_q8_1_ds_batch);
     cudaFree(m->buf_tc_w_f16);
     cudaFree(m->buf_tc_x_f16);
     cudaFree(m->buf_tc_amax);
@@ -1006,17 +1356,32 @@ static void cg_free_model(CudaGraphModel* m) {
             cudaFree(lb->q_norm);
             cudaFree(lb->k_norm);
             cudaFree(lb->attn_sinks);
-            cudaFree(lb->qkv_w); cudaFree(lb->qkv_s); cudaFree(lb->qkv_b);
-            cudaFree(lb->q_w); cudaFree(lb->q_s); cudaFree(lb->q_b);
-            cudaFree(lb->k_w); cudaFree(lb->k_s); cudaFree(lb->k_b);
-            cudaFree(lb->v_w); cudaFree(lb->v_s); cudaFree(lb->v_b);
-            cudaFree(lb->o_w); cudaFree(lb->o_s); cudaFree(lb->o_b);
-            cudaFree(lb->gate_up_w); cudaFree(lb->gate_up_s);
-            cudaFree(lb->gate_w); cudaFree(lb->gate_s);
-            cudaFree(lb->up_w); cudaFree(lb->up_s);
-            cudaFree(lb->down_w); cudaFree(lb->down_s);
-            cudaFree(lb->ple_gate_w); cudaFree(lb->ple_gate_s);
-            cudaFree(lb->ple_proj_w); cudaFree(lb->ple_proj_s);
+            cg_cuda_free_orig_w(m, lb->qkv_w); cudaFree(lb->qkv_s); cudaFree(lb->qkv_b);
+            cg_cuda_free_orig_w(m, lb->q_w); cudaFree(lb->q_s); cudaFree(lb->q_b);
+            cg_cuda_free_orig_w(m, lb->k_w); cudaFree(lb->k_s); cudaFree(lb->k_b);
+            cg_cuda_free_orig_w(m, lb->v_w); cudaFree(lb->v_s); cudaFree(lb->v_b);
+            cg_cuda_free_orig_w(m, lb->o_w); cudaFree(lb->o_s); cudaFree(lb->o_b);
+            cg_cuda_free_orig_w(m, lb->gate_up_w); cudaFree(lb->gate_up_s);
+            if (lb->dense_on_host == 1u) {
+                for (int dp = 0; dp < 6; ++dp) {
+                    if (lb->dense_host_ptrs[dp]) cudaFreeHost(lb->dense_host_ptrs[dp]);
+                }
+                uint64_t dp_b = (uint64_t)lb->dense_host_pinned_bytes;
+                g_moe_pinned_allocated_bytes = (g_moe_pinned_allocated_bytes >= dp_b)
+                    ? (g_moe_pinned_allocated_bytes - dp_b) : 0ull;
+                m->moe_pinned_allocated_bytes = (m->moe_pinned_allocated_bytes >= dp_b)
+                    ? (m->moe_pinned_allocated_bytes - dp_b) : 0ull;
+            } else if (lb->dense_on_host == 2u) {
+                for (int dp = 0; dp < 6; ++dp) {
+                    free(lb->dense_host_ptrs[dp]);
+                }
+            } else {
+                cg_cuda_free_orig_w(m, lb->gate_w); cudaFree(lb->gate_s);
+                cg_cuda_free_orig_w(m, lb->up_w); cudaFree(lb->up_s);
+                cg_cuda_free_orig_w(m, lb->down_w); cudaFree(lb->down_s);
+            }
+            cg_cuda_free_orig_w(m, lb->ple_gate_w); cudaFree(lb->ple_gate_s);
+            cg_cuda_free_orig_w(m, lb->ple_proj_w); cudaFree(lb->ple_proj_s);
             cudaFree(lb->ple_post_norm);
             cudaFree(lb->moe_router_proj_f16);
             cudaFree(lb->moe_router_bias);
@@ -1062,11 +1427,18 @@ static void cg_free_model(CudaGraphModel* m) {
             cudaFree(lb->moe_cache_rr);
             cudaFree(lb->k_cache); cudaFree(lb->v_cache);
             cudaFree(lb->k_scale); cudaFree(lb->v_scale);
-            cudaFree(lb->gdn_qkv_w); cudaFree(lb->gdn_qkv_s);
-            cudaFree(lb->gdn_z_w); cudaFree(lb->gdn_z_s);
-            cudaFree(lb->gdn_a_w); cudaFree(lb->gdn_a_s);
-            cudaFree(lb->gdn_b_w); cudaFree(lb->gdn_b_s);
-            cudaFree(lb->gdn_out_w); cudaFree(lb->gdn_out_s);
+            cudaFree(lb->paged_k_cache); cudaFree(lb->paged_v_cache);
+            cudaFree(lb->paged_k_scale); cudaFree(lb->paged_v_scale);
+            for (uint32_t rs = 0u; rs < CG_REPACK_MAX_SLOTS; ++rs) {
+                cudaFree(lb->repacked_slots[rs].d_qs);
+                cudaFree(lb->repacked_slots[rs].d_sm);
+            }
+            cg_cuda_free_orig_w(m, lb->gdn_in_w); cudaFree(lb->gdn_in_s);
+            cg_cuda_free_orig_w(m, lb->gdn_qkv_w); cudaFree(lb->gdn_qkv_s);
+            cg_cuda_free_orig_w(m, lb->gdn_z_w); cudaFree(lb->gdn_z_s);
+            cg_cuda_free_orig_w(m, lb->gdn_a_w); cudaFree(lb->gdn_a_s);
+            cg_cuda_free_orig_w(m, lb->gdn_b_w); cudaFree(lb->gdn_b_s);
+            cg_cuda_free_orig_w(m, lb->gdn_out_w); cudaFree(lb->gdn_out_s);
             cudaFree(lb->gdn_conv1d_w); cudaFree(lb->gdn_a_log);
             cudaFree(lb->gdn_dt_bias); cudaFree(lb->gdn_norm_w);
             cudaFree(lb->gdn_conv_state); cudaFree(lb->gdn_ssm_state);
@@ -1109,12 +1481,10 @@ static inline void cg_launch_pdl_ex(
 ) {
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12030)
     if (m && m->sm_arch >= 90) {
-        cudaLaunchAttribute attr[1];
-        memset(attr, 0, sizeof(attr));
+        cudaLaunchAttribute attr[1] = {};
         attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
         attr[0].val.programmaticStreamSerializationAllowed = 1;
-        cudaLaunchConfig_t cfg;
-        memset(&cfg, 0, sizeof(cfg));
+        cudaLaunchConfig_t cfg = {};
         cfg.gridDim = grid_dim;
         cfg.blockDim = block_dim;
         cfg.dynamicSmemBytes = 0;
@@ -1250,7 +1620,84 @@ static void cg_launch_wht_inplace(CudaGraphModel* m, float* buf, uint32_t n, uin
     ck_wht_inplace<<<n_blks, tg, 0, m->stream>>>(buf, n, blk);
 }
 
+#include "cuda_weight_repack.cuh"
 #include "cuda_graph_dispatch.cuh"
+
+static inline int cg_launch_embed_single(
+    CudaGraphModel* m,
+    float* dst,
+    uint32_t token_id,
+    const uint32_t* step_params,
+    uint32_t hc_count,
+    float emb_scale
+) {
+    uint32_t h = m->cfg.hidden_size;
+    if (m->embed_ggml_w != NULL) {
+        const CgRepackedTensor* rt = cg_repack_lookup(m, m->embed_ggml_w);
+        if (rt != NULL && rt->out_dim == m->cfg.vocab_size && rt->in_dim == h) {
+            ck_embed_repacked_single<<<(h + 255u) / 256u, 32, 0, m->stream>>>(
+                rt->active, rt->d_qs, rt->d_sm, rt->sm_stride,
+                token_id, step_params, dst, m->cfg.vocab_size, h, hc_count, emb_scale);
+            return 0;
+        }
+        if (cg_is_repack_sentinel(m, m->embed_ggml_w)) {
+            fprintf(stderr, "[prism_hal_cuda] FATAL: sentinel reached raw fallback kernel (embed_single)\n");
+            return -1;
+        }
+        ck_embed_ggml_single<<<(h + 255u) / 256u, 32, 0, m->stream>>>(
+            m->embed_ggml_w, token_id, step_params, dst,
+            m->embed_ggml_abi_kind, m->cfg.vocab_size, h,
+            m->embed_ggml_row_bytes, hc_count, emb_scale);
+        return 0;
+    }
+    if (m->embed_f16 == NULL) return -1;
+    if (hc_count > 1u) {
+        ck_qwen4_embed_broadcast<<<(h + 255u) / 256u, 256, 0, m->stream>>>(
+            m->embed_f16, dst, token_id, step_params, h, hc_count, emb_scale);
+    } else {
+        ck_embed_f16_single<<<(h + 255u) / 256u, 256, 0, m->stream>>>(
+            m->embed_f16, dst, token_id, step_params, h, emb_scale);
+    }
+    return 0;
+}
+
+static inline int cg_launch_embed_batch(
+    CudaGraphModel* m,
+    const uint32_t* d_tok_ids,
+    float* dst,
+    uint32_t batch_size,
+    uint32_t hc_count,
+    float emb_scale
+) {
+    uint32_t h = m->cfg.hidden_size;
+    if (m->embed_ggml_w != NULL) {
+        const CgRepackedTensor* rt = cg_repack_lookup(m, m->embed_ggml_w);
+        if (rt != NULL && rt->out_dim == m->cfg.vocab_size && rt->in_dim == h) {
+            ck_embed_repacked_batch<<<dim3((h + 255u) / 256u, batch_size), 32, 0, m->stream>>>(
+                rt->active, rt->d_qs, rt->d_sm, rt->sm_stride,
+                d_tok_ids, dst, m->cfg.vocab_size, h, hc_count, emb_scale, batch_size);
+            return 0;
+        }
+        if (cg_is_repack_sentinel(m, m->embed_ggml_w)) {
+            fprintf(stderr, "[prism_hal_cuda] FATAL: sentinel reached raw fallback kernel (embed_batch)\n");
+            return -1;
+        }
+        ck_embed_ggml_batch<<<dim3((h + 255u) / 256u, batch_size), 32, 0, m->stream>>>(
+            m->embed_ggml_w, d_tok_ids, dst,
+            m->embed_ggml_abi_kind, m->cfg.vocab_size, h,
+            m->embed_ggml_row_bytes, hc_count, emb_scale, batch_size);
+        return 0;
+    }
+    if (m->embed_f16 == NULL) return -1;
+    if (hc_count > 1u) {
+        ck_qwen4_embed_broadcast_batch<<<dim3((h + 255u) / 256u, batch_size), 256, 0, m->stream>>>(
+            m->embed_f16, d_tok_ids, dst, h, hc_count, batch_size, emb_scale);
+    } else {
+        ck_embed_f16_batch<<<dim3((h + 255u) / 256u, batch_size), 256, 0, m->stream>>>(
+            m->embed_f16, d_tok_ids, dst, h, batch_size, emb_scale);
+    }
+    return 0;
+}
 
 /* ==================== QSA Runtime Dispatch & Upload Helpers ==================== */
 
@@ -1564,6 +2011,7 @@ static int cg_ensure_q4_batch_buffers(CudaGraphModel* m, uint32_t batch_size) {
     m->buf_q4_shared_out = b_sho;
     m->buf_q4_shared_gate = b_shg;
     m->q4_batch_cap = new_cap;
+    cg_invalidate_graphs(m);
     return 1;
 }
 
@@ -1576,7 +2024,8 @@ static void cg_encode_gdn_layer(
     uint32_t start_pos,
     uint32_t batch_size,
     uint32_t add_residual,
-    const uint32_t* step_params
+    const uint32_t* step_params,
+    int ggml_q8_ready = 0
 ) {
     PrismMetalModelConfig c = m->cfg;
     uint32_t h = c.hidden_size;
@@ -1590,27 +2039,68 @@ static void cg_encode_gdn_layer(
     uint32_t reset_state = (start_pos == 0u) ? 1u : 0u;
     uint32_t gate_sig = (c.attn_flags & 8u) ? 1u : 0u;
 
-    cg_launch_gemm_batch_slot(m, lb->slot_specs[CG_SLOT_GDN_QKV], norm_raw, norm_wht, lb->gdn_qkv_w, lb->gdn_qkv_s, NULL, m->buf_gdn_qkv, conv_dim, h, 0u, batch_size);
-    cg_launch_gemm_batch_slot(m, lb->slot_specs[CG_SLOT_GDN_Z], norm_raw, norm_wht, lb->gdn_z_w, lb->gdn_z_s, NULL, m->buf_gdn_z, val_dim, h, 0u, batch_size);
-    cg_launch_gemm_batch_slot(m, lb->slot_specs[CG_SLOT_GDN_A], norm_raw, norm_wht, lb->gdn_a_w, lb->gdn_a_s, NULL, m->buf_gdn_a, nv, h, 0u, batch_size);
-    cg_launch_gemm_batch_slot(m, lb->slot_specs[CG_SLOT_GDN_B], norm_raw, norm_wht, lb->gdn_b_w, lb->gdn_b_s, NULL, m->buf_gdn_b, nv, h, 0u, batch_size);
+    uint32_t total_gdn_in = conv_dim + val_dim + 2u * nv;
+    float* qkv_ptr = m->buf_gdn_qkv;
+    const float* z_ptr = m->buf_gdn_z;
+    const float* a_ptr = m->buf_gdn_a;
+    const float* b_ptr = m->buf_gdn_b;
+    uint32_t qkv_stride = 0u, z_stride = 0u, ab_stride = 0u;
+
+    if (lb->gdn_in_fused && m->buf_gdn_in) {
+        if (batch_size <= 1u) {
+            int gq8 = ggml_q8_ready;
+            cg_launch_gemv_slot_ex(m, lb->gdn_in_fused_spec, 0, &gq8, norm_raw, norm_wht,
+                                   lb->gdn_in_w, lb->gdn_in_s, NULL, m->buf_gdn_in, total_gdn_in, h, 0u);
+        } else {
+            cg_launch_gemm_batch_slot(m, lb->gdn_in_fused_spec, norm_raw, norm_wht,
+                                      lb->gdn_in_w, lb->gdn_in_s, NULL, m->buf_gdn_in, total_gdn_in, h, 0u, batch_size);
+        }
+        qkv_ptr = m->buf_gdn_in;
+        z_ptr = m->buf_gdn_in + conv_dim;
+        a_ptr = m->buf_gdn_in + conv_dim + val_dim;
+        b_ptr = m->buf_gdn_in + conv_dim + val_dim + nv;
+        qkv_stride = total_gdn_in;
+        z_stride = total_gdn_in;
+        ab_stride = total_gdn_in;
+    } else if (batch_size <= 1u) {
+        int gq8 = ggml_q8_ready;
+        cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_GDN_QKV], 0, &gq8, norm_raw, norm_wht, lb->gdn_qkv_w, lb->gdn_qkv_s, NULL, m->buf_gdn_qkv, conv_dim, h, 0u);
+        cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_GDN_Z], 0, &gq8, norm_raw, norm_wht, lb->gdn_z_w, lb->gdn_z_s, NULL, m->buf_gdn_z, val_dim, h, 0u);
+        cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_GDN_A], 0, &gq8, norm_raw, norm_wht, lb->gdn_a_w, lb->gdn_a_s, NULL, m->buf_gdn_a, nv, h, 0u);
+        cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_GDN_B], 0, &gq8, norm_raw, norm_wht, lb->gdn_b_w, lb->gdn_b_s, NULL, m->buf_gdn_b, nv, h, 0u);
+    } else {
+        cg_launch_gemm_batch_slot(m, lb->slot_specs[CG_SLOT_GDN_QKV], norm_raw, norm_wht, lb->gdn_qkv_w, lb->gdn_qkv_s, NULL, m->buf_gdn_qkv, conv_dim, h, 0u, batch_size);
+        cg_launch_gemm_batch_slot(m, lb->slot_specs[CG_SLOT_GDN_Z], norm_raw, norm_wht, lb->gdn_z_w, lb->gdn_z_s, NULL, m->buf_gdn_z, val_dim, h, 0u, batch_size);
+        cg_launch_gemm_batch_slot(m, lb->slot_specs[CG_SLOT_GDN_A], norm_raw, norm_wht, lb->gdn_a_w, lb->gdn_a_s, NULL, m->buf_gdn_a, nv, h, 0u, batch_size);
+        cg_launch_gemm_batch_slot(m, lb->slot_specs[CG_SLOT_GDN_B], norm_raw, norm_wht, lb->gdn_b_w, lb->gdn_b_s, NULL, m->buf_gdn_b, nv, h, 0u, batch_size);
+    }
 
     ck_gdn_conv1d_silu<<<(conv_dim + 255u) / 256u, 256, 0, m->stream>>>(
-        m->buf_gdn_qkv, lb->gdn_conv1d_w, lb->gdn_conv_state, step_params,
-        conv_dim, c.gdn_conv_kernel, batch_size, 0u, reset_state);
+        qkv_ptr, lb->gdn_conv1d_w, lb->gdn_conv_state, step_params,
+        conv_dim, c.gdn_conv_kernel, batch_size, qkv_stride, reset_state, m->active_kv_slot);
 
     uint32_t v_tiles = (vd + 31u) >> 5;
     uint32_t tiled_kh = (c.attn_flags & 64u) ? 1u : 0u;
-    ck_gdn_recurrence<<<nv * v_tiles, 32, 0, m->stream>>>(
-        m->buf_gdn_qkv, m->buf_gdn_a, m->buf_gdn_b,
-        lb->gdn_a_log, lb->gdn_dt_bias, lb->gdn_ssm_state, m->buf_gdn_out, step_params,
-        nk, kd, nv, vd, batch_size, 0u, 0u, reset_state, tiled_kh);
+    if (batch_size < 8u && kd > 0u && kd <= 256u) {
+        uint32_t warps_per_blk = (kd <= 128u && v_tiles >= 2u) ? 2u : 1u;
+        uint32_t tile_groups = (v_tiles + warps_per_blk - 1u) / warps_per_blk;
+        size_t smem_bytes = ((size_t)2u * kd + (size_t)warps_per_blk * kd * 32u) * sizeof(float);
+        ck_gdn_recurrence_smem<<<nv * tile_groups, warps_per_blk * 32u, smem_bytes, m->stream>>>(
+            qkv_ptr, a_ptr, b_ptr,
+            lb->gdn_a_log, lb->gdn_dt_bias, lb->gdn_ssm_state, m->buf_gdn_out, step_params,
+            nk, kd, nv, vd, batch_size, qkv_stride, ab_stride, reset_state, tiled_kh, m->active_kv_slot);
+    } else {
+        ck_gdn_recurrence<<<nv * v_tiles, 32, 0, m->stream>>>(
+            qkv_ptr, a_ptr, b_ptr,
+            lb->gdn_a_log, lb->gdn_dt_bias, lb->gdn_ssm_state, m->buf_gdn_out, step_params,
+            nk, kd, nv, vd, batch_size, qkv_stride, ab_stride, reset_state, tiled_kh, m->active_kv_slot);
+    }
 
     uint32_t out_wht = cg_spec_uses_wht(lb->slot_specs[CG_SLOT_GDN_OUT])
         ? cg_adaptive_wht_block(val_dim, c.wht_block_size) : 1u;
     uint32_t fused_wht = (vd == 128u && out_wht == 128u) ? 128u : 1u;
     ck_gdn_gated_rmsnorm<<<dim3(nv, batch_size), 32, 0, m->stream>>>(
-        m->buf_gdn_out, m->buf_gdn_z, lb->gdn_norm_w, nv, vd, c.rms_norm_eps, 0u, gate_sig, fused_wht);
+        m->buf_gdn_out, z_ptr, lb->gdn_norm_w, nv, vd, c.rms_norm_eps, z_stride, gate_sig, fused_wht);
     if (fused_wht == 1u && out_wht > 1u) {
         cg_launch_wht_inplace(m, m->buf_gdn_out, batch_size * val_dim, out_wht);
     }
@@ -1691,6 +2181,86 @@ static void cg_encode_q4_hc_read_batch(
     }
 }
 
+typedef struct CgDensePrefetchState {
+    int32_t prefetched_layer;
+    int prefetched_slot;
+    int next_free_slot;
+} CgDensePrefetchState;
+
+static inline void cg_dense_async_copy_slot(
+    CudaGraphModel* m,
+    const CudaLayerState* lb,
+    int mat_idx,
+    int stage_slot
+) {
+    int idx = mat_idx * 2;
+    size_t wb = lb->dense_host_bytes[idx];
+    size_t sb = lb->dense_host_bytes[idx + 1];
+    cudaStream_t cstream = m->copy_stream ? m->copy_stream : m->stream;
+    if (m->copy_stream && m->dense_stage_consumed[stage_slot]) {
+        (void)cudaStreamWaitEvent(cstream, m->dense_stage_consumed[stage_slot], 0);
+    }
+    if (wb > 0u && m->dense_stage_w[stage_slot] && lb->dense_host_ptrs[idx]) {
+        (void)cudaMemcpyAsync(
+            m->dense_stage_w[stage_slot], lb->dense_host_ptrs[idx],
+            wb, cudaMemcpyHostToDevice, cstream);
+    }
+    if (sb > 0u && m->dense_stage_s[stage_slot] && lb->dense_host_ptrs[idx + 1]) {
+        (void)cudaMemcpyAsync(
+            m->dense_stage_s[stage_slot], lb->dense_host_ptrs[idx + 1],
+            sb, cudaMemcpyHostToDevice, cstream);
+    }
+    if (m->copy_stream && m->dense_stage_ready[stage_slot]) {
+        (void)cudaEventRecord(m->dense_stage_ready[stage_slot], cstream);
+    }
+}
+
+static inline void cg_dense_prefetch_before_attn(
+    CudaGraphModel* m,
+    uint32_t layer_idx,
+    CgDensePrefetchState* pf
+) {
+    if (!m || !pf || layer_idx >= m->cfg.num_layers) return;
+    const CudaLayerState* lb = &m->layers[layer_idx];
+    if (!lb->has_dense_mlp || lb->dense_on_host == 0u || lb->inter_dim == 0u) {
+        return;
+    }
+    if (pf->prefetched_layer == (int32_t)layer_idx) {
+        return;
+    }
+    int slot = pf->next_free_slot & 1;
+    cg_dense_async_copy_slot(m, lb, 0 /*gate*/, slot);
+    pf->prefetched_layer = (int32_t)layer_idx;
+    pf->prefetched_slot = slot;
+    pf->next_free_slot = 1 - slot;
+}
+
+static inline void cg_stage_dense_slot(
+    CudaGraphModel* m,
+    const CudaLayerState* lb,
+    int slot,
+    const uint8_t** out_w,
+    const void** out_s
+) {
+    if (lb->dense_on_host == 0u) {
+        if (slot == 0) { *out_w = lb->gate_w; *out_s = lb->gate_s; }
+        else if (slot == 1) { *out_w = lb->up_w; *out_s = lb->up_s; }
+        else { *out_w = lb->down_w; *out_s = lb->down_s; }
+        return;
+    }
+    int idx = slot * 2;
+    size_t wb = lb->dense_host_bytes[idx];
+    size_t sb = lb->dense_host_bytes[idx + 1];
+    if (wb > 0u && m->dense_stage_w[0] && lb->dense_host_ptrs[idx]) {
+        (void)cudaMemcpyAsync(m->dense_stage_w[0], lb->dense_host_ptrs[idx], wb, cudaMemcpyHostToDevice, m->stream);
+    }
+    if (sb > 0u && m->dense_stage_s[0] && lb->dense_host_ptrs[idx + 1]) {
+        (void)cudaMemcpyAsync(m->dense_stage_s[0], lb->dense_host_ptrs[idx + 1], sb, cudaMemcpyHostToDevice, m->stream);
+    }
+    *out_w = m->dense_stage_w[0];
+    *out_s = (sb > 0u) ? m->dense_stage_s[0] : NULL;
+}
+
 static int cg_encode_qwen4_embed_step(
     CudaGraphModel* m,
     uint32_t token_id,
@@ -1714,8 +2284,9 @@ static int cg_encode_qwen4_embed_step(
             }
         }
     } else {
-        ck_qwen4_embed_broadcast<<<(h + 255u) / 256u, 256, 0, m->stream>>>(
-            m->embed_f16, m->buf_q4_hc_streams, token_id, step_params, h, hc, emb_scale);
+        if (cg_launch_embed_single(m, m->buf_q4_hc_streams, token_id, step_params, hc, emb_scale) != 0) {
+            return -1;
+        }
     }
     if (m->q4_ple_layer_idx != 0 || !m->q4_ple_key_w || !m->q4_ple_val_w) {
         ck_qwen4_hc_group_norm<<<hc, 256, 0, m->stream>>>(
@@ -1784,18 +2355,23 @@ static int cg_encode_qwen4_layer(
             }
             cg_launch_gemv(m, m->buf_moe_router_in, m->q4_ple_key_w, m->q4_ple_key_s, NULL, m->buf_q4_ple_key, hc * h, ed, m->q4_ple_key_w4, 0u);
             cg_launch_gemv(m, m->buf_moe_router_in, m->q4_ple_val_w, m->q4_ple_val_s, NULL, m->buf_q4_ple_val, h, ed, m->q4_ple_val_w4, 0u);
-            uint32_t reset_ring = (pos == 0u) ? 1u : 0u;
-            if (!step_params && pos == 0u) {
-                m->q4_ple_conv_cursor = 0u;
+            uint32_t q4_slot = m->active_kv_slot;
+            uint32_t reset_ring = (pos == 0u || m->q4_ple_needs_reset[q4_slot] || pos != m->q4_ple_next_pos[q4_slot]) ? 1u : 0u;
+            if (!step_params && reset_ring) {
+                m->q4_ple_conv_cursor[q4_slot] = 0u;
             }
             ck_qwen4_ple_apply<<<hc, 256, 0, m->stream>>>(
                 m->buf_q4_ple_key, m->buf_q4_ple_val,
                 m->q4_ple_norm_key, m->q4_ple_norm_query, m->q4_ple_norm_conv, m->q4_ple_conv_w,
                 m->q4_ple_conv_ring, m->buf_q4_hc_streams, step_params,
                 hc, h, m->q4_ple_conv_kernel, m->q4_ple_conv_dilation, m->q4_ple_conv_slen,
-                m->q4_ple_conv_cursor, reset_ring, c.rms_norm_eps);
-            if (!step_params && m->q4_ple_conv_slen > 0u) {
-                m->q4_ple_conv_cursor = (m->q4_ple_conv_cursor + 1u) % m->q4_ple_conv_slen;
+                m->q4_ple_conv_cursor[q4_slot], reset_ring, q4_slot, c.rms_norm_eps);
+            if (!step_params) {
+                if (m->q4_ple_conv_slen > 0u) {
+                    m->q4_ple_conv_cursor[q4_slot] = (m->q4_ple_conv_cursor[q4_slot] + 1u) % m->q4_ple_conv_slen;
+                }
+                m->q4_ple_needs_reset[q4_slot] = 0u;
+                m->q4_ple_next_pos[q4_slot] = pos + 1u;
             }
             ck_qwen4_hc_group_norm<<<hc, 256, 0, m->stream>>>(
                 m->buf_q4_hc_streams, lb->q4_attn_hc_norm, m->buf_q4_hc_normed, hc, h, c.rms_norm_eps);
@@ -1835,14 +2411,15 @@ static int cg_encode_qwen4_layer(
                 v_buf = m->buf_qkv_all + q_out_dim + kv_dim;
                 kv_stride = total_qkv;
             } else {
+                int q4_gq8 = 0;
                 float* q_dst = c.attn_output_gate ? m->buf_q_raw : m->buf_q;
-                cg_launch_gemv_slot(m, lb->slot_specs[CG_SLOT_Q], 0, q4_raw, q4_wht, lb->q_w, lb->q_s, lb->q_b, q_dst, q_out_dim, h, 0u);
+                cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_Q], 0, &q4_gq8, q4_raw, q4_wht, lb->q_w, lb->q_s, lb->q_b, q_dst, q_out_dim, h, 0u);
                 if (c.attn_output_gate) {
                     ck_split_q_gate<<<dim3((q_dim + 255u) / 256u, 1), 256, 0, m->stream>>>(
                         m->buf_q_raw, m->buf_q, m->buf_attn_gate, c.num_q_heads, l_head_dim, 0u, 1u);
                 }
-                cg_launch_gemv_slot(m, lb->slot_specs[CG_SLOT_K], 0, q4_raw, q4_wht, lb->k_w, lb->k_s, lb->k_b, m->buf_k, kv_dim, h, 0u);
-                cg_launch_gemv_slot(m, lb->slot_specs[CG_SLOT_V], 0, q4_raw, q4_wht, lb->v_w, lb->v_s, lb->v_b, m->buf_v, kv_dim, h, 0u);
+                cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_K], 0, &q4_gq8, q4_raw, q4_wht, lb->k_w, lb->k_s, lb->k_b, m->buf_k, kv_dim, h, 0u);
+                cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_V], 0, &q4_gq8, q4_raw, q4_wht, lb->v_w, lb->v_s, lb->v_b, m->buf_v, kv_dim, h, 0u);
             }
             uint32_t qk_flags = cg_prep_qk_norm_flags(
                 m, lb, 0, q_buf, k_buf, q_dim, kv_dim, q_stride, kv_stride, 1u);
@@ -1947,28 +2524,60 @@ static int cg_encode_qwen4_layer(
                 }
             }
             const float* exp_in = cg_spec_uses_wht(lb->moe_gu_spec) ? m->buf_norm : m->buf_x;
+            int has_dense_shared = (lb->has_dense_mlp && (lb->has_down_w || lb->dense_on_host != 0u) && lb->inter_dim > 0u) ? 1 : 0;
             if (lb->moe_external_tiered != 0u) {
-                if (cg_exec_external_tiered_moe_token(m, l, lb, exp_in, m->buf_q4_block_out) != 0) {
+                CgExtTokenAsyncState ext_st;
+                if (cg_ext_moe_token_begin_d2h(m, lb, m->buf_x, &ext_st) != 0) {
+                    return -1;
+                }
+                if (has_dense_shared && lb->dense_on_host == 0u) {
+                    /* Dual-stream overlap: run VRAM-resident shared_expert on m->stream while
+                     * m->copy_stream + CPU perform Router D2H, L+1 lookahead prefetch, miss fetch & H2D. */
+                    uint32_t l_inter = lb->inter_dim;
+                    uint32_t d_wht = cg_spec_uses_wht(lb->slot_specs[CG_SLOT_DOWN]) ? cg_adaptive_wht_block(l_inter, wht) : 1u;
+                    const float* g_ptr = m->buf_gate;
+                    const float* u_ptr = m->buf_up;
+                    if (lb->gate_up_fused && m->buf_gate_up) {
+                        cg_launch_gemv_slot(m, lb->gate_up_fused_spec, 0, m->buf_x, m->buf_norm, lb->gate_up_w, lb->gate_up_s, NULL, m->buf_gate_up, 2u * l_inter, h, 0u);
+                        g_ptr = m->buf_gate_up;
+                        u_ptr = m->buf_gate_up + l_inter;
+                    } else {
+                        int gu_gq8 = 0;
+                        cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_GATE], 0, &gu_gq8, m->buf_x, m->buf_norm, lb->gate_w, lb->gate_s, NULL, m->buf_gate, l_inter, h, 0u);
+                        cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_UP], 0, &gu_gq8, m->buf_x, m->buf_norm, lb->up_w, lb->up_s, NULL, m->buf_up, l_inter, h, 0u);
+                    }
+                    cg_launch_act_mul(m, g_ptr, u_ptr, m->buf_act, l_inter, d_wht, 0u, 1u, c.swiglu_limit);
+                    cg_launch_gemv_spec(m, lb->slot_specs[CG_SLOT_DOWN], m->buf_act, lb->down_w, lb->down_s, NULL, m->buf_q4_shared_out, h, l_inter, 0u);
+                    has_shared = 1u;
+                }
+                if (cg_ext_moe_token_finish_and_launch(m, l, lb, &ext_st, exp_in, m->buf_q4_block_out) != 0) {
                     return -1;
                 }
             } else {
                 cg_launch_moe_experts(m, lb, exp_in, m->buf_q4_block_out, 0, 1, 1);
             }
-            if (lb->has_dense_mlp && lb->down_w && lb->inter_dim > 0u) {
+            if (!has_shared && has_dense_shared) {
                 uint32_t l_inter = lb->inter_dim;
                 uint32_t d_wht = cg_spec_uses_wht(lb->slot_specs[CG_SLOT_DOWN]) ? cg_adaptive_wht_block(l_inter, wht) : 1u;
                 const float* g_ptr = m->buf_gate;
                 const float* u_ptr = m->buf_up;
-                if (lb->gate_up_fused && m->buf_gate_up) {
+                if (lb->dense_on_host == 0u && lb->gate_up_fused && m->buf_gate_up) {
                     cg_launch_gemv_slot(m, lb->gate_up_fused_spec, 0, m->buf_x, m->buf_norm, lb->gate_up_w, lb->gate_up_s, NULL, m->buf_gate_up, 2u * l_inter, h, 0u);
                     g_ptr = m->buf_gate_up;
                     u_ptr = m->buf_gate_up + l_inter;
                 } else {
-                    cg_launch_gemv_slot(m, lb->slot_specs[CG_SLOT_GATE], 0, m->buf_x, m->buf_norm, lb->gate_w, lb->gate_s, NULL, m->buf_gate, l_inter, h, 0u);
-                    cg_launch_gemv_slot(m, lb->slot_specs[CG_SLOT_UP], 0, m->buf_x, m->buf_norm, lb->up_w, lb->up_s, NULL, m->buf_up, l_inter, h, 0u);
+                    int gu_gq8 = 0;
+                    const uint8_t* gw = NULL; const void* gs_p = NULL;
+                    const uint8_t* uw = NULL; const void* us_p = NULL;
+                    cg_stage_dense_slot(m, lb, 0, &gw, &gs_p);
+                    cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_GATE], 0, &gu_gq8, m->buf_x, m->buf_norm, gw, gs_p, NULL, m->buf_gate, l_inter, h, 0u);
+                    cg_stage_dense_slot(m, lb, 1, &uw, &us_p);
+                    cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_UP], 0, &gu_gq8, m->buf_x, m->buf_norm, uw, us_p, NULL, m->buf_up, l_inter, h, 0u);
                 }
                 cg_launch_act_mul(m, g_ptr, u_ptr, m->buf_act, l_inter, d_wht, 0u, 1u, c.swiglu_limit);
-                cg_launch_gemv_spec(m, lb->slot_specs[CG_SLOT_DOWN], m->buf_act, lb->down_w, lb->down_s, NULL, m->buf_q4_shared_out, h, l_inter, 0u);
+                const uint8_t* dw = NULL; const void* ds_p = NULL;
+                cg_stage_dense_slot(m, lb, 2, &dw, &ds_p);
+                cg_launch_gemv_spec(m, lb->slot_specs[CG_SLOT_DOWN], m->buf_act, dw, ds_p, NULL, m->buf_q4_shared_out, h, l_inter, 0u);
                 has_shared = 1u;
             }
         } else {
@@ -1976,16 +2585,23 @@ static int cg_encode_qwen4_layer(
             uint32_t d_wht = cg_spec_uses_wht(lb->slot_specs[CG_SLOT_DOWN]) ? cg_adaptive_wht_block(l_inter, wht) : 1u;
             const float* g_ptr = m->buf_gate;
             const float* u_ptr = m->buf_up;
-            if (lb->gate_up_fused && m->buf_gate_up) {
+            if (lb->dense_on_host == 0u && lb->gate_up_fused && m->buf_gate_up) {
                 cg_launch_gemv_slot(m, lb->gate_up_fused_spec, 0, m->buf_x, m->buf_norm, lb->gate_up_w, lb->gate_up_s, NULL, m->buf_gate_up, 2u * l_inter, h, 0u);
                 g_ptr = m->buf_gate_up;
                 u_ptr = m->buf_gate_up + l_inter;
             } else {
-                cg_launch_gemv_slot(m, lb->slot_specs[CG_SLOT_GATE], 0, m->buf_x, m->buf_norm, lb->gate_w, lb->gate_s, NULL, m->buf_gate, l_inter, h, 0u);
-                cg_launch_gemv_slot(m, lb->slot_specs[CG_SLOT_UP], 0, m->buf_x, m->buf_norm, lb->up_w, lb->up_s, NULL, m->buf_up, l_inter, h, 0u);
+                int gu_gq8 = 0;
+                const uint8_t* gw = NULL; const void* gs_p = NULL;
+                const uint8_t* uw = NULL; const void* us_p = NULL;
+                cg_stage_dense_slot(m, lb, 0, &gw, &gs_p);
+                cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_GATE], 0, &gu_gq8, m->buf_x, m->buf_norm, gw, gs_p, NULL, m->buf_gate, l_inter, h, 0u);
+                cg_stage_dense_slot(m, lb, 1, &uw, &us_p);
+                cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_UP], 0, &gu_gq8, m->buf_x, m->buf_norm, uw, us_p, NULL, m->buf_up, l_inter, h, 0u);
             }
             cg_launch_act_mul(m, g_ptr, u_ptr, m->buf_act, l_inter, d_wht, 0u, 1u, c.swiglu_limit);
-            cg_launch_gemv_spec(m, lb->slot_specs[CG_SLOT_DOWN], m->buf_act, lb->down_w, lb->down_s, NULL, m->buf_q4_block_out, h, l_inter, 0u);
+            const uint8_t* dw = NULL; const void* ds_p = NULL;
+            cg_stage_dense_slot(m, lb, 2, &dw, &ds_p);
+            cg_launch_gemv_spec(m, lb->slot_specs[CG_SLOT_DOWN], m->buf_act, dw, ds_p, NULL, m->buf_q4_block_out, h, l_inter, 0u);
         }
 
         /* 4. Inject MLP/MoE into HC streams & fused pre-norm for next layer (or final HC) */
@@ -2142,54 +2758,79 @@ static int cg_encode_moe_batch_layer_major(
         X_exp_all = moe_wht ? n_wht : n_raw;
     }
 
-    size_t bt_count = (size_t)batch_size * tk;
-    if (cudaMemcpyAsync(m->h_moe_batch_top_idx, m->buf_moe_batch_top_idx, bt_count * sizeof(uint32_t),
-                        cudaMemcpyDeviceToHost, m->stream) != cudaSuccess ||
-        cudaMemcpyAsync(m->h_moe_batch_top_w, m->buf_moe_batch_top_w, bt_count * sizeof(float),
-                        cudaMemcpyDeviceToHost, m->stream) != cudaSuccess ||
-        cudaStreamSynchronize(m->stream) != cudaSuccess) {
-        return 0;
-    }
-
     uint32_t* counts = m->h_moe_dispatch_counts;
     uint32_t* offsets = m->h_moe_dispatch_offsets;
-    uint32_t* cursor = m->h_moe_dispatch_cursor;
     uint32_t* active_experts = m->h_moe_dispatch_active_experts;
-    memset(counts, 0, (size_t)ne * sizeof(uint32_t));
-    for (size_t i = 0u; i < bt_count; ++i) {
-        uint32_t eid = m->h_moe_batch_top_idx[i];
-        if (eid >= ne) {
-            eid = 0u;
-            m->h_moe_batch_top_idx[i] = 0u;
-        }
-        counts[eid]++;
-    }
     uint32_t n_active = 0u;
-    uint32_t running_off = 0u;
-    for (uint32_t e = 0u; e < ne; ++e) {
-        offsets[e] = running_off;
-        cursor[e] = running_off;
-        if (counts[e] > 0u) {
-            active_experts[n_active++] = e;
-            running_off += counts[e];
-        }
-    }
-    for (uint32_t b = 0u; b < batch_size; ++b) {
-        for (uint32_t k = 0u; k < tk; ++k) {
-            size_t idx = (size_t)b * tk + k;
-            uint32_t eid = m->h_moe_batch_top_idx[idx];
-            uint32_t pos_out = cursor[eid]++;
-            m->h_moe_bucket_tok[pos_out] = b;
-            m->h_moe_bucket_w[pos_out] = m->h_moe_batch_top_w[idx];
-        }
-    }
 
     (void)cudaMemsetAsync(m->buf_moe_batch_out, 0, (size_t)batch_size * h * sizeof(float), m->stream);
-    if (running_off > 0u) {
-        (void)cudaMemcpyAsync(m->buf_moe_bucket_tok, m->h_moe_bucket_tok, (size_t)running_off * sizeof(uint32_t),
-                              cudaMemcpyHostToDevice, m->stream);
-        (void)cudaMemcpyAsync(m->buf_moe_bucket_w, m->h_moe_bucket_w, (size_t)running_off * sizeof(float),
-                              cudaMemcpyHostToDevice, m->stream);
+
+    if (m->d_moe_dispatch_packed && m->h_moe_dispatch_packed) {
+        /* GPU-side bucket sort: builds buf_moe_bucket_tok / buf_moe_bucket_w directly on device,
+         * transferring only compact [n_active, (eid, off, cnt)...] metadata back to host. */
+        ck_moe_gpu_bucket_sort<<<1, 256, 0, m->stream>>>(
+            m->buf_moe_batch_top_idx, m->buf_moe_batch_top_w,
+            m->buf_moe_bucket_tok, m->buf_moe_bucket_w,
+            m->d_moe_dispatch_packed, batch_size, tk, ne);
+        size_t packed_bytes = (1u + 3u * (size_t)ne) * sizeof(uint32_t);
+        if (cudaMemcpyAsync(m->h_moe_dispatch_packed, m->d_moe_dispatch_packed, packed_bytes,
+                            cudaMemcpyDeviceToHost, m->stream) != cudaSuccess ||
+            cudaStreamSynchronize(m->stream) != cudaSuccess) {
+            return 0;
+        }
+        n_active = m->h_moe_dispatch_packed[0];
+        if (n_active > ne) n_active = ne;
+        for (uint32_t a = 0u; a < n_active; ++a) {
+            uint32_t base = 1u + 3u * a;
+            uint32_t eid = m->h_moe_dispatch_packed[base + 0u];
+            if (eid >= ne) eid = 0u;
+            active_experts[a] = eid;
+            offsets[eid] = m->h_moe_dispatch_packed[base + 1u];
+            counts[eid] = m->h_moe_dispatch_packed[base + 2u];
+        }
+    } else {
+        size_t bt_count = (size_t)batch_size * tk;
+        if (cudaMemcpyAsync(m->h_moe_batch_top_idx, m->buf_moe_batch_top_idx, bt_count * sizeof(uint32_t),
+                            cudaMemcpyDeviceToHost, m->stream) != cudaSuccess ||
+            cudaMemcpyAsync(m->h_moe_batch_top_w, m->buf_moe_batch_top_w, bt_count * sizeof(float),
+                            cudaMemcpyDeviceToHost, m->stream) != cudaSuccess ||
+            cudaStreamSynchronize(m->stream) != cudaSuccess) {
+            return 0;
+        }
+        uint32_t* cursor = m->h_moe_dispatch_cursor;
+        memset(counts, 0, (size_t)ne * sizeof(uint32_t));
+        for (size_t i = 0u; i < bt_count; ++i) {
+            uint32_t eid = m->h_moe_batch_top_idx[i];
+            if (eid >= ne) {
+                eid = 0u;
+                m->h_moe_batch_top_idx[i] = 0u;
+            }
+            counts[eid]++;
+        }
+        uint32_t running_off = 0u;
+        for (uint32_t e = 0u; e < ne; ++e) {
+            offsets[e] = running_off;
+            cursor[e] = running_off;
+            if (counts[e] > 0u) {
+                active_experts[n_active++] = e;
+                running_off += counts[e];
+            }
+        }
+        for (uint32_t b = 0u; b < batch_size; ++b) {
+            for (uint32_t k = 0u; k < tk; ++k) {
+                size_t idx = (size_t)b * tk + k;
+                uint32_t eid = m->h_moe_batch_top_idx[idx];
+                uint32_t pos_out = cursor[eid]++;
+                m->h_moe_bucket_tok[pos_out] = b;
+                m->h_moe_bucket_w[pos_out] = m->h_moe_batch_top_w[idx];
+            }
+        }
+        if (running_off > 0u) {
+            (void)cudaMemcpyAsync(m->buf_moe_bucket_tok, m->h_moe_bucket_tok, (size_t)running_off * sizeof(uint32_t),
+                                  cudaMemcpyHostToDevice, m->stream);
+            (void)cudaMemcpyAsync(m->buf_moe_bucket_w, m->h_moe_bucket_w, (size_t)running_off * sizeof(float),
+                                  cudaMemcpyHostToDevice, m->stream);
+        }
     }
 
     cudaStream_t dma_stream = m->prefetch_stream ? m->prefetch_stream : m->stream;
@@ -2332,44 +2973,195 @@ static int cg_encode_moe_batch_layer_major(
     return 1;
 }
 
+static inline void cg_launch_resident_dense_mlp_to_buf(
+    CudaGraphModel* m,
+    const CudaLayerState* lb,
+    const float* n_raw,
+    const float* n_wht,
+    float* down_dst,
+    uint32_t batch_size,
+    int allow_w4_dp4a,
+    int q8_ready,
+    int* io_ggml_q8_ready
+) {
+    PrismMetalModelConfig c = m->cfg;
+    uint32_t h = c.hidden_size;
+    uint32_t wht = c.wht_block_size;
+    uint32_t l_inter = lb->inter_dim;
+    CgWeightSpec down_spec = lb->slot_specs[CG_SLOT_DOWN];
+    uint32_t d_wht = cg_spec_uses_wht(down_spec) ? cg_adaptive_wht_block(l_inter, wht) : 1u;
+    const float* g_ptr = m->buf_gate;
+    const float* u_ptr = m->buf_up;
+    uint32_t interleaved = 0u;
+    if (lb->gate_up_fused && m->buf_gate_up) {
+        if (batch_size == 1u) {
+            cg_launch_gemv_slot_ex(m, lb->gate_up_fused_spec, q8_ready, io_ggml_q8_ready, n_raw, n_wht,
+                                   lb->gate_up_w, lb->gate_up_s, NULL, m->buf_gate_up, 2u * l_inter, h, 0u);
+            g_ptr = m->buf_gate_up;
+            u_ptr = m->buf_gate_up + l_inter;
+        } else {
+            cg_launch_gemm_batch_slot(m, lb->gate_up_fused_spec, n_raw, n_wht,
+                                      lb->gate_up_w, lb->gate_up_s, NULL, m->buf_gate_up, 2u * l_inter, h, 0u, batch_size);
+            g_ptr = m->buf_gate_up;
+            u_ptr = m->buf_gate_up;
+            interleaved = l_inter;
+        }
+    } else {
+        int ggml_q8_batch_ready = 0;
+        if (batch_size == 1u) {
+            cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_GATE], q8_ready, io_ggml_q8_ready, n_raw, n_wht,
+                                   lb->gate_w, lb->gate_s, NULL, m->buf_gate, l_inter, h, 0u);
+            cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_UP], q8_ready, io_ggml_q8_ready, n_raw, n_wht,
+                                   lb->up_w, lb->up_s, NULL, m->buf_up, l_inter, h, 0u);
+        } else {
+            cg_launch_gemm_batch_slot_ex(m, lb->slot_specs[CG_SLOT_GATE], &ggml_q8_batch_ready, n_raw, n_wht,
+                                         lb->gate_w, lb->gate_s, NULL, m->buf_gate, l_inter, h, 0u, batch_size);
+            cg_launch_gemm_batch_slot_ex(m, lb->slot_specs[CG_SLOT_UP], &ggml_q8_batch_ready, n_raw, n_wht,
+                                         lb->up_w, lb->up_s, NULL, m->buf_up, l_inter, h, 0u, batch_size);
+        }
+    }
+    uint32_t down_is_w4 = (down_spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128) ? 1u : 0u;
+    int down_wht_q = (down_spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128 || down_spec.mode == PRISM_METAL_QUANT_W8);
+    int fused_act_q8 = (batch_size == 1u && allow_w4_dp4a && !interleaved && d_wht == 128u &&
+                        down_wht_q && cg_can_dp4a(m, h, l_inter, down_is_w4));
+    int fused_act_ggml_q8 = (!fused_act_q8 && batch_size == 1u && !interleaved && d_wht == 1u &&
+                             m->buf_xq && m->buf_q8_1_ds && l_inter <= m->buf_xq_cap &&
+                             cg_spec_uses_ggml_q8_1(down_spec, l_inter));
+    if (fused_act_q8) {
+        ck_act_mul_wht128_q8<<<l_inter / 128u, 32, 0, m->stream>>>(
+            g_ptr, u_ptr, m->buf_xq, m->buf_xs, l_inter, c.act_kind, c.swiglu_limit);
+        cg_launch_gemv_prequant(m, lb->down_w, (const __half*)lb->down_s, NULL, down_dst, h, l_inter, down_is_w4, 0u);
+    } else if (fused_act_ggml_q8) {
+        uint32_t q_blocks = ((l_inter >> 5) + 3u) / 4u;
+        cg_launch_pdl_ex(m, dim3(q_blocks), dim3(128u), ck_act_mul_q8_1,
+                         g_ptr, u_ptr, m->buf_xq, m->buf_q8_1_ds, l_inter, c.act_kind, c.swiglu_limit);
+        int dq8 = 1;
+        cg_launch_gemv_spec_ex(m, down_spec, m->buf_act, lb->down_w, lb->down_s, NULL, down_dst, h, l_inter, 0u, &dq8);
+    } else {
+        cg_launch_act_mul(m, g_ptr, u_ptr, m->buf_act, l_inter, d_wht, interleaved, batch_size, c.swiglu_limit);
+        cg_launch_gemm_batch_spec(m, down_spec, m->buf_act, lb->down_w, lb->down_s, NULL, down_dst, h, l_inter, 0u, batch_size);
+    }
+}
+
 static int cg_encode_mlp_and_moe(
     CudaGraphModel* m,
     uint32_t layer_idx,
     uint32_t batch_size,
     uint32_t h_wht,
     float post_mlp_scalar,
-    int allow_w4_dp4a
+    int allow_w4_dp4a,
+    CgDensePrefetchState* dense_pf = NULL
 ) {
     CudaLayerState* lb = &m->layers[layer_idx];
     PrismMetalModelConfig c = m->cfg;
     uint32_t h = c.hidden_size;
     uint32_t wht = c.wht_block_size;
     float eps = c.rms_norm_eps;
-    int mlp_raw = 0, mlp_wht = 0, q8_ready = 0;
+    int mlp_raw = 0, mlp_wht = 0, q8_ready = 0, ggml_q8_ready = 0;
     cg_mlp_norm_needs(lb, &mlp_raw, &mlp_wht);
     int can_q8 = (batch_size == 1u && allow_w4_dp4a && h_wht == 128u && c.group_size == 64u &&
                   m->buf_xq && h <= m->buf_xq_cap && (h & 255u) == 0u);
+    int can_ggml_q8 = (batch_size == 1u && lb->has_dense_mlp &&
+                       (cg_spec_uses_ggml_q8_1(lb->gate_up_fused ? lb->gate_up_fused_spec : lb->slot_specs[CG_SLOT_GATE], h) ||
+                        (!lb->gate_up_fused && cg_spec_uses_ggml_q8_1(lb->slot_specs[CG_SLOT_UP], h))));
     const float* n_raw = NULL;
     const float* n_wht = NULL;
-    cg_prep_norm_inputs(m, m->buf_x, lb->post_attn_norm, h, h_wht, batch_size,
-                        mlp_raw, mlp_wht, can_q8, &n_raw, &n_wht, &q8_ready);
+    cg_prep_norm_inputs_ex(m, m->buf_x, lb->post_attn_norm, h, h_wht, batch_size,
+                           mlp_raw, mlp_wht, can_q8, can_ggml_q8, &n_raw, &n_wht, &q8_ready, &ggml_q8_ready);
 
     int has_sparse = (lb->eff_moe_mode >= PRISM_METAL_MOE_SPARSE_SOFTMAX && cg_layer_has_moe_weights(lb));
     int is_gemma4_moe = (lb->eff_moe_mode == PRISM_METAL_MOE_GEMMA4_PARALLEL && cg_layer_has_moe_weights(lb));
     int dense_ran = 0;
     uint32_t l_inter = lb->inter_dim;
 
-    if (lb->has_dense_mlp && lb->down_w && l_inter > 0u) {
+    /* Dual-Stream Same-Layer Overlap + Cross-Layer Lookahead Prefetch for External Tiered MoE:
+     * Enqueue Router (+ optional L+1 lookahead) FIRST on m->stream -> async D2H on m->copy_stream ->
+     * run VRAM-resident shared_expert on m->stream concurrently with CPU + NVMe/RAM + PCIe H2D! */
+    if (has_sparse && lb->moe_external_tiered != 0u && !m->capturing_graph && lb->dense_on_host == 0u) {
+        uint32_t ne = c.moe_num_experts;
+        uint32_t tk = c.moe_top_k;
+        uint32_t no_norm_tk = (c.attn_flags & 32u) ? 1u : 0u;
+        int moe_wht = cg_spec_uses_wht(lb->moe_gu_spec);
+        int has_res_shared = (lb->has_dense_mlp && lb->has_down_w && l_inter > 0u) ? 1 : 0;
+
+        if (batch_size == 1u) {
+            ck_gemv_f16_4w<<<(ne + 7u) / 8u, 128, 0, m->stream>>>(
+                n_raw, lb->moe_router_proj_f16, m->buf_moe_router_logits, ne, h);
+            if (lb->moe_router_linear_bias) {
+                ck_add_bias_batch<<<(ne + 255u) / 256u, 256, 0, m->stream>>>(
+                    m->buf_moe_router_logits, lb->moe_router_linear_bias, ne, 1u);
+            }
+            if (ne > 256u) {
+                ck_sparse_router_topk_large<<<1, 32, 0, m->stream>>>(
+                    m->buf_moe_router_logits, lb->moe_router_bias, lb->moe_per_expert_scale,
+                    m->buf_moe_top_idx, m->buf_moe_top_w, ne, tk, lb->eff_moe_mode, no_norm_tk);
+            } else {
+                ck_sparse_router_topk<<<1, 32, 0, m->stream>>>(
+                    m->buf_moe_router_logits, lb->moe_router_bias, lb->moe_per_expert_scale,
+                    m->buf_moe_top_idx, m->buf_moe_top_w, ne, tk, lb->eff_moe_mode, no_norm_tk);
+            }
+            CgExtTokenAsyncState ext_st;
+            if (cg_ext_moe_token_begin_d2h(m, lb, n_raw, &ext_st) != 0) {
+                return -1;
+            }
+            if (has_res_shared) {
+                cg_launch_resident_dense_mlp_to_buf(
+                    m, lb, n_raw, n_wht, m->buf_moe_accum, 1u, allow_w4_dp4a, q8_ready, &ggml_q8_ready);
+                dense_ran = 1;
+            }
+            if (cg_ext_moe_token_finish_and_launch(
+                    m, layer_idx, lb, &ext_st, moe_wht ? n_wht : n_raw, m->buf_moe_out) != 0) {
+                return -1;
+            }
+            if (dense_ran) {
+                if (lb->q4_shared_expert_gate) {
+                    ck_gated_shared_expert_add_f32<<<1, 256, 0, m->stream>>>(
+                        n_raw, lb->q4_shared_expert_gate, m->buf_moe_accum, m->buf_moe_out, h);
+                } else {
+                    ck_vec_add_f32<<<(h + 255u) / 256u, 256, 0, m->stream>>>(
+                        m->buf_moe_out, m->buf_moe_accum, m->buf_moe_out, h);
+                }
+            }
+            if (lb->mlp_post_norm) {
+                cg_launch_pdl_ex(m, dim3(1u), dim3(256u), ck_rmsnorm_add_residual,
+                                 m->buf_moe_out, lb->mlp_post_norm, m->buf_x, h, eps, post_mlp_scalar, 1u);
+            } else {
+                ck_add_scaled_residual<<<(h + 255u) / 256u, 256, 0, m->stream>>>(
+                    m->buf_moe_out, m->buf_x, h, post_mlp_scalar);
+            }
+            return 0;
+        } else {
+            CgExtBatchAsyncState batch_st;
+            int brc = cg_ext_moe_batch_begin_d2h(m, lb, n_raw, batch_size, &batch_st);
+            if (brc < 0) return -1;
+            if (brc > 0) {
+                if (has_res_shared) {
+                    cg_launch_resident_dense_mlp_to_buf(
+                        m, lb, n_raw, n_wht, m->buf_moe_accum, batch_size, allow_w4_dp4a, 0, NULL);
+                    dense_ran = 1;
+                }
+                int frc = cg_ext_moe_batch_finish_and_launch(
+                    m, layer_idx, lb, n_raw, n_wht, batch_size, post_mlp_scalar, dense_ran, &batch_st, NULL);
+                return (frc > 0) ? 0 : -1;
+            }
+        }
+    }
+
+    if (lb->has_dense_mlp && (lb->has_down_w || lb->dense_on_host != 0u) && l_inter > 0u) {
         dense_ran = 1;
         CgWeightSpec down_spec = lb->slot_specs[CG_SLOT_DOWN];
         uint32_t d_wht = cg_spec_uses_wht(down_spec) ? cg_adaptive_wht_block(l_inter, wht) : 1u;
         const float* g_ptr = m->buf_gate;
         const float* u_ptr = m->buf_up;
         uint32_t interleaved = 0u;
-        if (lb->gate_up_fused && m->buf_gate_up) {
+        int is_dense_staged = (lb->dense_on_host != 0u) ? 1 : 0;
+        int s_gate = 0;
+        int s_up = 1;
+        int s_down = 0;
+        if (!is_dense_staged && lb->gate_up_fused && m->buf_gate_up) {
             if (batch_size == 1u) {
-                cg_launch_gemv_slot(m, lb->gate_up_fused_spec, q8_ready, n_raw, n_wht,
-                                    lb->gate_up_w, lb->gate_up_s, NULL, m->buf_gate_up, 2u * l_inter, h, 0u);
+                cg_launch_gemv_slot_ex(m, lb->gate_up_fused_spec, q8_ready, &ggml_q8_ready, n_raw, n_wht,
+                                       lb->gate_up_w, lb->gate_up_s, NULL, m->buf_gate_up, 2u * l_inter, h, 0u);
                 g_ptr = m->buf_gate_up;
                 u_ptr = m->buf_gate_up + l_inter;
             } else {
@@ -2379,54 +3171,149 @@ static int cg_encode_mlp_and_moe(
                 u_ptr = m->buf_gate_up;
                 interleaved = l_inter;
             }
-        } else if (batch_size == 1u) {
-            cg_launch_gemv_slot(m, lb->slot_specs[CG_SLOT_GATE], q8_ready, n_raw, n_wht,
-                                lb->gate_w, lb->gate_s, NULL, m->buf_gate, l_inter, h, 0u);
-            cg_launch_gemv_slot(m, lb->slot_specs[CG_SLOT_UP], q8_ready, n_raw, n_wht,
-                                lb->up_w, lb->up_s, NULL, m->buf_up, l_inter, h, 0u);
         } else {
-            cg_launch_gemm_batch_slot(m, lb->slot_specs[CG_SLOT_GATE], n_raw, n_wht,
-                                      lb->gate_w, lb->gate_s, NULL, m->buf_gate, l_inter, h, 0u, batch_size);
-            cg_launch_gemm_batch_slot(m, lb->slot_specs[CG_SLOT_UP], n_raw, n_wht,
-                                      lb->up_w, lb->up_s, NULL, m->buf_up, l_inter, h, 0u, batch_size);
+            const uint8_t* gw = NULL; const void* gs_p = NULL;
+            const uint8_t* uw = NULL; const void* us_p = NULL;
+            if (is_dense_staged) {
+                if (dense_pf && dense_pf->prefetched_layer == (int32_t)layer_idx) {
+                    s_gate = dense_pf->prefetched_slot & 1;
+                    dense_pf->prefetched_layer = -1;
+                } else {
+                    s_gate = dense_pf ? (dense_pf->next_free_slot & 1) : 0;
+                    cg_dense_async_copy_slot(m, lb, 0 /*gate*/, s_gate);
+                }
+                s_up = 1 - s_gate;
+                s_down = s_gate;
+                if (m->copy_stream && m->dense_stage_ready[s_gate]) {
+                    (void)cudaStreamWaitEvent(m->stream, m->dense_stage_ready[s_gate], 0);
+                }
+                cg_dense_async_copy_slot(m, lb, 1 /*up*/, s_up);
+                gw = m->dense_stage_w[s_gate];
+                gs_p = (lb->dense_host_bytes[1] > 0u) ? m->dense_stage_s[s_gate] : NULL;
+            } else {
+                gw = lb->gate_w;
+                gs_p = lb->gate_s;
+            }
+            int ggml_q8_batch_ready = 0;
+            if (batch_size == 1u) {
+                cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_GATE], q8_ready, &ggml_q8_ready, n_raw, n_wht,
+                                       gw, gs_p, NULL, m->buf_gate, l_inter, h, 0u);
+            } else {
+                cg_launch_gemm_batch_slot_ex(m, lb->slot_specs[CG_SLOT_GATE], &ggml_q8_batch_ready, n_raw, n_wht,
+                                             gw, gs_p, NULL, m->buf_gate, l_inter, h, 0u, batch_size);
+            }
+            if (is_dense_staged) {
+                if (m->copy_stream && m->dense_stage_consumed[s_gate]) {
+                    (void)cudaEventRecord(m->dense_stage_consumed[s_gate], m->stream);
+                }
+                if (m->copy_stream && m->dense_stage_ready[s_up]) {
+                    (void)cudaStreamWaitEvent(m->stream, m->dense_stage_ready[s_up], 0);
+                }
+                cg_dense_async_copy_slot(m, lb, 2 /*down*/, s_down);
+                uw = m->dense_stage_w[s_up];
+                us_p = (lb->dense_host_bytes[3] > 0u) ? m->dense_stage_s[s_up] : NULL;
+            } else {
+                uw = lb->up_w;
+                us_p = lb->up_s;
+            }
+            if (batch_size == 1u) {
+                cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_UP], q8_ready, &ggml_q8_ready, n_raw, n_wht,
+                                       uw, us_p, NULL, m->buf_up, l_inter, h, 0u);
+            } else {
+                cg_launch_gemm_batch_slot_ex(m, lb->slot_specs[CG_SLOT_UP], &ggml_q8_batch_ready, n_raw, n_wht,
+                                             uw, us_p, NULL, m->buf_up, l_inter, h, 0u, batch_size);
+            }
         }
         uint32_t down_is_w4 = (down_spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128) ? 1u : 0u;
         int down_wht_q = (down_spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128 || down_spec.mode == PRISM_METAL_QUANT_W8);
         int fused_act_q8 = (batch_size == 1u && allow_w4_dp4a && !interleaved && d_wht == 128u &&
                             down_wht_q && cg_can_dp4a(m, h, l_inter, down_is_w4));
+        int fused_act_ggml_q8 = (!fused_act_q8 && batch_size == 1u && !interleaved && d_wht == 1u &&
+                                 m->buf_xq && m->buf_q8_1_ds && l_inter <= m->buf_xq_cap &&
+                                 cg_spec_uses_ggml_q8_1(down_spec, l_inter));
         if (fused_act_q8) {
             ck_act_mul_wht128_q8<<<l_inter / 128u, 32, 0, m->stream>>>(
                 g_ptr, u_ptr, m->buf_xq, m->buf_xs, l_inter, c.act_kind, c.swiglu_limit);
+        } else if (fused_act_ggml_q8) {
+            uint32_t q_blocks = ((l_inter >> 5) + 3u) / 4u;
+            cg_launch_pdl_ex(m, dim3(q_blocks), dim3(128u), ck_act_mul_q8_1,
+                             g_ptr, u_ptr, m->buf_xq, m->buf_q8_1_ds, l_inter, c.act_kind, c.swiglu_limit);
         } else {
             cg_launch_act_mul(m, g_ptr, u_ptr, m->buf_act, l_inter, d_wht, interleaved, batch_size, c.swiglu_limit);
+        }
+        if (is_dense_staged && m->copy_stream && m->dense_stage_consumed[s_up]) {
+            (void)cudaEventRecord(m->dense_stage_consumed[s_up], m->stream);
+        }
+        const uint8_t* dw = NULL; const void* ds_p = NULL;
+        if (is_dense_staged) {
+            if (m->copy_stream && m->dense_stage_ready[s_down]) {
+                (void)cudaStreamWaitEvent(m->stream, m->dense_stage_ready[s_down], 0);
+            }
+            uint32_t next_l = layer_idx + 1u;
+            if (dense_pf && next_l < m->cfg.num_layers) {
+                const CudaLayerState* nlb = &m->layers[next_l];
+                if (nlb->has_dense_mlp && nlb->dense_on_host != 0u && nlb->inter_dim > 0u && !nlb->gate_up_fused) {
+                    int s_next = s_up;
+                    cg_dense_async_copy_slot(m, nlb, 0 /*gate*/, s_next);
+                    dense_pf->prefetched_layer = (int32_t)next_l;
+                    dense_pf->prefetched_slot = s_next;
+                    dense_pf->next_free_slot = 1 - s_next;
+                } else {
+                    dense_pf->prefetched_layer = -1;
+                    dense_pf->next_free_slot = s_up;
+                }
+            } else if (dense_pf) {
+                dense_pf->prefetched_layer = -1;
+                dense_pf->next_free_slot = s_up;
+            }
+            dw = m->dense_stage_w[s_down];
+            ds_p = (lb->dense_host_bytes[5] > 0u) ? m->dense_stage_s[s_down] : NULL;
+        } else {
+            dw = lb->down_w;
+            ds_p = lb->down_s;
         }
         if (!is_gemma4_moe && !has_sparse) {
             if (lb->mlp_post_norm) {
                 if (fused_act_q8) {
-                    cg_launch_gemv_prequant(m, lb->down_w, (const __half*)lb->down_s, NULL, m->buf_norm, h, l_inter, down_is_w4, 0u);
+                    cg_launch_gemv_prequant(m, dw, (const __half*)ds_p, NULL, m->buf_norm, h, l_inter, down_is_w4, 0u);
+                } else if (fused_act_ggml_q8) {
+                    int dq8 = 1;
+                    cg_launch_gemv_spec_ex(m, down_spec, m->buf_act, dw, ds_p, NULL, m->buf_norm, h, l_inter, 0u, &dq8);
                 } else {
-                    cg_launch_gemm_batch_spec(m, down_spec, m->buf_act, lb->down_w, lb->down_s, NULL, m->buf_norm, h, l_inter, 0u, batch_size);
+                    cg_launch_gemm_batch_spec(m, down_spec, m->buf_act, dw, ds_p, NULL, m->buf_norm, h, l_inter, 0u, batch_size);
                 }
                 cg_launch_pdl_ex(m, dim3(batch_size), dim3(256u), ck_rmsnorm_add_residual,
                                  m->buf_norm, lb->mlp_post_norm, m->buf_x, h, eps, post_mlp_scalar, 1u);
             } else {
                 if (fused_act_q8) {
-                    cg_launch_gemv_prequant(m, lb->down_w, (const __half*)lb->down_s, NULL, m->buf_x, h, l_inter, down_is_w4, 1u);
+                    cg_launch_gemv_prequant(m, dw, (const __half*)ds_p, NULL, m->buf_x, h, l_inter, down_is_w4, 1u);
+                } else if (fused_act_ggml_q8) {
+                    int dq8 = 1;
+                    cg_launch_gemv_spec_ex(m, down_spec, m->buf_act, dw, ds_p, NULL, m->buf_x, h, l_inter, 1u, &dq8);
                 } else {
-                    cg_launch_gemm_batch_spec(m, down_spec, m->buf_act, lb->down_w, lb->down_s, NULL, m->buf_x, h, l_inter, 1u, batch_size);
+                    cg_launch_gemm_batch_spec(m, down_spec, m->buf_act, dw, ds_p, NULL, m->buf_x, h, l_inter, 1u, batch_size);
                 }
                 if (post_mlp_scalar != 1.0f) {
                     cg_launch_pdl_ex(m, dim3(batch_size), dim3(256u), ck_rmsnorm_add_residual,
                                      m->buf_x, m->dummy_bias, m->buf_x, h, eps, post_mlp_scalar, 0u);
                 }
             }
+            if (is_dense_staged && m->copy_stream && m->dense_stage_consumed[s_down]) {
+                (void)cudaEventRecord(m->dense_stage_consumed[s_down], m->stream);
+            }
             return 0;
         }
         float* down_dst = has_sparse ? m->buf_moe_accum : m->buf_norm;
         if (fused_act_q8) {
-            cg_launch_gemv_prequant(m, lb->down_w, (const __half*)lb->down_s, NULL, down_dst, h, l_inter, down_is_w4, 0u);
+            cg_launch_gemv_prequant(m, dw, (const __half*)ds_p, NULL, down_dst, h, l_inter, down_is_w4, 0u);
+        } else if (fused_act_ggml_q8) {
+            int dq8 = 1;
+            cg_launch_gemv_spec_ex(m, down_spec, m->buf_act, dw, ds_p, NULL, down_dst, h, l_inter, 0u, &dq8);
         } else {
-            cg_launch_gemm_batch_spec(m, down_spec, m->buf_act, lb->down_w, lb->down_s, NULL, down_dst, h, l_inter, 0u, batch_size);
+            cg_launch_gemm_batch_spec(m, down_spec, m->buf_act, dw, ds_p, NULL, down_dst, h, l_inter, 0u, batch_size);
+        }
+        if (is_dense_staged && m->copy_stream && m->dense_stage_consumed[s_down]) {
+            (void)cudaEventRecord(m->dense_stage_consumed[s_down], m->stream);
         }
     }
 
@@ -2491,7 +3378,8 @@ static int cg_encode_mlp_and_moe(
                     m->buf_moe_top_idx, m->buf_moe_top_w, ne, tk, lb->eff_moe_mode, no_norm_tk);
             }
             if (lb->moe_external_tiered != 0u) {
-                if (cg_exec_external_tiered_moe_token(m, layer_idx, lb, exp_in, m->buf_moe_out) != 0) {
+                if (cg_exec_external_tiered_moe_token(
+                        m, layer_idx, lb, exp_in, m->buf_moe_out, (batch_size == 1u) ? r_in : NULL) != 0) {
                     return -1;
                 }
             } else {
@@ -2549,7 +3437,9 @@ static int cg_encode_std_embed_step(
             return -1;
         }
     } else {
-        ck_embed_f16_single<<<(h + 255u) / 256u, 256, 0, m->stream>>>(m->embed_f16, m->buf_x, token_id, step_params, h, emb_scale);
+        if (cg_launch_embed_single(m, m->buf_x, token_id, step_params, 1u, emb_scale) != 0) {
+            return -1;
+        }
     }
 
     if (c.ple_dim > 0u) {
@@ -2558,6 +3448,13 @@ static int cg_encode_std_embed_step(
             return -1;
         }
         uint32_t pd = c.ple_dim;
+        if (m->d_ple_table != NULL && custom_embed_host == NULL) {
+            uint32_t row_elems = c.num_layers * pd;
+            ck_ple_table_lookup<<<dim3((row_elems + 255u) / 256u, 1u), 32, 0, m->stream>>>(
+                m->d_ple_table, NULL, token_id, step_params, m->buf_ple_tok,
+                m->ple_table_abi_kind, m->ple_table_num_rows, row_elems,
+                m->ple_table_row_bytes, m->ple_table_embed_scale, 1u);
+        }
         const float* pm_in = cg_ple_wht_in(m, m->ple_model_proj_spec, h, cg_adaptive_wht_block(h, wht));
         cg_launch_gemv_spec(m, m->ple_model_proj_spec, pm_in, m->ple_model_proj_w, m->ple_model_proj_s, NULL,
                             m->buf_ple_proj, c.num_layers * pd, h, 0u);
@@ -2577,7 +3474,8 @@ static int cg_encode_std_layer(
     uint32_t mrope_h,
     uint32_t mrope_w,
     uint32_t mrope_s0,
-    uint32_t mrope_s1
+    uint32_t mrope_s1,
+    CgDensePrefetchState* dense_pf = NULL
 ) {
     PrismMetalModelConfig c = m->cfg;
     uint32_t h = c.hidden_size;
@@ -2587,15 +3485,27 @@ static int cg_encode_std_layer(
     {
         int is_gdn = (lb->layer_kind == PRISM_METAL_LAYER_LINEAR_GDN);
         int is_kv_shared = (!is_gdn && lb->kv_source_layer >= 0);
-        int attn_raw = 0, attn_wht = 0, q8_ready = 0;
+        int attn_raw = 0, attn_wht = 0, q8_ready = 0, ggml_q8_ready = 0;
         const float* a_raw = NULL;
         const float* a_wht = NULL;
         cg_layer_attn_norm_needs(lb, is_kv_shared, &attn_raw, &attn_wht);
         int can_q8 = (!is_gdn && h_wht == 128u && c.group_size == 64u && m->buf_xq && h <= m->buf_xq_cap && (h & 255u) == 0u);
-        cg_prep_norm_inputs(m, m->buf_x, lb->input_norm, h, h_wht, 1u, attn_raw, attn_wht, can_q8, &a_raw, &a_wht, &q8_ready);
+        int can_ggml_q8 = is_gdn
+            ? ((lb->gdn_in_fused && m->buf_gdn_in)
+               ? cg_spec_uses_ggml_q8_1(lb->gdn_in_fused_spec, h)
+               : (cg_spec_uses_ggml_q8_1(lb->slot_specs[CG_SLOT_GDN_QKV], h) ||
+                  cg_spec_uses_ggml_q8_1(lb->slot_specs[CG_SLOT_GDN_Z], h) ||
+                  cg_spec_uses_ggml_q8_1(lb->slot_specs[CG_SLOT_GDN_A], h) ||
+                  cg_spec_uses_ggml_q8_1(lb->slot_specs[CG_SLOT_GDN_B], h)))
+            : ((!is_kv_shared && lb->qkv_fused && m->buf_qkv_all)
+               ? cg_spec_uses_ggml_q8_1(lb->qkv_fused_spec, h)
+               : (cg_spec_uses_ggml_q8_1(lb->slot_specs[CG_SLOT_Q], h) ||
+                  (!is_kv_shared && (cg_spec_uses_ggml_q8_1(lb->slot_specs[CG_SLOT_K], h) ||
+                                     cg_spec_uses_ggml_q8_1(lb->slot_specs[CG_SLOT_V], h)))));
+        cg_prep_norm_inputs_ex(m, m->buf_x, lb->input_norm, h, h_wht, 1u, attn_raw, attn_wht, can_q8, can_ggml_q8, &a_raw, &a_wht, &q8_ready, &ggml_q8_ready);
 
         if (is_gdn) {
-            cg_encode_gdn_layer(m, lb, a_raw, a_wht, m->buf_x, pos, 1u, 1u, step_params);
+            cg_encode_gdn_layer(m, lb, a_raw, a_wht, m->buf_x, pos, 1u, 1u, step_params, ggml_q8_ready);
         } else {
             uint32_t l_kv_heads = lb->num_kv_heads;
             uint32_t l_head_dim = lb->head_dim;
@@ -2609,8 +3519,8 @@ static int cg_encode_std_layer(
 
             if (!is_kv_shared && lb->qkv_fused && m->buf_qkv_all) {
                 uint32_t total_qkv = q_out_dim + 2u * kv_dim;
-                cg_launch_gemv_slot(m, lb->qkv_fused_spec, q8_ready, a_raw, a_wht,
-                                    lb->qkv_w, lb->qkv_s, lb->qkv_b, m->buf_qkv_all, total_qkv, h, 0u);
+                cg_launch_gemv_slot_ex(m, lb->qkv_fused_spec, q8_ready, &ggml_q8_ready, a_raw, a_wht,
+                                       lb->qkv_w, lb->qkv_s, lb->qkv_b, m->buf_qkv_all, total_qkv, h, 0u);
                 if (c.attn_output_gate) {
                     ck_split_q_gate<<<dim3((q_dim + 255u) / 256u, 1), 256, 0, m->stream>>>(
                         m->buf_qkv_all, m->buf_q, m->buf_attn_gate, c.num_q_heads, l_head_dim, total_qkv, 1u);
@@ -2623,17 +3533,17 @@ static int cg_encode_std_layer(
                 kv_stride = total_qkv;
             } else {
                 float* q_dst = c.attn_output_gate ? m->buf_q_raw : m->buf_q;
-                cg_launch_gemv_slot(m, lb->slot_specs[CG_SLOT_Q], q8_ready, a_raw, a_wht,
-                                    lb->q_w, lb->q_s, lb->q_b, q_dst, q_out_dim, h, 0u);
+                cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_Q], q8_ready, &ggml_q8_ready, a_raw, a_wht,
+                                       lb->q_w, lb->q_s, lb->q_b, q_dst, q_out_dim, h, 0u);
                 if (c.attn_output_gate) {
                     ck_split_q_gate<<<dim3((q_dim + 255u) / 256u, 1), 256, 0, m->stream>>>(
                         m->buf_q_raw, m->buf_q, m->buf_attn_gate, c.num_q_heads, l_head_dim, 0u, 1u);
                 }
                 if (!is_kv_shared) {
-                    cg_launch_gemv_slot(m, lb->slot_specs[CG_SLOT_K], q8_ready, a_raw, a_wht,
-                                        lb->k_w, lb->k_s, lb->k_b, m->buf_k, kv_dim, h, 0u);
-                    cg_launch_gemv_slot(m, lb->slot_specs[CG_SLOT_V], q8_ready, a_raw, a_wht,
-                                        lb->v_w, lb->v_s, lb->v_b, m->buf_v, kv_dim, h, 0u);
+                    cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_K], q8_ready, &ggml_q8_ready, a_raw, a_wht,
+                                           lb->k_w, lb->k_s, lb->k_b, m->buf_k, kv_dim, h, 0u);
+                    cg_launch_gemv_slot_ex(m, lb->slot_specs[CG_SLOT_V], q8_ready, &ggml_q8_ready, a_raw, a_wht,
+                                           lb->v_w, lb->v_s, lb->v_b, m->buf_v, kv_dim, h, 0u);
                 }
             }
 
@@ -2711,14 +3621,14 @@ static int cg_encode_std_layer(
             }
         }
 
-        int has_layer_ple = (lb->ple_gate_w && c.ple_dim > 0u);
+        int has_layer_ple = (lb->has_ple_weights && c.ple_dim > 0u);
         float pre_ple_scalar = has_layer_ple ? 1.0f : lb->layer_scalar;
-        if (cg_encode_mlp_and_moe(m, l, 1u, h_wht, pre_ple_scalar, 1) != 0) {
+        if (cg_encode_mlp_and_moe(m, l, 1u, h_wht, pre_ple_scalar, 1, dense_pf) != 0) {
             return -1;
         }
 
         if (has_layer_ple) {
-            if (!lb->ple_proj_w || (cg_spec_has_scales(lb->ple_proj_spec) && !lb->ple_proj_s) || !lb->ple_post_norm ||
+            if (!lb->has_ple_weights || (cg_spec_has_scales(lb->ple_proj_spec) && !lb->ple_proj_s) || !lb->ple_post_norm ||
                 !m->buf_ple_ctx || !m->buf_ple_gate || !m->buf_ple_act) {
                 return -1;
             }
@@ -2728,10 +3638,28 @@ static int cg_encode_std_layer(
             int proj_uses_wht = cg_spec_uses_wht(lb->ple_proj_spec);
             uint32_t p_wht = proj_uses_wht ? cg_adaptive_wht_block(pd, wht) : 1u;
             int fused_ple_q8 = (proj_uses_wht && p_wht == 128u && cg_can_dp4a(m, h, pd, lb->ple_proj_w4));
+            int fused_ple_ggml_q8 = (!fused_ple_q8 && !proj_uses_wht && p_wht == 1u &&
+                                     m->buf_xq && m->buf_q8_1_ds && pd <= m->buf_xq_cap &&
+                                     cg_spec_uses_ggml_q8_1(lb->ple_proj_spec, pd));
+            int fused_ple_f32 = (!fused_ple_q8 && !fused_ple_ggml_q8 && !proj_uses_wht && p_wht == 1u &&
+                                 pd > 0u && pd <= 256u &&
+                                 lb->ple_proj_spec.mode == PRISM_METAL_QUANT_GGML &&
+                                 lb->ple_proj_spec.ggml_kind == CG_GGML_F32);
             uint32_t ple_act_kind = (c.act_kind == CG_ACT_GPT_OSS_SWIGLU) ? PRISM_METAL_ACT_SWIGLU : c.act_kind;
             if (fused_ple_q8) {
                 ck_act_mul_wht128_q8<<<pd / 128u, 32, 0, m->stream>>>(m->buf_ple_gate, m->buf_ple_ctx + (size_t)l * pd, m->buf_xq, m->buf_xs, pd, ple_act_kind, 0.0f);
                 cg_launch_gemv_prequant(m, lb->ple_proj_w, (const __half*)lb->ple_proj_s, NULL, m->buf_norm, h, pd, lb->ple_proj_w4, 0u);
+            } else if (fused_ple_f32) {
+                size_t rb_ple = cg_ggml_row_bytes(CG_GGML_F32, pd);
+                cg_launch_pdl_ex(m, dim3((h + 7u) / 8u), dim3(128u), ck_ple_act_mul_gemv_f32_2r,
+                                 m->buf_ple_gate, m->buf_ple_ctx + (size_t)l * pd,
+                                 lb->ple_proj_w, m->buf_norm, h, pd, rb_ple, ple_act_kind);
+            } else if (fused_ple_ggml_q8) {
+                uint32_t q_blocks = ((pd >> 5) + 3u) / 4u;
+                cg_launch_pdl_ex(m, dim3(q_blocks), dim3(128u), ck_act_mul_q8_1,
+                                 m->buf_ple_gate, m->buf_ple_ctx + (size_t)l * pd, m->buf_xq, m->buf_q8_1_ds, pd, ple_act_kind, 0.0f);
+                int pq8 = 1;
+                cg_launch_gemv_spec_ex(m, lb->ple_proj_spec, m->buf_ple_act, lb->ple_proj_w, lb->ple_proj_s, NULL, m->buf_norm, h, pd, 0u, &pq8);
             } else {
                 if (p_wht == 128u && (pd & 127u) == 0u) {
                     ck_act_mul_wht<<<pd / 128u, 32, 0, m->stream>>>(m->buf_ple_gate, m->buf_ple_ctx + (size_t)l * pd, m->buf_ple_act, pd, 128u, ple_act_kind, 0u, 0.0f);
@@ -2755,8 +3683,17 @@ static void cg_encode_std_head_step(CudaGraphModel* m, int compute_logits, int c
     uint32_t h = c.hidden_size;
     uint32_t wht = c.wht_block_size;
     uint32_t lm_wht = (cg_has_separate_lm_head(m) && !m->lm_head_no_wht) ? cg_adaptive_wht_block(h, wht) : 1u;
-    cg_launch_pdl_ex(m, dim3(1u), dim3(256u), ck_rmsnorm_wht, m->buf_x, m->final_norm, m->buf_norm, h, c.rms_norm_eps, lm_wht);
-    cg_launch_lm_head_single(m);
+    int lm_ggml_q8 = (lm_wht == 1u && cg_has_separate_lm_head(m) &&
+                      m->buf_xq && m->buf_q8_1_ds && h <= m->buf_xq_cap && (h & 31u) == 0u &&
+                      cg_spec_uses_ggml_q8_1(m->lm_head_spec, h));
+    if (lm_ggml_q8) {
+        cg_launch_pdl_ex(m, dim3(1u), dim3(256u), ck_rmsnorm_q8_1,
+                         m->buf_x, m->final_norm, m->buf_norm, m->buf_xq, m->buf_q8_1_ds, h, c.rms_norm_eps);
+        cg_launch_lm_head_single_ex(m, 1);
+    } else {
+        cg_launch_pdl_ex(m, dim3(1u), dim3(256u), ck_rmsnorm_wht, m->buf_x, m->final_norm, m->buf_norm, h, c.rms_norm_eps, lm_wht);
+        cg_launch_lm_head_single(m);
+    }
     if (c.final_logit_softcap > 0.0f) {
         ck_softcap_f32<<<(c.vocab_size + 255u) / 256u, 256, 0, m->stream>>>(m->buf_logits, c.vocab_size, c.final_logit_softcap);
     }
@@ -2789,10 +3726,12 @@ static int cg_encode_single_token_ex(
     if (cg_encode_std_embed_step(m, token_id, custom_embed_host, step_params) != 0) {
         return -1;
     }
+    CgDensePrefetchState dense_pf = { -1, 0, 0 };
     for (uint32_t l = 0u; l < m->cfg.num_layers; ++l) {
         cg_lookahead_handoff_to_layer(m, l);
+        cg_dense_prefetch_before_attn(m, l, &dense_pf);
         if (cg_encode_std_layer(m, l, pos, step_params, fixed_splits,
-                                mrope_t, mrope_h, mrope_w, mrope_s0, mrope_s1) != 0) {
+                                mrope_t, mrope_h, mrope_w, mrope_s0, mrope_s1, &dense_pf) != 0) {
             return -1;
         }
     }
@@ -2805,12 +3744,13 @@ static int cg_encode_single_layer_dispatch(
     uint32_t l,
     uint32_t pos,
     const uint32_t* step_params,
-    uint32_t fixed_splits
+    uint32_t fixed_splits,
+    CgDensePrefetchState* dense_pf = NULL
 ) {
     if (m->cfg.qwen4_hc_count > 0u) {
         return cg_encode_qwen4_layer(m, l, pos, step_params, fixed_splits, pos, pos, pos, 0u, 0u);
     }
-    return cg_encode_std_layer(m, l, pos, step_params, fixed_splits, pos, pos, pos, 0u, 0u);
+    return cg_encode_std_layer(m, l, pos, step_params, fixed_splits, pos, pos, pos, 0u, 0u, dense_pf);
 }
 
 static int cg_encode_segment(
@@ -2829,7 +3769,7 @@ static int cg_encode_segment(
         if (rc != 0) return rc;
     }
     for (uint32_t l = seg->start_layer; l < seg->end_layer; ++l) {
-        if (m->layers[l].moe_on_host != 0u) {
+        if (m->layers[l].moe_on_host != 0u || m->layers[l].has_qsa != 0u || m->layers[l].dense_on_host != 0u) {
             return -1;
         }
         int rc = is_q4
@@ -2857,9 +3797,13 @@ static int cg_build_graph_segments(CudaGraphModel* m) {
 
     uint32_t cur_start = 0u;
     int first_seg = 1;
+    int has_eager_layers = 0;
     for (uint32_t l = 0u; l < nl; ++l) {
         if (m->layers[l].moe_on_host != 0u) {
             m->has_host_moe_layers = 1;
+        }
+        if (m->layers[l].moe_on_host != 0u || m->layers[l].has_qsa != 0u || m->layers[l].dense_on_host != 0u) {
+            has_eager_layers = 1;
             if (l > cur_start || first_seg) {
                 CgGraphSegment* seg = &m->segments[m->num_segments++];
                 seg->start_layer = cur_start;
@@ -2871,7 +3815,7 @@ static int cg_build_graph_segments(CudaGraphModel* m) {
             cur_start = l + 1u;
         }
     }
-    if (cur_start < nl || first_seg || m->has_host_moe_layers) {
+    if (cur_start < nl || first_seg || has_eager_layers) {
         CgGraphSegment* seg = &m->segments[m->num_segments++];
         seg->start_layer = cur_start;
         seg->end_layer = nl;
@@ -2905,7 +3849,11 @@ static int cg_exec_or_capture_segment(
                 return -1;
             }
             if (err == cudaSuccess && graph) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+                err = cudaGraphInstantiate(&seg->exec[gslot], graph, 0);
+#else
                 err = cudaGraphInstantiate(&seg->exec[gslot], graph, NULL, NULL, 0);
+#endif
                 cudaGraphDestroy(graph);
             }
         } else {
@@ -2935,12 +3883,46 @@ static int cg_encode_single_token(
 }
 
 static int cg_encode_ple_prefill_embed(
-    CudaGraphModel* m, const float* ple_tok_batch, uint32_t batch_size, uint32_t h_wht
+    CudaGraphModel* m,
+    const float* ple_tok_batch,
+    uint32_t batch_size,
+    uint32_t h_wht,
+    const uint32_t* d_tok_ids = NULL,
+    int skip_tok_load = 0
 ) {
     PrismMetalModelConfig c = m->cfg;
     uint32_t h = c.hidden_size, pd = c.ple_dim;
-    if (!cg_ple_embed_upload(&m->ple_batch, m->stream, m->ple_model_proj_w, m->ple_model_proj_spec,
-                             m->ple_model_proj_s, m->ple_proj_norm, ple_tok_batch, batch_size, c.num_layers, pd)) {
+    if (!m->ple_model_proj_w || (cg_spec_has_scales(m->ple_model_proj_spec) && !m->ple_model_proj_s) || !m->ple_proj_norm) {
+        return -1;
+    }
+    if (!skip_tok_load) {
+        if (ple_tok_batch != NULL) {
+            if (!cg_ple_embed_upload(&m->ple_batch, m->stream, m->ple_model_proj_w, m->ple_model_proj_spec,
+                                     m->ple_model_proj_s, m->ple_proj_norm, ple_tok_batch, batch_size, c.num_layers, pd)) {
+                return -1;
+            }
+        } else if (m->d_ple_table != NULL && d_tok_ids != NULL) {
+            if (!m->capturing_graph) {
+                uint32_t prev_cap = m->ple_batch.cap;
+                if (!cg_ple_batch_ensure(&m->ple_batch, m->stream, batch_size, c.num_layers, pd)) {
+                    return -1;
+                }
+                if (m->ple_batch.cap != prev_cap) {
+                    cg_invalidate_batch_graphs(m);
+                    cg_invalidate_varlen_graphs(m);
+                }
+            } else if (m->ple_batch.cap < batch_size || !m->ple_batch.d_tok || !m->ple_batch.d_proj || !m->ple_batch.d_ctx) {
+                return -1;
+            }
+            uint32_t row_elems = c.num_layers * pd;
+            ck_ple_table_lookup<<<dim3((row_elems + 255u) / 256u, batch_size), 32, 0, m->stream>>>(
+                m->d_ple_table, d_tok_ids, 0u, NULL, m->ple_batch.d_tok,
+                m->ple_table_abi_kind, m->ple_table_num_rows, row_elems,
+                m->ple_table_row_bytes, m->ple_table_embed_scale, batch_size);
+        } else {
+            return -1;
+        }
+    } else if (m->ple_batch.cap < batch_size || !m->ple_batch.d_tok || !m->ple_batch.d_proj || !m->ple_batch.d_ctx) {
         return -1;
     }
     const float* pm_in = cg_ple_wht_in(m, m->ple_model_proj_spec, batch_size * h, h_wht);
@@ -2956,7 +3938,7 @@ static int cg_encode_ple_layer_batch(
 ) {
     PrismMetalModelConfig c = m->cfg;
     uint32_t h = c.hidden_size, pd = c.ple_dim;
-    if (!cg_ple_layer_ready(&m->ple_batch, lb->ple_proj_w, lb->ple_proj_spec, lb->ple_proj_s, lb->ple_post_norm)) {
+    if (!lb->has_ple_weights || !cg_ple_layer_ready(&m->ple_batch, lb->ple_proj_w, lb->ple_proj_spec, lb->ple_proj_s, lb->ple_post_norm)) {
         return -1;
     }
     const float* pg_in = cg_ple_wht_in(m, lb->ple_gate_spec, batch_size * h, h_wht);
@@ -2969,18 +3951,52 @@ static int cg_encode_ple_layer_batch(
     return 0;
 }
 
+static int cg_ensure_q4_ple_batch_buffers(CudaGraphModel* m, uint32_t batch_size) {
+    if (!m || batch_size == 0u || m->q4_ple_embed_dim == 0u) return 0;
+    if (m->q4_ple_batch_cap >= batch_size &&
+        m->buf_q4_ple_embed_batch && m->buf_q4_ple_wht_batch &&
+        m->buf_q4_ple_key_batch && m->buf_q4_ple_val_batch) {
+        return 1;
+    }
+    uint32_t cap = (batch_size > m->q4_ple_batch_cap) ? batch_size : m->q4_ple_batch_cap;
+    if (cap < CUDA_GRAPH_PREFILL_CHUNK) cap = CUDA_GRAPH_PREFILL_CHUNK;
+    uint32_t ed = m->q4_ple_embed_dim;
+    uint32_t h = m->cfg.hidden_size;
+    uint32_t hc = m->cfg.qwen4_hc_count;
+    float* n_emb = (float*)cg_alloc_zero((size_t)cap * ed * sizeof(float));
+    float* n_wht = (float*)cg_alloc_zero((size_t)cap * ed * sizeof(float));
+    float* n_key = (float*)cg_alloc_zero((size_t)cap * hc * h * sizeof(float));
+    float* n_val = (float*)cg_alloc_zero((size_t)cap * h * sizeof(float));
+    if (!n_emb || !n_wht || !n_key || !n_val) {
+        cudaFree(n_emb); cudaFree(n_wht); cudaFree(n_key); cudaFree(n_val);
+        return 0;
+    }
+    cudaFree(m->buf_q4_ple_embed_batch);
+    cudaFree(m->buf_q4_ple_wht_batch);
+    cudaFree(m->buf_q4_ple_key_batch);
+    cudaFree(m->buf_q4_ple_val_batch);
+    m->buf_q4_ple_embed_batch = n_emb;
+    m->buf_q4_ple_wht_batch = n_wht;
+    m->buf_q4_ple_key_batch = n_key;
+    m->buf_q4_ple_val_batch = n_val;
+    m->q4_ple_batch_cap = cap;
+    return 1;
+}
+
 static int cg_encode_qwen4_prefill_chunk(
     CudaGraphModel* m,
     const uint32_t* token_ids,
     uint32_t batch_size,
     uint32_t start_pos,
     int compute_last_logits,
-    int compute_last_argmax
+    int compute_last_argmax,
+    const float* q4_ple_batch
 ) {
     if (!m || !token_ids || batch_size == 0u || batch_size > CUDA_GRAPH_PREFILL_CHUNK || !m->q4_attached) {
         return -1;
     }
-    if (batch_size > 1u && m->q4_ple_layer_idx >= 0 && m->q4_ple_key_w && m->q4_ple_val_w) {
+    int has_q4_ple = (m->q4_ple_layer_idx >= 0 && m->q4_ple_key_w != NULL && m->q4_ple_val_w != NULL);
+    if (batch_size > 1u && has_q4_ple && q4_ple_batch == NULL) {
         return -1;
     }
     if (!cg_ensure_q4_batch_buffers(m, batch_size)) {
@@ -2997,8 +4013,9 @@ static int cg_encode_qwen4_prefill_chunk(
                         cudaMemcpyHostToDevice, m->stream) != cudaSuccess) {
         return -1;
     }
-    ck_qwen4_embed_broadcast_batch<<<dim3((h + 255u) / 256u, batch_size), 256, 0, m->stream>>>(
-        m->embed_f16, m->buf_tok_ids, m->buf_q4_hc_streams, h, hc, batch_size, emb_scale);
+    if (cg_launch_embed_batch(m, m->buf_tok_ids, m->buf_q4_hc_streams, batch_size, hc, emb_scale) != 0) {
+        return -1;
+    }
 
     int hc_pre_normed = 0;
     for (uint32_t l = 0u; l < c.num_layers; ++l) {
@@ -3006,29 +4023,66 @@ static int cg_encode_qwen4_prefill_chunk(
         if (m->q4_ple_layer_idx == (int32_t)l && m->q4_ple_key_w && m->q4_ple_val_w) {
             uint32_t ed = m->q4_ple_embed_dim;
             uint32_t e_wht = cg_adaptive_wht_block(ed, wht);
-            if (e_wht > 1u) {
-                uint32_t tg = (e_wht == 128u) ? 32u : ((e_wht >= 64u) ? 64u : 32u);
-                ck_copy_wht<<<ed / e_wht, tg, 0, m->stream>>>(m->buf_q4_ple_embed, m->buf_moe_router_in, ed, e_wht);
+            const float* key_base = m->buf_q4_ple_key;
+            const float* val_base = m->buf_q4_ple_val;
+            size_t key_stride = 0u;
+            size_t val_stride = 0u;
+            if (q4_ple_batch != NULL) {
+                if (!cg_ensure_q4_ple_batch_buffers(m, batch_size)) {
+                    return -1;
+                }
+                if (cudaMemcpyAsync(m->buf_q4_ple_embed_batch, q4_ple_batch,
+                                    (size_t)batch_size * ed * sizeof(float),
+                                    cudaMemcpyHostToDevice, m->stream) != cudaSuccess) {
+                    return -1;
+                }
+                const float* ple_proj_in = m->buf_q4_ple_embed_batch;
+                if (e_wht > 1u) {
+                    uint32_t tg = (e_wht == 128u) ? 32u : ((e_wht >= 64u) ? 64u : 32u);
+                    for (uint32_t t = 0u; t < batch_size; ++t) {
+                        ck_copy_wht<<<ed / e_wht, tg, 0, m->stream>>>(
+                            m->buf_q4_ple_embed_batch + (size_t)t * ed,
+                            m->buf_q4_ple_wht_batch + (size_t)t * ed,
+                            ed, e_wht);
+                    }
+                    ple_proj_in = m->buf_q4_ple_wht_batch;
+                }
+                cg_launch_gemm_batch(m, ple_proj_in, m->q4_ple_key_w, m->q4_ple_key_s, NULL,
+                                     m->buf_q4_ple_key_batch, hc * h, ed, m->q4_ple_key_w4, 0u, batch_size);
+                cg_launch_gemm_batch(m, ple_proj_in, m->q4_ple_val_w, m->q4_ple_val_s, NULL,
+                                     m->buf_q4_ple_val_batch, h, ed, m->q4_ple_val_w4, 0u, batch_size);
+                key_base = m->buf_q4_ple_key_batch;
+                val_base = m->buf_q4_ple_val_batch;
+                key_stride = (size_t)hc * h;
+                val_stride = (size_t)h;
             } else {
-                ck_copy_wht<<<(ed + 255u) / 256u, 256, 0, m->stream>>>(m->buf_q4_ple_embed, m->buf_moe_router_in, ed, 1u);
+                if (e_wht > 1u) {
+                    uint32_t tg = (e_wht == 128u) ? 32u : ((e_wht >= 64u) ? 64u : 32u);
+                    ck_copy_wht<<<ed / e_wht, tg, 0, m->stream>>>(m->buf_q4_ple_embed, m->buf_moe_router_in, ed, e_wht);
+                } else {
+                    ck_copy_wht<<<(ed + 255u) / 256u, 256, 0, m->stream>>>(m->buf_q4_ple_embed, m->buf_moe_router_in, ed, 1u);
+                }
+                cg_launch_gemv(m, m->buf_moe_router_in, m->q4_ple_key_w, m->q4_ple_key_s, NULL, m->buf_q4_ple_key, hc * h, ed, m->q4_ple_key_w4, 0u);
+                cg_launch_gemv(m, m->buf_moe_router_in, m->q4_ple_val_w, m->q4_ple_val_s, NULL, m->buf_q4_ple_val, h, ed, m->q4_ple_val_w4, 0u);
             }
-            cg_launch_gemv(m, m->buf_moe_router_in, m->q4_ple_key_w, m->q4_ple_key_s, NULL, m->buf_q4_ple_key, hc * h, ed, m->q4_ple_key_w4, 0u);
-            cg_launch_gemv(m, m->buf_moe_router_in, m->q4_ple_val_w, m->q4_ple_val_s, NULL, m->buf_q4_ple_val, h, ed, m->q4_ple_val_w4, 0u);
+            uint32_t q4_slot = m->active_kv_slot;
             for (uint32_t t = 0u; t < batch_size; ++t) {
                 uint32_t pos = start_pos + t;
-                uint32_t reset_ring = (pos == 0u) ? 1u : 0u;
+                uint32_t reset_ring = (pos == 0u || m->q4_ple_needs_reset[q4_slot] || pos != m->q4_ple_next_pos[q4_slot]) ? 1u : 0u;
                 if (reset_ring) {
-                    m->q4_ple_conv_cursor = 0u;
+                    m->q4_ple_conv_cursor[q4_slot] = 0u;
                 }
                 ck_qwen4_ple_apply<<<hc, 256, 0, m->stream>>>(
-                    m->buf_q4_ple_key, m->buf_q4_ple_val,
+                    key_base + (size_t)t * key_stride, val_base + (size_t)t * val_stride,
                     m->q4_ple_norm_key, m->q4_ple_norm_query, m->q4_ple_norm_conv, m->q4_ple_conv_w,
                     m->q4_ple_conv_ring, m->buf_q4_hc_streams + (size_t)t * hc * h, NULL,
                     hc, h, m->q4_ple_conv_kernel, m->q4_ple_conv_dilation, m->q4_ple_conv_slen,
-                    m->q4_ple_conv_cursor, reset_ring, c.rms_norm_eps);
+                    m->q4_ple_conv_cursor[q4_slot], reset_ring, q4_slot, c.rms_norm_eps);
                 if (m->q4_ple_conv_slen > 0u) {
-                    m->q4_ple_conv_cursor = (m->q4_ple_conv_cursor + 1u) % m->q4_ple_conv_slen;
+                    m->q4_ple_conv_cursor[q4_slot] = (m->q4_ple_conv_cursor[q4_slot] + 1u) % m->q4_ple_conv_slen;
                 }
+                m->q4_ple_needs_reset[q4_slot] = 0u;
+                m->q4_ple_next_pos[q4_slot] = pos + 1u;
             }
             hc_pre_normed = 0;
         }
@@ -3149,32 +4203,96 @@ static int cg_encode_qwen4_prefill_chunk(
             m->buf_x, m->buf_norm, mlp_wht ? h_wht : 1u, 1u, 1, batch_size);
 
         int has_moe = (lb->eff_moe_mode != PRISM_METAL_MOE_NONE && cg_layer_has_moe_weights(lb));
-        int has_dense = (lb->has_dense_mlp && lb->down_w && lb->inter_dim > 0u);
-        if (has_dense) {
+        int has_dense = (lb->has_dense_mlp && (lb->has_down_w || lb->dense_on_host != 0u) && lb->inter_dim > 0u);
+        int ext_overlap_done = 0;
+        if (has_moe && lb->moe_external_tiered != 0u && lb->dense_on_host == 0u) {
+            if (batch_size >= 2u) {
+                CgExtBatchAsyncState batch_st;
+                int brc = cg_ext_moe_batch_begin_d2h(m, lb, m->buf_x, batch_size, &batch_st);
+                if (brc < 0) return -1;
+                if (brc > 0) {
+                    if (has_dense) {
+                        cg_launch_resident_dense_mlp_to_buf(
+                            m, lb, m->buf_x, m->buf_norm, m->buf_moe_accum, batch_size, 0, 0, NULL);
+                    }
+                    int frc = cg_ext_moe_batch_finish_and_launch(
+                        m, l, lb, m->buf_x, m->buf_norm, batch_size, 1.0f, has_dense, &batch_st, m->buf_q4_block_out);
+                    if (frc <= 0) return -1;
+                    ext_overlap_done = 1;
+                }
+            } else {
+                uint32_t ne = c.moe_num_experts;
+                uint32_t tk = c.moe_top_k;
+                uint32_t no_norm_tk = (c.attn_flags & 32u) ? 1u : 0u;
+                int moe_wht = cg_spec_uses_wht(lb->moe_gu_spec);
+                ck_gemv_f16_4w<<<(ne + 7u) / 8u, 128, 0, m->stream>>>(
+                    m->buf_x, lb->moe_router_proj_f16, m->buf_moe_router_logits, ne, h);
+                if (lb->moe_router_linear_bias) {
+                    ck_add_bias_batch<<<(ne + 255u) / 256u, 256, 0, m->stream>>>(
+                        m->buf_moe_router_logits, lb->moe_router_linear_bias, ne, 1u);
+                }
+                if (ne > 256u) {
+                    ck_sparse_router_topk_large<<<1, 32, 0, m->stream>>>(
+                        m->buf_moe_router_logits, lb->moe_router_bias, lb->moe_per_expert_scale,
+                        m->buf_moe_top_idx, m->buf_moe_top_w, ne, tk, lb->eff_moe_mode, no_norm_tk);
+                } else {
+                    ck_sparse_router_topk<<<1, 32, 0, m->stream>>>(
+                        m->buf_moe_router_logits, lb->moe_router_bias, lb->moe_per_expert_scale,
+                        m->buf_moe_top_idx, m->buf_moe_top_w, ne, tk, lb->eff_moe_mode, no_norm_tk);
+                }
+                CgExtTokenAsyncState ext_st;
+                if (cg_ext_moe_token_begin_d2h(m, lb, m->buf_x, &ext_st) != 0) return -1;
+                if (has_dense) {
+                    cg_launch_resident_dense_mlp_to_buf(
+                        m, lb, m->buf_x, m->buf_norm, m->buf_moe_accum, 1u, 0, 0, NULL);
+                }
+                if (cg_ext_moe_token_finish_and_launch(
+                        m, l, lb, &ext_st, moe_wht ? m->buf_norm : m->buf_x, m->buf_q4_block_out) != 0) {
+                    return -1;
+                }
+                if (has_dense) {
+                    if (lb->q4_shared_expert_gate) {
+                        ck_gated_shared_expert_add_f32<<<1, 256, 0, m->stream>>>(
+                            m->buf_x, lb->q4_shared_expert_gate, m->buf_moe_accum, m->buf_q4_block_out, h);
+                    } else {
+                        ck_vec_add_f32<<<(h + 255u) / 256u, 256, 0, m->stream>>>(
+                            m->buf_q4_block_out, m->buf_moe_accum, m->buf_q4_block_out, h);
+                    }
+                }
+                ext_overlap_done = 1;
+            }
+        }
+        if (!ext_overlap_done && has_dense) {
             uint32_t l_inter = lb->inter_dim;
             CgWeightSpec down_spec = lb->slot_specs[CG_SLOT_DOWN];
             uint32_t d_wht = cg_spec_uses_wht(down_spec) ? cg_adaptive_wht_block(l_inter, wht) : 1u;
             const float* g_ptr = m->buf_gate;
             const float* u_ptr = m->buf_up;
             uint32_t interleaved = 0u;
-            if (lb->gate_up_fused && m->buf_gate_up) {
+            if (lb->dense_on_host == 0u && lb->gate_up_fused && m->buf_gate_up) {
                 cg_launch_gemm_batch_slot(m, lb->gate_up_fused_spec, m->buf_x, m->buf_norm,
                                           lb->gate_up_w, lb->gate_up_s, NULL, m->buf_gate_up, 2u * l_inter, h, 0u, batch_size);
                 g_ptr = m->buf_gate_up;
                 u_ptr = m->buf_gate_up;
                 interleaved = l_inter;
             } else {
+                const uint8_t* gw = NULL; const void* gs_p = NULL;
+                const uint8_t* uw = NULL; const void* us_p = NULL;
+                cg_stage_dense_slot(m, lb, 0, &gw, &gs_p);
                 cg_launch_gemm_batch_slot(m, lb->slot_specs[CG_SLOT_GATE], m->buf_x, m->buf_norm,
-                                          lb->gate_w, lb->gate_s, NULL, m->buf_gate, l_inter, h, 0u, batch_size);
+                                          gw, gs_p, NULL, m->buf_gate, l_inter, h, 0u, batch_size);
+                cg_stage_dense_slot(m, lb, 1, &uw, &us_p);
                 cg_launch_gemm_batch_slot(m, lb->slot_specs[CG_SLOT_UP], m->buf_x, m->buf_norm,
-                                          lb->up_w, lb->up_s, NULL, m->buf_up, l_inter, h, 0u, batch_size);
+                                          uw, us_p, NULL, m->buf_up, l_inter, h, 0u, batch_size);
             }
             cg_launch_act_mul(m, g_ptr, u_ptr, m->buf_act, l_inter, d_wht, interleaved, batch_size, c.swiglu_limit);
             float* dense_dst = has_moe ? m->buf_moe_accum : m->buf_q4_block_out;
-            cg_launch_gemm_batch_spec(m, down_spec, m->buf_act, lb->down_w, lb->down_s, NULL, dense_dst, h, l_inter, 0u, batch_size);
+            const uint8_t* dw = NULL; const void* ds_p = NULL;
+            cg_stage_dense_slot(m, lb, 2, &dw, &ds_p);
+            cg_launch_gemm_batch_spec(m, down_spec, m->buf_act, dw, ds_p, NULL, dense_dst, h, l_inter, 0u, batch_size);
         }
 
-        if (has_moe) {
+        if (!ext_overlap_done && has_moe) {
             int moe_handled = 0;
             if (lb->moe_external_tiered != 0u && batch_size >= 2u) {
                 int brc = cg_exec_external_tiered_moe_batch(
@@ -3211,7 +4329,8 @@ static int cg_encode_qwen4_prefill_chunk(
                             m->buf_moe_top_idx, m->buf_moe_top_w, ne, tk, lb->eff_moe_mode, no_norm_tk);
                     }
                     if (lb->moe_external_tiered != 0u) {
-                        if (cg_exec_external_tiered_moe_token(m, l, lb, exp_in, dst_b) != 0) {
+                        if (cg_exec_external_tiered_moe_token(
+                                m, l, lb, exp_in, dst_b, (batch_size == 1u) ? r_in : NULL) != 0) {
                             return -1;
                         }
                     } else {
@@ -3229,7 +4348,7 @@ static int cg_encode_qwen4_prefill_chunk(
                     }
                 }
             }
-        } else if (!has_dense) {
+        } else if (!ext_overlap_done && !has_dense) {
             if (cudaMemsetAsync(m->buf_q4_block_out, 0, (size_t)batch_size * h * sizeof(float), m->stream) != cudaSuccess) {
                 return -1;
             }
@@ -3264,8 +4383,10 @@ static int cg_encode_qwen4_prefill_chunk(
         const float* last_norm = m->buf_norm + (size_t)(batch_size - 1u) * h;
         if (cg_has_separate_lm_head(m)) {
             cg_launch_gemv_spec(m, m->lm_head_spec, last_norm, m->lm_head_w, m->lm_head_s, NULL, m->buf_logits, c.vocab_size, h, 0u);
-        } else {
+        } else if (m->embed_f16) {
             ck_gemv_f16_4w<<<(c.vocab_size + 7u) / 8u, 128, 0, m->stream>>>(last_norm, m->embed_f16, m->buf_logits, c.vocab_size, h);
+        } else {
+            return -1;
         }
         if (c.final_logit_softcap > 0.0f) {
             ck_softcap_f32<<<(c.vocab_size + 255u) / 256u, 256, 0, m->stream>>>(m->buf_logits, c.vocab_size, c.final_logit_softcap);
@@ -3294,8 +4415,11 @@ static int cg_encode_prefill_chunk(
     if (batch_size == 0u) return -1;
     int is_tree = (tree_masks != NULL && rerank_rope_pos != NULL);
     int is_rerank = (!is_tree && rerank_rope_pos != NULL && rerank_doc_starts != NULL);
-    int use_ple = (m->cfg.ple_dim > 0u && ple_tok_batch != NULL);
-    if (batch_size == 1u && !compute_last_hidden && !is_rerank && !is_tree && !use_ple) {
+    int use_ple_table = (m->cfg.ple_dim > 0u && ple_tok_batch == NULL && m->d_ple_table != NULL);
+    int use_ple = (m->cfg.ple_dim > 0u && (ple_tok_batch != NULL || use_ple_table));
+    int use_q4_ple = (m->cfg.ple_dim == 0u && m->q4_attached && m->q4_ple_layer_idx >= 0 &&
+                      m->q4_ple_key_w != NULL && m->q4_ple_val_w != NULL && ple_tok_batch != NULL);
+    if (batch_size == 1u && !compute_last_hidden && !is_rerank && !is_tree && (!use_ple || use_ple_table) && !use_q4_ple) {
         return cg_encode_single_token(m, token_ids[0], start_pos, compute_last_logits, compute_last_argmax, NULL, 0u);
     }
     if (m->cfg.ple_dim > 0u && !use_ple) {
@@ -3306,7 +4430,8 @@ static int cg_encode_prefill_chunk(
             return -1;
         }
         return cg_encode_qwen4_prefill_chunk(
-            m, token_ids, batch_size, start_pos, compute_last_logits, compute_last_argmax);
+            m, token_ids, batch_size, start_pos, compute_last_logits, compute_last_argmax,
+            use_q4_ple ? ple_tok_batch : NULL);
     }
     if (is_tree && (batch_size > PRISM_MAX_TREE_VERIFY_TOKENS || !m->buf_tree_positions || !m->buf_tree_masks)) {
         return -1;
@@ -3330,15 +4455,18 @@ static int cg_encode_prefill_chunk(
             return -1;
         }
     }
-    ck_embed_f16_batch<<<dim3((h + 255u) / 256u, batch_size), 256, 0, m->stream>>>(
-        m->embed_f16, m->buf_tok_ids, m->buf_x, h, batch_size, emb_scale);
-
-    uint32_t h_wht = cg_adaptive_wht_block(h, wht);
-    if (use_ple && cg_encode_ple_prefill_embed(m, ple_tok_batch, batch_size, h_wht) != 0) {
+    if (cg_launch_embed_batch(m, m->buf_tok_ids, m->buf_x, batch_size, 1u, emb_scale) != 0) {
         return -1;
     }
+
+    uint32_t h_wht = cg_adaptive_wht_block(h, wht);
+    if (use_ple && cg_encode_ple_prefill_embed(m, ple_tok_batch, batch_size, h_wht, m->buf_tok_ids, 0) != 0) {
+        return -1;
+    }
+    CgDensePrefetchState dense_pf = { -1, 0, 0 };
     for (uint32_t l = 0u; l < c.num_layers; ++l) {
         CudaLayerState* lb = &m->layers[l];
+        cg_dense_prefetch_before_attn(m, l, &dense_pf);
         int is_gdn = (lb->layer_kind == PRISM_METAL_LAYER_LINEAR_GDN);
         int is_kv_shared = (!is_gdn && lb->kv_source_layer >= 0);
         int attn_raw = 0, attn_wht = 0, q8_ready = 0;
@@ -3460,8 +4588,8 @@ static int cg_encode_prefill_chunk(
             }
         }
 
-        int has_layer_ple = (use_ple && lb->ple_gate_w && c.ple_dim > 0u);
-        if (cg_encode_mlp_and_moe(m, l, batch_size, h_wht, has_layer_ple ? 1.0f : lb->layer_scalar, 0) != 0) {
+        int has_layer_ple = (use_ple && lb->has_ple_weights && c.ple_dim > 0u);
+        if (cg_encode_mlp_and_moe(m, l, batch_size, h_wht, has_layer_ple ? 1.0f : lb->layer_scalar, 0, &dense_pf) != 0) {
             return -1;
         }
         if (has_layer_ple && cg_encode_ple_layer_batch(m, lb, l, batch_size, h_wht) != 0) {
@@ -3528,15 +4656,81 @@ static int cg_alloc_external_moe_pool(
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
         free_b = 0u;
         total_b = 0u;
+        (void)cudaGetLastError();
     }
-    size_t reserve = 1536ull * 1024ull * 1024ull;
-    size_t pct12 = (total_b * 12ull) / 100ull;
-    if (pct12 > reserve) reserve = pct12;
+    {
+        const char* env_vram_mb = getenv("PRISM_VRAM_BUDGET_MB");
+        if (env_vram_mb && env_vram_mb[0] != '\0' && total_b >= free_b) {
+            unsigned long long cap_mb = strtoull(env_vram_mb, NULL, 10);
+            if (cap_mb > 0ull) {
+                size_t cap_bytes = (size_t)cap_mb * 1024ull * 1024ull;
+                size_t used_vram = total_b - free_b;
+                size_t budget_rem = (cap_bytes > used_vram) ? (cap_bytes - used_vram) : 0u;
+                if (budget_rem < free_b) free_b = budget_rem;
+            }
+        }
+    }
+    int is_wddm_or_wsl2 = 0;
+#ifdef _WIN32
+    {
+        int is_tcc = 0;
+        (void)cudaDeviceGetAttribute(&is_tcc, cudaDevAttrTccDriver, 0);
+        is_wddm_or_wsl2 = (is_tcc == 0) ? 1 : 0;
+    }
+#else
+    is_wddm_or_wsl2 = cg_is_wsl2_runtime();
+#endif
+    size_t reserve = is_wddm_or_wsl2
+        ? (1536ull * 1024ull * 1024ull)
+        : (1280ull * 1024ull * 1024ull);
+    size_t pct_reserve = is_wddm_or_wsl2
+        ? ((total_b * 12ull) / 100ull)
+        : ((total_b * 10ull) / 100ull);
+    if (pct_reserve > reserve) reserve = pct_reserve;
+    const size_t hard_reserve_floor = is_wddm_or_wsl2
+        ? (1024ull * 1024ull * 1024ull)
+        : (768ull * 1024ull * 1024ull);
+
+    /* Dynamically sum pending post-create structure allocations (hyper-connection streams & PLE buffers)
+     * instead of adding a hardcoded model-family constant. */
+    size_t deferred_reserve = 0u;
+    if (m->cfg.qwen4_hc_count > 0u) {
+        size_t hc = (size_t)m->cfg.qwen4_hc_count;
+        size_t lr = (size_t)(m->cfg.qwen4_hc_lowrank ? m->cfg.qwen4_hc_lowrank : 64u);
+        size_t hc_h = hc * (size_t)h;
+        size_t final_hc_b = hc_h * sizeof(float) + 2u * lr * hc_h * sizeof(__half);
+        size_t per_layer_hc_b = 2u * hc_h * sizeof(float)
+            + 2u * (2u * lr * hc_h + hc * hc_h) * sizeof(__half);
+        size_t hc_scratch_b = (size_t)CUDA_GRAPH_PREFILL_CHUNK
+            * (2u * hc_h + lr + hc + 2u * (size_t)h) * sizeof(float);
+        deferred_reserve += final_hc_b + (size_t)m->cfg.num_layers * per_layer_hc_b + hc_scratch_b;
+    }
+    if (m->cfg.ple_dim > 0u) {
+        size_t pd = (size_t)m->cfg.ple_dim;
+        size_t nl = (size_t)m->cfg.num_layers;
+        size_t ple_model_proj_b = nl * pd * (size_t)h * sizeof(__half) + pd * sizeof(float);
+        size_t ple_runtime_b = (3u * nl * pd + 2u * pd) * sizeof(float)
+            + (size_t)CUDA_GRAPH_PREFILL_CHUNK * (nl * pd + 2u * pd) * sizeof(float);
+        size_t ple_pending_layers_b = 0u;
+        for (uint32_t l = 0u; l < m->cfg.num_layers; ++l) {
+            if (!m->layers[l].has_ple_weights) {
+                ple_pending_layers_b += 2u * pd * (size_t)h + (size_t)h * sizeof(float);
+            }
+        }
+        deferred_reserve += ple_model_proj_b + ple_runtime_b + ple_pending_layers_b;
+    }
+    reserve += deferred_reserve;
     if (g_vram_reserve_override_bytes > 0ull) {
         reserve = (size_t)g_vram_reserve_override_bytes;
     }
 
-    size_t avail = (free_b > reserve) ? (free_b - reserve) : 0u;
+    size_t eff_reserve = reserve;
+    if (free_b <= reserve + slot_bytes * 4u) {
+        if (eff_reserve > hard_reserve_floor) {
+            eff_reserve = hard_reserve_floor;
+        }
+    }
+    size_t avail = (free_b > eff_reserve) ? (free_b - eff_reserve) : 0u;
     size_t calc = avail / slot_bytes;
     uint32_t target_slots = (calc > 4096u) ? 4096u : (uint32_t)calc;
     size_t max_experts = (size_t)moe_ext_layers * (size_t)cfg->moe_num_experts;
@@ -3545,10 +4739,18 @@ static int cg_alloc_external_moe_pool(
         min_floor = (uint32_t)((max_experts < tk) ? tk : max_experts);
     }
     if (target_slots < min_floor) {
-        size_t hard_avail = (free_b > 256ull * 1024ull * 1024ull) ? (free_b - 256ull * 1024ull * 1024ull) : free_b;
-        size_t hard_calc = (hard_avail > 0u) ? (hard_avail / slot_bytes) : (size_t)tk;
+        size_t floor_reserve = (reserve < hard_reserve_floor) ? reserve : hard_reserve_floor;
+        size_t hard_avail = (free_b > floor_reserve) ? (free_b - floor_reserve) : 0u;
+        size_t hard_calc = hard_avail / slot_bytes;
         uint32_t max_safe = (hard_calc > 4096u) ? 4096u : (uint32_t)hard_calc;
-        target_slots = (min_floor <= max_safe) ? min_floor : ((max_safe >= tk) ? max_safe : tk);
+        if (max_safe >= min_floor) {
+            target_slots = min_floor;
+        } else if (max_safe >= tk) {
+            target_slots = max_safe;
+        } else {
+            target_slots = tk;
+        }
+        eff_reserve = floor_reserve;
     }
     if (max_experts > 0u && (size_t)target_slots > max_experts) {
         target_slots = (uint32_t)((max_experts < tk) ? tk : max_experts);
@@ -3659,10 +4861,25 @@ static int cg_alloc_external_moe_pool(
         }
     }
 
+    /* Isolated tiny lookahead router buffers so L+1 lookahead never pollutes current layer router state. */
+    m->d_lookahead_logits = (float*)cg_alloc_zero((size_t)cfg->moe_num_experts * sizeof(float));
+    m->d_lookahead_top_idx = (uint32_t*)cg_alloc_zero((size_t)tk * sizeof(uint32_t));
+    m->d_lookahead_top_w = (float*)cg_alloc_zero((size_t)tk * sizeof(float));
+    if (cudaMallocHost((void**)&m->h_lookahead_top_idx_pinned, (size_t)tk * sizeof(uint32_t)) != cudaSuccess) {
+        m->h_lookahead_top_idx_pinned = NULL;
+    }
+    (void)cudaGetLastError();
+
     double pool_mb = (double)((size_t)alloc_slots * slot_bytes) / (1024.0 * 1024.0);
     fprintf(stderr,
-            "[prism_hal_cuda] ExternalTieredMoePool: %u slots (%.2f MB/slot, %.1f MB VRAM, %u slab(s), target=%u)\n",
-            alloc_slots, (double)slot_bytes / (1024.0 * 1024.0), pool_mb, slab_idx, target_slots);
+            "[prism_hal_cuda] external_moe_pool: slots=%u slot_mb=%.2f total_mb=%.1f free_before_mb=%.1f reserve_mb=%.1f (slabs=%u target=%u)\n",
+            alloc_slots,
+            (double)slot_bytes / (1024.0 * 1024.0),
+            pool_mb,
+            (double)free_b / (1024.0 * 1024.0),
+            (double)eff_reserve / (1024.0 * 1024.0),
+            slab_idx,
+            target_slots);
     return 1;
 }
 
@@ -3677,7 +4894,9 @@ static uint64_t cg_create(
     uint32_t lm_head_quant_mode,
     const PrismMetalLayerDesc* layers
 ) {
-    if (!cfg || !embed_tokens || !final_norm || !layers ||
+    int allow_deferred_ggml_embed =
+        (embed_tokens == NULL && cfg != NULL && (cfg->attn_flags & PRISM_ATTN_FLAG_GGML_EMBED_TABLE) != 0u) ? 1 : 0;
+    if (!cfg || (!embed_tokens && !allow_deferred_ggml_embed) || !final_norm || !layers ||
         cfg->vocab_size == 0u || cfg->hidden_size == 0u || cfg->intermediate_size == 0u ||
         cfg->num_layers == 0u || cfg->max_seq_len == 0u || cfg->group_size == 0u ||
         cfg->quant_mode > PRISM_METAL_QUANT_GGML || lm_head_quant_mode > PRISM_METAL_QUANT_GGML ||
@@ -3838,14 +5057,27 @@ static uint64_t cg_create(
     uint32_t h = cfg->hidden_size;
     uint32_t gs = cfg->group_size;
     uint32_t g_h = (h + gs - 1u) / gs;
+    const char* env_vram_mb = getenv("PRISM_VRAM_BUDGET_MB");
 
-    m->embed_f16 = cg_upload_f16_from_f32(embed_tokens, (size_t)cfg->vocab_size * h);
-    m->final_norm = (float*)cg_upload_raw(final_norm, (size_t)h * sizeof(float));
-    if (!m->embed_f16 || !m->final_norm ||
-        !cg_upload_rope_tables(cfg->rope_inv_freq_len, cfg->rope_inv_freq_global, cfg->rope_inv_freq_local,
-                               &m->rope_inv_freq_global, &m->rope_inv_freq_local)) {
-        cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
+    size_t est_dense_bytes = 0u;
+    for (uint32_t dl = 0u; dl < cfg->num_layers; ++dl) {
+        uint32_t dl_moe = 0u, dl_has_dense = 0u;
+        cg_resolve_layer_roles(cfg, &layers[dl], &dl_moe, &dl_has_dense);
+        if (!dl_has_dense) continue;
+        uint32_t d_inter = layers[dl].inter_dim ? layers[dl].inter_dim : cfg->intermediate_size;
+        CgWeightSpec g_sp, u_sp, d_sp;
+        if (cg_resolve_slot_spec(cfg, &layers[dl], CG_SLOT_GATE, &g_sp) &&
+            cg_resolve_slot_spec(cfg, &layers[dl], CG_SLOT_UP, &u_sp) &&
+            cg_resolve_slot_spec(cfg, &layers[dl], CG_SLOT_DOWN, &d_sp)) {
+            est_dense_bytes += cg_spec_weight_bytes_25(g_sp, d_inter, h)
+                + cg_spec_scale_bytes(g_sp, d_inter, h, gs)
+                + cg_spec_weight_bytes_25(u_sp, d_inter, h)
+                + cg_spec_scale_bytes(u_sp, d_inter, h, gs)
+                + cg_spec_weight_bytes_25(d_sp, h, d_inter)
+                + cg_spec_scale_bytes(d_sp, h, d_inter, gs);
+        }
     }
+
     if (lm_head_w) {
         if (!cg_make_weight_spec(lm_head_quant_mode, cfg->lm_head_ggml_type, &m->lm_head_spec) ||
             !cg_upload_weight_and_scales(m->lm_head_spec, cfg->vocab_size, h, gs, lm_head_w, lm_head_s, &m->lm_head_w, &m->lm_head_s)) {
@@ -3853,14 +5085,58 @@ static uint64_t cg_create(
         }
         m->lm_head_is_w4 = (m->lm_head_spec.mode == PRISM_METAL_QUANT_W4_HADAMARD_128) ? 1u : 0u;
         m->lm_head_no_wht = cg_spec_uses_wht(m->lm_head_spec) ? 0u : 1u;
-    } else if (cfg->vocab_size >= 65536u && (h % gs) == 0u && cfg->moe_num_experts == 0u) {
+        m->has_separate_lm_head = 1u;
+    }
+
+    if (embed_tokens != NULL) {
+        size_t embed_count = (size_t)cfg->vocab_size * h;
+        size_t embed_f16_bytes = embed_count * sizeof(__half);
+        size_t pre_free_v = 0u, pre_total_v = 0u;
+        if (cudaMemGetInfo(&pre_free_v, &pre_total_v) != cudaSuccess) {
+            pre_free_v = 0u;
+            pre_total_v = 0u;
+            (void)cudaGetLastError();
+        }
+        if (env_vram_mb && env_vram_mb[0] != '\0' && pre_total_v > pre_free_v) {
+            unsigned long long cap_mb = strtoull(env_vram_mb, NULL, 10);
+            if (cap_mb > 0ull) {
+                size_t cap_bytes = (size_t)cap_mb * 1024ull * 1024ull;
+                size_t used_vram = pre_total_v - pre_free_v;
+                size_t budget_rem = (cap_bytes > used_vram) ? (cap_bytes - used_vram) : 0u;
+                if (budget_rem < pre_free_v) pre_free_v = budget_rem;
+            }
+        }
+        int want_host_mapped_embed = (m->lm_head_w != NULL && pre_free_v > 0u &&
+                                      ((uint64_t)est_dense_bytes + (uint64_t)embed_f16_bytes >
+                                       ((uint64_t)pre_free_v * 80ull) / 100ull)) ? 1 : 0;
+        if (want_host_mapped_embed &&
+            cg_upload_f16_from_f32_host_mapped(embed_tokens, embed_count, &m->embed_f16_host, &m->embed_f16)) {
+            m->embed_f16_is_host_mapped = 1u;
+        } else {
+            m->embed_f16 = cg_upload_f16_from_f32(embed_tokens, embed_count);
+            m->embed_f16_is_host_mapped = 0u;
+        }
+    } else {
+        m->embed_f16 = NULL;
+        m->embed_f16_host = NULL;
+        m->embed_f16_is_host_mapped = 0u;
+    }
+    m->final_norm = (float*)cg_upload_raw(final_norm, (size_t)h * sizeof(float));
+    if ((!m->embed_f16 && !allow_deferred_ggml_embed) || !m->final_norm ||
+        !cg_upload_rope_tables(cfg->rope_inv_freq_len, cfg->rope_inv_freq_global, cfg->rope_inv_freq_local,
+                               &m->rope_inv_freq_global, &m->rope_inv_freq_local)) {
+        cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
+    }
+    if (!lm_head_w && embed_tokens != NULL && cfg->vocab_size >= 65536u && (h % gs) == 0u && cfg->moe_num_experts == 0u) {
         /* Quantize tied large-vocab lm_head to W8 (group_size=64, no WHT) to halve GDDR7 decode traffic */
         size_t w8_bytes = (size_t)cfg->vocab_size * h;
         size_t s_elems = (size_t)cfg->vocab_size * g_h;
         size_t free_v = 0, total_v = 0;
         cudaMemGetInfo(&free_v, &total_v);
         size_t lm_vram_reserve = cg_compute_dynamic_vram_reserve(cfg, layers, 0u, total_v);
-        if (free_v > w8_bytes + s_elems * sizeof(__half) + lm_vram_reserve) {
+        /* Skip duplicate W8 lm_head copy if Dense MLP layers will need partial host offload:
+         * keeping embed_f16 tied saves ~1.4 GB VRAM for ~7 extra resident Dense layers. */
+        if (free_v > w8_bytes + s_elems * sizeof(__half) + lm_vram_reserve + est_dense_bytes) {
             int8_t* tmp_w = (int8_t*)malloc(w8_bytes);
             __half* tmp_s = (__half*)malloc(s_elems * sizeof(__half));
             if (tmp_w && tmp_s) {
@@ -3893,6 +5169,7 @@ static uint64_t cg_create(
                     m->lm_head_spec.ggml_kind = 0u;
                     m->lm_head_is_w4 = 0u;
                     m->lm_head_no_wht = 1u;
+                    m->has_separate_lm_head = 1u;
                 } else {
                     cudaFree(m->lm_head_w); cudaFree(m->lm_head_s);
                     m->lm_head_w = NULL; m->lm_head_s = NULL;
@@ -3907,7 +5184,37 @@ static uint64_t cg_create(
     if (!m->layers) { cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0; }
 
     uint32_t max_q_dim = 0u, max_kv_dim = 0u, max_inter = cfg->intermediate_size, max_hd = cfg->head_dim;
-    uint32_t moe_vram_layers = 0u, moe_host_layers = 0u, w4_host_layers = 0u, moe_pageable_layers = 0u, moe_ext_layers = 0u;
+    uint32_t moe_vram_layers = 0u, moe_host_layers = 0u, cacheable_host_layers = 0u, moe_pageable_layers = 0u, moe_ext_layers = 0u;
+    uint32_t dense_vram_layers = 0u, dense_host_layers = 0u, dense_pageable_layers = 0u;
+    uint32_t gdn_fused_layers = 0u, gdn_unfused_layers = 0u;
+    const char* env_force_dense_host = getenv("PRISM_DENSE_FORCE_HOST_OFFLOAD");
+    int force_dense_host = (env_force_dense_host && env_force_dense_host[0] == '1') ? 1 : 0;
+    int dense_offload_confirmed = 0;
+    if (m->kv_slot_count == 1u && est_dense_bytes > 0u) {
+        size_t init_free_v = 0u, init_total_v = 0u;
+        if (cudaMemGetInfo(&init_free_v, &init_total_v) == cudaSuccess) {
+            if (env_vram_mb && env_vram_mb[0] != '\0' && init_total_v > init_free_v) {
+                unsigned long long cap_mb = strtoull(env_vram_mb, NULL, 10);
+                if (cap_mb > 0ull) {
+                    size_t cap_bytes = (size_t)cap_mb * 1024ull * 1024ull;
+                    size_t used_vram = init_total_v - init_free_v;
+                    size_t budget_rem = (cap_bytes > used_vram) ? (cap_bytes - used_vram) : 0u;
+                    if (budget_rem < init_free_v) init_free_v = budget_rem;
+                }
+            }
+            size_t kv_b0 = 0u, attn_b0 = 0u;
+            cg_estimate_kv_and_attn_vram(cfg, layers, 0u, &kv_b0, &attn_b0);
+            const size_t tight_non_kv = 448ull * 1024ull * 1024ull;
+            if (force_dense_host ||
+                est_dense_bytes > init_free_v ||
+                (est_dense_bytes + kv_b0 + attn_b0 + tight_non_kv > init_free_v)) {
+                dense_offload_confirmed = 1;
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    size_t max_dense_stage_w = 0u, max_dense_stage_s = 0u;
     for (uint32_t l = 0u; l < cfg->num_layers; ++l) {
         const PrismMetalLayerDesc* ld = &layers[l];
         CudaLayerState* lb = &m->layers[l];
@@ -3965,11 +5272,24 @@ static uint64_t cg_create(
             uint32_t nk = cfg->gdn_num_k_heads, kd = cfg->gdn_k_head_dim;
             uint32_t nv = cfg->gdn_num_v_heads, vd = cfg->gdn_v_head_dim;
             uint32_t conv_dim = 2u * nk * kd + nv * vd, val_dim = nv * vd;
-            if (!cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_GDN_QKV], conv_dim, h, gs, ld->gdn_in_proj_qkv_w, ld->gdn_in_proj_qkv_s, &lb->gdn_qkv_w, &lb->gdn_qkv_s) ||
-                !cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_GDN_Z], val_dim, h, gs, ld->gdn_in_proj_z_w, ld->gdn_in_proj_z_s, &lb->gdn_z_w, &lb->gdn_z_s) ||
-                !cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_GDN_A], nv, h, gs, ld->gdn_in_proj_a_w, ld->gdn_in_proj_a_s, &lb->gdn_a_w, &lb->gdn_a_s) ||
-                !cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_GDN_B], nv, h, gs, ld->gdn_in_proj_b_w, ld->gdn_in_proj_b_s, &lb->gdn_b_w, &lb->gdn_b_s) ||
-                !cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_GDN_OUT], h, val_dim, gs, ld->gdn_out_proj_w, ld->gdn_out_proj_s, &lb->gdn_out_w, &lb->gdn_out_s)) {
+            if (cg_spec_equal(lb->slot_specs[CG_SLOT_GDN_QKV], lb->slot_specs[CG_SLOT_GDN_Z]) &&
+                cg_spec_equal(lb->slot_specs[CG_SLOT_GDN_Z], lb->slot_specs[CG_SLOT_GDN_A]) &&
+                cg_spec_equal(lb->slot_specs[CG_SLOT_GDN_A], lb->slot_specs[CG_SLOT_GDN_B]) &&
+                ld->gdn_in_proj_qkv_w && ld->gdn_in_proj_z_w && ld->gdn_in_proj_a_w && ld->gdn_in_proj_b_w) {
+                (void)cg_upload_fused_gdn_in(lb, ld, lb->slot_specs[CG_SLOT_GDN_QKV], conv_dim, val_dim, nv, h, gs);
+            }
+            if (lb->gdn_in_fused) {
+                gdn_fused_layers++;
+            } else {
+                gdn_unfused_layers++;
+                if (!cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_GDN_QKV], conv_dim, h, gs, ld->gdn_in_proj_qkv_w, ld->gdn_in_proj_qkv_s, &lb->gdn_qkv_w, &lb->gdn_qkv_s) ||
+                    !cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_GDN_Z], val_dim, h, gs, ld->gdn_in_proj_z_w, ld->gdn_in_proj_z_s, &lb->gdn_z_w, &lb->gdn_z_s) ||
+                    !cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_GDN_A], nv, h, gs, ld->gdn_in_proj_a_w, ld->gdn_in_proj_a_s, &lb->gdn_a_w, &lb->gdn_a_s) ||
+                    !cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_GDN_B], nv, h, gs, ld->gdn_in_proj_b_w, ld->gdn_in_proj_b_s, &lb->gdn_b_w, &lb->gdn_b_s)) {
+                    cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
+                }
+            }
+            if (!cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_GDN_OUT], h, val_dim, gs, ld->gdn_out_proj_w, ld->gdn_out_proj_s, &lb->gdn_out_w, &lb->gdn_out_s)) {
                 cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
             }
             lb->gdn_conv1d_w = (float*)cg_upload_raw(ld->gdn_conv1d_weight, (size_t)conv_dim * cfg->gdn_conv_kernel * sizeof(float));
@@ -3977,8 +5297,13 @@ static uint64_t cg_create(
             lb->gdn_dt_bias = (float*)cg_upload_raw(ld->gdn_dt_bias, (size_t)nv * sizeof(float));
             lb->gdn_norm_w = (float*)cg_upload_raw(ld->gdn_norm_weight, (size_t)vd * sizeof(float));
             uint32_t sl = (cfg->gdn_conv_kernel > 1u) ? (cfg->gdn_conv_kernel - 1u) : 1u;
-            lb->gdn_conv_state = (float*)cg_alloc_zero((size_t)conv_dim * sl * sizeof(float));
-            lb->gdn_ssm_state = (float*)cg_alloc_zero((size_t)nv * kd * vd * sizeof(float));
+            size_t conv_slot_elems = (size_t)conv_dim * (size_t)sl;
+            size_t ssm_slot_elems = (size_t)nv * (size_t)kd * (size_t)vd;
+            uint32_t kv_slots = (m->kv_slot_count > 0u) ? m->kv_slot_count : 1u;
+            lb->gdn_conv_slot_elems = conv_slot_elems;
+            lb->gdn_ssm_slot_elems = ssm_slot_elems;
+            lb->gdn_conv_state = (float*)cg_alloc_zero((size_t)kv_slots * conv_slot_elems * sizeof(float));
+            lb->gdn_ssm_state = (float*)cg_alloc_zero((size_t)kv_slots * ssm_slot_elems * sizeof(float));
             if (!lb->gdn_conv1d_w || !lb->gdn_a_log || !lb->gdn_dt_bias || !lb->gdn_norm_w ||
                 !lb->gdn_conv_state || !lb->gdn_ssm_state) {
                 cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
@@ -3992,6 +5317,7 @@ static uint64_t cg_create(
             }
             if (!lb->qkv_fused) {
                 if (!cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_Q], q_out_dim, h, gs, ld->q_w, ld->q_s, &lb->q_w, &lb->q_s)) {
+                    fprintf(stderr, "[prism_hal_cuda] attn q_w alloc failed at layer %u\n", l);
                     cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
                 }
                 if (ld->q_b) {
@@ -4001,6 +5327,7 @@ static uint64_t cg_create(
                 if (!is_kv_shared) {
                     if (!cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_K], kv_dim, h, gs, ld->k_w, ld->k_s, &lb->k_w, &lb->k_s) ||
                         !cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_V], kv_dim, h, gs, ld->v_w, ld->v_s, &lb->v_w, &lb->v_s)) {
+                        fprintf(stderr, "[prism_hal_cuda] attn k/v_w alloc failed at layer %u\n", l);
                         cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
                     }
                     if (ld->k_b) lb->k_b = (float*)cg_upload_raw(ld->k_b, (size_t)kv_dim * sizeof(float));
@@ -4011,23 +5338,130 @@ static uint64_t cg_create(
                 }
             }
             if (!cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_O], h, q_dim, gs, ld->o_w, ld->o_s, &lb->o_w, &lb->o_s)) {
+                fprintf(stderr, "[prism_hal_cuda] attn o_w alloc failed at layer %u\n", l);
                 cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
             }
             if (ld->o_b) lb->o_b = (float*)cg_upload_raw(ld->o_b, (size_t)h * sizeof(float));
         }
 
         if (lb->has_dense_mlp) {
-            if (cg_spec_equal(lb->slot_specs[CG_SLOT_GATE], lb->slot_specs[CG_SLOT_UP]) && ld->gate_w && ld->up_w) {
-                (void)cg_upload_fused_gate_up(lb, ld, lb->slot_specs[CG_SLOT_GATE], lb->inter_dim, h, gs);
+            size_t dense_bytes =
+                cg_spec_weight_bytes_25(lb->slot_specs[CG_SLOT_GATE], lb->inter_dim, h) +
+                cg_spec_scale_bytes(lb->slot_specs[CG_SLOT_GATE], lb->inter_dim, h, gs) +
+                cg_spec_weight_bytes_25(lb->slot_specs[CG_SLOT_UP], lb->inter_dim, h) +
+                cg_spec_scale_bytes(lb->slot_specs[CG_SLOT_UP], lb->inter_dim, h, gs) +
+                cg_spec_weight_bytes_25(lb->slot_specs[CG_SLOT_DOWN], h, lb->inter_dim) +
+                cg_spec_scale_bytes(lb->slot_specs[CG_SLOT_DOWN], h, lb->inter_dim, gs);
+            size_t d_free = 0u, d_total = 0u;
+            if (cudaMemGetInfo(&d_free, &d_total) != cudaSuccess) {
+                d_free = 0u;
+                d_total = 0u;
             }
-            if (!lb->gate_up_fused) {
-                if (!cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_GATE], lb->inter_dim, h, gs, ld->gate_w, ld->gate_s, &lb->gate_w, &lb->gate_s) ||
-                    !cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_UP], lb->inter_dim, h, gs, ld->up_w, ld->up_s, &lb->up_w, &lb->up_s)) {
-                    cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
+            if (env_vram_mb && env_vram_mb[0] != '\0' && d_total > d_free) {
+                unsigned long long cap_mb = strtoull(env_vram_mb, NULL, 10);
+                if (cap_mb > 0ull) {
+                    size_t cap_bytes = (size_t)cap_mb * 1024ull * 1024ull;
+                    size_t used_vram = d_total - d_free;
+                    size_t budget_rem = (cap_bytes > used_vram) ? (cap_bytes - used_vram) : 0u;
+                    if (budget_rem < d_free) d_free = budget_rem;
                 }
             }
-            if (!cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_DOWN], h, lb->inter_dim, gs, ld->down_w, ld->down_s, &lb->down_w, &lb->down_s)) {
-                cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
+            size_t d_reserve = cg_compute_dynamic_vram_reserve(cfg, layers, l, d_total, dense_offload_confirmed);
+            int dense_fits_vram = (!force_dense_host && d_free > dense_bytes + d_reserve) ? 1 : 0;
+
+            if (dense_fits_vram) {
+                if (cg_spec_equal(lb->slot_specs[CG_SLOT_GATE], lb->slot_specs[CG_SLOT_UP]) && ld->gate_w && ld->up_w) {
+                    (void)cg_upload_fused_gate_up(lb, ld, lb->slot_specs[CG_SLOT_GATE], lb->inter_dim, h, gs);
+                }
+                if (!lb->gate_up_fused) {
+                    if (!cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_GATE], lb->inter_dim, h, gs, ld->gate_w, ld->gate_s, &lb->gate_w, &lb->gate_s) ||
+                        !cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_UP], lb->inter_dim, h, gs, ld->up_w, ld->up_s, &lb->up_w, &lb->up_s)) {
+                        cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
+                    }
+                }
+                if (!cg_upload_weight_and_scales(lb->slot_specs[CG_SLOT_DOWN], h, lb->inter_dim, gs, ld->down_w, ld->down_s, &lb->down_w, &lb->down_s)) {
+                    cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
+                }
+                lb->has_down_w = 1u;
+                dense_vram_layers++;
+            } else {
+                /* Dense Partial Layer Offload: allocate Portable Pinned-RAM (for high-speed 2-slot async DMA
+                 * staging over copy_stream) up to safe RAM budget; fall back to Pageable RAM + staging
+                 * if OS pinned memory is exhausted so 30B+ Dense models never OOM. */
+                uint64_t pinned_cap = m->moe_pinned_budget_bytes;
+                int has_pinned_override = cg_has_pinned_budget_override_unlocked();
+#ifdef _WIN32
+                const int is_wddm_dense_cap = 1;
+#else
+                const int is_wddm_dense_cap = cg_is_wsl2_runtime();
+#endif
+                if (is_wddm_dense_cap && !has_pinned_override) {
+                    uint64_t total_ram = 0ull, free_ram = 0ull;
+                    cg_query_host_ram_bytes(&total_ram, &free_ram);
+                    const uint64_t eight_gib = 8192ull * 1024ull * 1024ull;
+                    const uint64_t ten_gib = 10ull * 1024ull * 1024ull * 1024ull;
+                    const uint64_t two_gib = 2048ull * 1024ull * 1024ull;
+                    uint64_t headroom_cap = (total_ram > ten_gib) ? (total_ram - ten_gib) : two_gib;
+                    uint64_t half_free = (free_ram > 0ull) ? (free_ram / 2ull) : two_gib;
+                    uint64_t wddm_dense_pin_cap = eight_gib;
+                    if (half_free < wddm_dense_pin_cap) wddm_dense_pin_cap = half_free;
+                    if (headroom_cap < wddm_dense_pin_cap) wddm_dense_pin_cap = headroom_cap;
+                    pinned_cap = wddm_dense_pin_cap;
+                }
+                int try_pinned = has_pinned_override
+                    ? ((pinned_cap >= g_moe_pinned_allocated_bytes &&
+                        (uint64_t)dense_bytes <= (pinned_cap - g_moe_pinned_allocated_bytes)) ? 1 : 0)
+                    : ((pinned_cap == 0ull ||
+                        (pinned_cap >= g_moe_pinned_allocated_bytes &&
+                         (uint64_t)dense_bytes <= (pinned_cap - g_moe_pinned_allocated_bytes))) ? 1 : 0);
+                int pinned_ok = 0;
+                if (try_pinned) {
+                    if (cg_upload_weight_and_scales_host_pinned(lb->slot_specs[CG_SLOT_GATE], lb->inter_dim, h, gs, ld->gate_w, ld->gate_s, &lb->dense_host_ptrs[0], &lb->dense_host_ptrs[1], &lb->dense_host_bytes[0], &lb->dense_host_bytes[1]) &&
+                        cg_upload_weight_and_scales_host_pinned(lb->slot_specs[CG_SLOT_UP], lb->inter_dim, h, gs, ld->up_w, ld->up_s, &lb->dense_host_ptrs[2], &lb->dense_host_ptrs[3], &lb->dense_host_bytes[2], &lb->dense_host_bytes[3]) &&
+                        cg_upload_weight_and_scales_host_pinned(lb->slot_specs[CG_SLOT_DOWN], h, lb->inter_dim, gs, ld->down_w, ld->down_s, &lb->dense_host_ptrs[4], &lb->dense_host_ptrs[5], &lb->dense_host_bytes[4], &lb->dense_host_bytes[5])) {
+                        pinned_ok = 1;
+                    } else {
+                        for (int dp = 0; dp < 6; ++dp) {
+                            if (lb->dense_host_ptrs[dp]) {
+                                cudaFreeHost(lb->dense_host_ptrs[dp]);
+                                lb->dense_host_ptrs[dp] = NULL;
+                            }
+                            lb->dense_host_bytes[dp] = 0u;
+                        }
+                    }
+                }
+                if (pinned_ok) {
+                    lb->dense_on_host = 1u;
+                    size_t sum_pinned = 0u;
+                    for (int dp = 0; dp < 6; ++dp) sum_pinned += lb->dense_host_bytes[dp];
+                    lb->dense_host_pinned_bytes = sum_pinned;
+                    g_moe_pinned_allocated_bytes += (uint64_t)sum_pinned;
+                    m->moe_pinned_allocated_bytes += (uint64_t)sum_pinned;
+                    for (int s = 0; s < 3; ++s) {
+                        if (lb->dense_host_bytes[s * 2] > max_dense_stage_w) max_dense_stage_w = lb->dense_host_bytes[s * 2];
+                        if (lb->dense_host_bytes[s * 2 + 1] > max_dense_stage_s) max_dense_stage_s = lb->dense_host_bytes[s * 2 + 1];
+                    }
+                    dense_host_layers++;
+                } else {
+                    if (!cg_upload_weight_and_scales_host_pageable(lb->slot_specs[CG_SLOT_GATE], lb->inter_dim, h, gs, ld->gate_w, ld->gate_s, &lb->dense_host_ptrs[0], &lb->dense_host_ptrs[1], &lb->dense_host_bytes[0], &lb->dense_host_bytes[1]) ||
+                        !cg_upload_weight_and_scales_host_pageable(lb->slot_specs[CG_SLOT_UP], lb->inter_dim, h, gs, ld->up_w, ld->up_s, &lb->dense_host_ptrs[2], &lb->dense_host_ptrs[3], &lb->dense_host_bytes[2], &lb->dense_host_bytes[3]) ||
+                        !cg_upload_weight_and_scales_host_pageable(lb->slot_specs[CG_SLOT_DOWN], h, lb->inter_dim, gs, ld->down_w, ld->down_s, &lb->dense_host_ptrs[4], &lb->dense_host_ptrs[5], &lb->dense_host_bytes[4], &lb->dense_host_bytes[5])) {
+                        fprintf(stderr, "[prism_hal_cuda] dense pageable host alloc failed at layer %u (dense_bytes=%.1f MB)\n",
+                                l, (double)dense_bytes / (1024.0 * 1024.0));
+                        fflush(stderr);
+                        for (int dp = 0; dp < 6; ++dp) {
+                            free(lb->dense_host_ptrs[dp]);
+                            lb->dense_host_ptrs[dp] = NULL;
+                        }
+                        cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
+                    }
+                    lb->dense_on_host = 2u;
+                    for (int s = 0; s < 3; ++s) {
+                        if (lb->dense_host_bytes[s * 2] > max_dense_stage_w) max_dense_stage_w = lb->dense_host_bytes[s * 2];
+                        if (lb->dense_host_bytes[s * 2 + 1] > max_dense_stage_s) max_dense_stage_s = lb->dense_host_bytes[s * 2 + 1];
+                    }
+                    dense_pageable_layers++;
+                }
             }
         }
 
@@ -4047,6 +5481,7 @@ static uint64_t cg_create(
                 !cg_upload_weight_and_scales(lb->ple_proj_spec, h, pd, gs, ld->ple_proj_w, ld->ple_proj_s, &lb->ple_proj_w, &lb->ple_proj_s)) {
                 cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
             }
+            lb->has_ple_weights = 1u;
         }
 
         if (lb->eff_moe_mode != PRISM_METAL_MOE_NONE) {
@@ -4054,14 +5489,19 @@ static uint64_t cg_create(
                                      &moe_vram_layers, &moe_host_layers, &moe_pageable_layers, &moe_ext_layers)) {
                 cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
             }
-            if (lb->moe_on_host && lb->moe_is_w4 && !lb->moe_external_tiered) w4_host_layers++;
+            if (lb->moe_on_host && !lb->moe_external_tiered) cacheable_host_layers++;
         }
 
         if (!is_kv_shared && lb->layer_kind == PRISM_METAL_LAYER_FULL_ATTN) {
-            uint32_t init_cap = (lb->sliding_window > 0u)
-                ? (lb->sliding_window + 512u)
-                : ((cfg->max_seq_len < 4096u) ? cfg->max_seq_len : 4096u);
-            if (lb->sliding_window > 0u && init_cap > cfg->max_seq_len) init_cap = cfg->max_seq_len;
+            uint32_t max_init_cap = (m->kv_slot_count >= 8u) ? 512u : ((m->kv_slot_count >= 2u) ? 1024u : 4096u);
+            uint32_t init_cap = 0u;
+            if (lb->sliding_window > 0u) {
+                /* SWA ring buffers never dynamically grow; never clamp below min(sliding_window, max_seq_len). */
+                uint32_t sw_cap = lb->sliding_window + 512u;
+                init_cap = (sw_cap > cfg->max_seq_len) ? cfg->max_seq_len : sw_cap;
+            } else {
+                init_cap = (cfg->max_seq_len < max_init_cap) ? cfg->max_seq_len : max_init_cap;
+            }
             if (init_cap == 0u) init_cap = 1u;
             size_t elem_bytes = cg_kv_elem_bytes(m->kv_cache_dtype);
             size_t kv_bytes = (size_t)m->kv_slot_count * (size_t)init_cap * kv_dim * elem_bytes;
@@ -4078,6 +5518,8 @@ static uint64_t cg_create(
             }
             if (!lb->k_cache || !lb->v_cache ||
                 (m->kv_cache_dtype == PRISM_KV_DTYPE_INT8 && (!lb->k_scale || !lb->v_scale))) {
+                fprintf(stderr, "[prism_hal_cuda] kv cache alloc failed at layer %u (kv_bytes=%.1f MB)\n",
+                        l, (double)kv_bytes / (1024.0 * 1024.0));
                 cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
             }
         }
@@ -4085,28 +5527,83 @@ static uint64_t cg_create(
             cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
         }
     }
+    cg_populate_next_ext_moe_layer_indices(m);
 
     if (has_gdn) {
         size_t B_gdn = CUDA_GRAPH_PREFILL_CHUNK;
         uint32_t conv_dim = 2u * cfg->gdn_num_k_heads * cfg->gdn_k_head_dim + cfg->gdn_num_v_heads * cfg->gdn_v_head_dim;
         uint32_t val_dim = cfg->gdn_num_v_heads * cfg->gdn_v_head_dim;
-        m->buf_gdn_qkv = (float*)cg_alloc_zero(B_gdn * conv_dim * sizeof(float));
-        m->buf_gdn_z = (float*)cg_alloc_zero(B_gdn * val_dim * sizeof(float));
-        m->buf_gdn_a = (float*)cg_alloc_zero(B_gdn * cfg->gdn_num_v_heads * sizeof(float));
-        m->buf_gdn_b = (float*)cg_alloc_zero(B_gdn * cfg->gdn_num_v_heads * sizeof(float));
+        uint32_t gdn_in_dim = conv_dim + val_dim + 2u * cfg->gdn_num_v_heads;
+        if (gdn_fused_layers > 0u) {
+            m->buf_gdn_in = (float*)cg_alloc_zero(B_gdn * gdn_in_dim * sizeof(float));
+        }
+        if (gdn_unfused_layers > 0u) {
+            m->buf_gdn_qkv = (float*)cg_alloc_zero(B_gdn * conv_dim * sizeof(float));
+            m->buf_gdn_z = (float*)cg_alloc_zero(B_gdn * val_dim * sizeof(float));
+            m->buf_gdn_a = (float*)cg_alloc_zero(B_gdn * cfg->gdn_num_v_heads * sizeof(float));
+            m->buf_gdn_b = (float*)cg_alloc_zero(B_gdn * cfg->gdn_num_v_heads * sizeof(float));
+        }
         m->buf_gdn_out = (float*)cg_alloc_zero(B_gdn * val_dim * sizeof(float));
-        if (!m->buf_gdn_qkv || !m->buf_gdn_z || !m->buf_gdn_a || !m->buf_gdn_b || !m->buf_gdn_out) {
+        if ((gdn_fused_layers > 0u && !m->buf_gdn_in) ||
+            (gdn_unfused_layers > 0u && (!m->buf_gdn_qkv || !m->buf_gdn_z || !m->buf_gdn_a || !m->buf_gdn_b)) ||
+            !m->buf_gdn_out) {
             cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
         }
     }
 
     size_t B = CUDA_GRAPH_PREFILL_CHUNK;
     m->has_ext_tiered_moe = (moe_ext_layers > 0u) ? 1u : 0u;
+    m->has_dense_on_host = (dense_host_layers > 0u) ? 1u : 0u;
+    m->has_dense_on_host_pageable = (dense_pageable_layers > 0u) ? 1u : 0u;
+    if (m->has_dense_on_host || m->has_dense_on_host_pageable) {
+        if (!m->copy_stream &&
+            cudaStreamCreateWithFlags(&m->copy_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            fprintf(stderr, "[prism_hal_cuda] dense copy_stream create failed\n");
+            cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
+        }
+        for (int s = 0; s < 2; ++s) {
+            if (cudaEventCreateWithFlags(&m->dense_stage_ready[s], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&m->dense_stage_consumed[s], cudaEventDisableTiming) != cudaSuccess) {
+                fprintf(stderr, "[prism_hal_cuda] dense staging event create failed (slot=%d)\n", s);
+                cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
+            }
+            if (max_dense_stage_w > 0u) {
+                m->dense_stage_w[s] = (uint8_t*)cg_alloc_zero(max_dense_stage_w);
+                if (!m->dense_stage_w[s]) {
+                    fprintf(stderr, "[prism_hal_cuda] dense_stage_w[%d] alloc failed (%.1f MB)\n",
+                            s, (double)max_dense_stage_w / (1024.0 * 1024.0));
+                    cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
+                }
+            }
+            if (max_dense_stage_s > 0u) {
+                m->dense_stage_s[s] = cg_alloc_zero(max_dense_stage_s);
+                if (!m->dense_stage_s[s]) {
+                    cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
+                }
+            }
+        }
+        m->dense_stage_w_cap = max_dense_stage_w;
+        m->dense_stage_s_cap = max_dense_stage_s;
+    }
+    if (dense_host_layers > 0u || dense_pageable_layers > 0u || m->embed_f16_is_host_mapped != 0u) {
+        uint32_t total_d = dense_vram_layers + dense_host_layers + dense_pageable_layers;
+        fprintf(stderr,
+                "[prism_hal_cuda] Dense MLP placement: %u/%u VRAM, %u pinned-dma, %u pageable-staged (2x stage=%.1f MB, embed_host_mapped=%u)\n",
+                dense_vram_layers, total_d, dense_host_layers, dense_pageable_layers,
+                (double)(2u * (max_dense_stage_w + max_dense_stage_s)) / (1024.0 * 1024.0),
+                m->embed_f16_is_host_mapped);
+        fflush(stderr);
+    }
     if (cfg->moe_num_experts > 0u) {
         m->h_moe_dispatch_counts = (uint32_t*)calloc((size_t)cfg->moe_num_experts, sizeof(uint32_t));
         m->h_moe_dispatch_offsets = (uint32_t*)calloc((size_t)cfg->moe_num_experts, sizeof(uint32_t));
         m->h_moe_dispatch_cursor = (uint32_t*)calloc((size_t)cfg->moe_num_experts, sizeof(uint32_t));
         m->h_moe_dispatch_active_experts = (uint32_t*)calloc((size_t)cfg->moe_num_experts, sizeof(uint32_t));
+        size_t packed_bytes = (1u + 3u * (size_t)cfg->moe_num_experts) * sizeof(uint32_t);
+        m->d_moe_dispatch_packed = (uint32_t*)cg_alloc_zero(packed_bytes);
+        if (cudaMallocHost(&m->h_moe_dispatch_packed, packed_bytes) != cudaSuccess) {
+            m->h_moe_dispatch_packed = NULL;
+        }
         if (!m->h_moe_dispatch_counts || !m->h_moe_dispatch_offsets ||
             !m->h_moe_dispatch_cursor || !m->h_moe_dispatch_active_experts) {
             cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
@@ -4319,7 +5816,9 @@ static uint64_t cg_create(
     m->buf_up = (float*)cg_alloc_zero(B * max_inter * sizeof(float));
     m->buf_act = (float*)cg_alloc_zero(B * max_inter * sizeof(float));
     m->buf_logits = (float*)cg_alloc_zero((size_t)cfg->vocab_size * sizeof(float));
-    m->buf_argmax = (uint32_t*)cg_alloc_zero((size_t)PRISM_MAX_TREE_VERIFY_TOKENS * sizeof(uint32_t));
+    m->varlen_act_cap = CUDA_GRAPH_PREFILL_CHUNK;
+    m->buf_argmax_cap = (PRISM_MAX_KV_SLOTS > PRISM_MAX_TREE_VERIFY_TOKENS) ? PRISM_MAX_KV_SLOTS : PRISM_MAX_TREE_VERIFY_TOKENS;
+    m->buf_argmax = (uint32_t*)cg_alloc_zero((size_t)m->buf_argmax_cap * sizeof(uint32_t));
     m->buf_argmax_pv = (float*)cg_alloc_zero(64u * sizeof(float));
     m->buf_argmax_pi = (uint32_t*)cg_alloc_zero(64u * sizeof(uint32_t));
     m->buf_flash_o = (float*)cg_alloc_zero((size_t)cfg->num_q_heads * CUDA_GRAPH_FLASH_MAX_SPLITS * max_hd * sizeof(float));
@@ -4346,6 +5845,16 @@ static uint64_t cg_create(
     m->buf_xs = (float*)cg_alloc_zero(B * (size_t)(m->buf_xq_cap / 64u + 4u) * sizeof(float));
     m->buf_q8_1_ds = (float2*)cg_alloc_zero(((size_t)(m->buf_xq_cap >> 5) + 4u) * sizeof(float2));
     if (!m->buf_q8_1_ds) (void)cudaGetLastError();
+    m->buf_xq_batch = (int8_t*)cg_alloc_zero((size_t)CG_BATCH_DP4A_MAX_B * (size_t)m->buf_xq_cap);
+    m->buf_q8_1_ds_batch = (float2*)cg_alloc_zero(
+        (size_t)CG_BATCH_DP4A_MAX_B * ((size_t)(m->buf_xq_cap >> 5) + 4u) * sizeof(float2));
+    if (!m->buf_xq_batch || !m->buf_q8_1_ds_batch) {
+        cudaFree(m->buf_xq_batch);
+        cudaFree(m->buf_q8_1_ds_batch);
+        m->buf_xq_batch = NULL;
+        m->buf_q8_1_ds_batch = NULL;
+        (void)cudaGetLastError();
+    }
 
     /* Preallocate cuBLASLt FP16 Tensor Core prefill workspace if VRAM headroom allows */
     {
@@ -4385,8 +5894,9 @@ static uint64_t cg_create(
     }
     cuda_configure_l2_persist(m->stream, m->buf_x, B * (size_t)h * sizeof(float), 1.0f);
 
-    /* Allocate GPU-Resident 4-Way Set-Associative VRAM ExpertCachePool for ALL host-offloaded W4 MoE layers (pinned + pageable). */
-    if (w4_host_layers > 0u && cfg->moe_num_experts > 0u && cfg->moe_inter_dim > 0u) {
+    /* Allocate GPU-Resident 4-Way Set-Associative VRAM ExpertCachePool for ALL host-offloaded MoE layers
+     * (W4_HADAMARD, GGML Q4_K/Q6_K/Q8_0/IQ4_XS/MXFP4, W8, FP8, NVFP4; pinned + pageable). */
+    if (cacheable_host_layers > 0u && cfg->moe_num_experts > 0u && cfg->moe_inter_dim > 0u) {
         size_t free_vram = 0, total_vram = 0;
         size_t kv_growth_bytes = 0u;
         size_t kv_elem_bytes = cg_kv_elem_bytes(m->kv_cache_dtype);
@@ -4403,18 +5913,36 @@ static uint64_t cg_create(
         size_t base_reserve = 900ull * 1024ull * 1024ull;
         size_t kv_reserve = kv_growth_bytes + 512ull * 1024ull * 1024ull;
         const size_t cache_safety_reserve = kv_reserve > base_reserve ? kv_reserve : base_reserve;
-        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram > cache_safety_reserve) {
+        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
+            const char* env_vram_mb = getenv("PRISM_VRAM_BUDGET_MB");
+            if (env_vram_mb && env_vram_mb[0] != '\0' && total_vram > free_vram) {
+                unsigned long long cap_mb = strtoull(env_vram_mb, NULL, 10);
+                if (cap_mb > 0ull) {
+                    size_t cap_bytes = (size_t)cap_mb * 1024ull * 1024ull;
+                    size_t used_vram = total_vram - free_vram;
+                    size_t budget_rem = (cap_bytes > used_vram) ? (cap_bytes - used_vram) : 0u;
+                    if (budget_rem < free_vram) free_vram = budget_rem;
+                }
+            }
+        }
+        if (free_vram > cache_safety_reserve) {
             size_t avail = free_vram - cache_safety_reserve;
             uint32_t mi = cfg->moe_inter_dim;
-            uint32_t g_m = (mi + gs - 1u) / gs;
-            size_t gu_w_e = cg_weight_bytes(2u * mi, h, 1u);
-            size_t gu_s_e = (size_t)(2u * mi) * g_h;
-            size_t dn_w_e = cg_weight_bytes(h, mi, 1u);
-            size_t dn_s_e = (size_t)h * g_m;
-            size_t bytes_per_expert = gu_w_e + gu_s_e * sizeof(__half) + dn_w_e + dn_s_e * sizeof(__half);
-            if (bytes_per_expert > 0) {
-                size_t total_slots = avail / bytes_per_expert;
-                uint32_t per_layer = (uint32_t)(total_slots / (size_t)w4_host_layers);
+            size_t sum_bytes_per_slot_all_layers = 0u;
+            uint32_t valid_layers = 0u;
+            for (uint32_t l = 0u; l < cfg->num_layers; ++l) {
+                CudaLayerState* lb = &m->layers[l];
+                if (!lb->moe_on_host || lb->moe_external_tiered) continue;
+                size_t gu_w_e = cg_spec_weight_bytes(lb->moe_gu_spec, 2u * mi, h);
+                size_t gu_s_e = cg_spec_scale_bytes(lb->moe_gu_spec, 2u * mi, h, gs);
+                size_t dn_w_e = cg_spec_weight_bytes(lb->moe_dn_spec, h, mi);
+                size_t dn_s_e = cg_spec_scale_bytes(lb->moe_dn_spec, h, mi, gs);
+                if (gu_w_e == 0u || dn_w_e == 0u) continue;
+                sum_bytes_per_slot_all_layers += (gu_w_e + gu_s_e + dn_w_e + dn_s_e);
+                valid_layers++;
+            }
+            if (valid_layers > 0u && sum_bytes_per_slot_all_layers > 0u) {
+                uint32_t per_layer = (uint32_t)(avail / sum_bytes_per_slot_all_layers);
                 per_layer &= ~3u; /* 4-way set-associative */
                 if (per_layer > cfg->moe_num_experts) per_layer = cfg->moe_num_experts & ~3u;
                 if (per_layer >= 4u) {
@@ -4426,19 +5954,28 @@ static uint64_t cg_create(
                         }
                     }
                     uint32_t cached_layers = 0u;
+                    size_t total_cache_bytes = 0u;
                     for (uint32_t l = 0u; l < cfg->num_layers; ++l) {
                         CudaLayerState* lb = &m->layers[l];
-                        if (!lb->moe_on_host || !lb->moe_is_w4 || lb->moe_external_tiered) continue;
+                        if (!lb->moe_on_host || lb->moe_external_tiered) continue;
+                        size_t gu_w_e = cg_spec_weight_bytes(lb->moe_gu_spec, 2u * mi, h);
+                        size_t gu_s_e = cg_spec_scale_bytes(lb->moe_gu_spec, 2u * mi, h, gs);
+                        size_t dn_w_e = cg_spec_weight_bytes(lb->moe_dn_spec, h, mi);
+                        size_t dn_s_e = cg_spec_scale_bytes(lb->moe_dn_spec, h, mi, gs);
+                        if (gu_w_e == 0u || dn_w_e == 0u) continue;
                         lb->moe_cache_gu_w = (uint8_t*)cg_alloc_zero((size_t)per_layer * gu_w_e);
-                        lb->moe_cache_gu_s = (__half*)cg_alloc_zero((size_t)per_layer * gu_s_e * sizeof(__half));
+                        lb->moe_cache_gu_s = (gu_s_e > 0u) ? cg_alloc_zero((size_t)per_layer * gu_s_e) : NULL;
                         lb->moe_cache_dn_w = (uint8_t*)cg_alloc_zero((size_t)per_layer * dn_w_e);
-                        lb->moe_cache_dn_s = (__half*)cg_alloc_zero((size_t)per_layer * dn_s_e * sizeof(__half));
+                        lb->moe_cache_dn_s = (dn_s_e > 0u) ? cg_alloc_zero((size_t)per_layer * dn_s_e) : NULL;
                         lb->moe_cache_tags = (uint32_t*)cg_alloc_zero((size_t)per_layer * sizeof(uint32_t));
                         lb->moe_cache_rr = (uint32_t*)cg_alloc_zero(((size_t)per_layer + 1u) * sizeof(uint32_t));
-                        if (lb->moe_cache_gu_w && lb->moe_cache_gu_s && lb->moe_cache_dn_w &&
-                            lb->moe_cache_dn_s && lb->moe_cache_tags && lb->moe_cache_rr) {
+                        int scales_ok = ((gu_s_e == 0u || lb->moe_cache_gu_s != NULL) &&
+                                         (dn_s_e == 0u || lb->moe_cache_dn_s != NULL));
+                        if (lb->moe_cache_gu_w && lb->moe_cache_dn_w && scales_ok &&
+                            lb->moe_cache_tags && lb->moe_cache_rr) {
                             cudaMemset(lb->moe_cache_tags, 0xFF, (size_t)per_layer * sizeof(uint32_t));
                             lb->moe_cache_slots = per_layer;
+                            total_cache_bytes += (size_t)per_layer * (gu_w_e + gu_s_e + dn_w_e + dn_s_e);
                             cached_layers++;
                         } else {
                             cudaFree(lb->moe_cache_gu_w); lb->moe_cache_gu_w = NULL;
@@ -4451,10 +5988,10 @@ static uint64_t cg_create(
                         }
                     }
                     if (cached_layers > 0u) {
-                        double cache_mb = (double)((size_t)cached_layers * (size_t)per_layer * bytes_per_expert) / (1024.0 * 1024.0);
+                        double cache_mb = (double)total_cache_bytes / (1024.0 * 1024.0);
                         fprintf(stderr,
-                                "[prism_hal_cuda] ExpertCachePool: %u/%u offload layers cached (%u slots/layer, %.1f MB VRAM, 4-way)\n",
-                                cached_layers, w4_host_layers, per_layer, cache_mb);
+                                "[prism_hal_cuda] ExpertCachePool: %u/%u offload layers cached (%u slots/layer, %.1f MB VRAM, 4-way, generic+W4)\n",
+                                cached_layers, valid_layers, per_layer, cache_mb);
                     }
                 }
             }
@@ -4463,6 +6000,13 @@ static uint64_t cg_create(
     m->d_step_params = (uint32_t*)cg_alloc_zero(8u * sizeof(uint32_t));
     cudaMallocHost(&m->h_step_params, 8u * sizeof(uint32_t));
     cudaMallocHost(&m->h_argmax_pinned, sizeof(uint32_t));
+    (void)cudaEventCreateWithFlags(&m->async_done_ev, cudaEventDisableTiming);
+    m->d_async_out = (uint32_t*)cg_alloc_zero(2u * sizeof(uint32_t));
+    (void)cudaMallocHost(&m->h_async_out, 2u * sizeof(uint32_t));
+    (void)cudaMallocHost(&m->h_batch_meta_pinned, (size_t)(3u * PRISM_MAX_KV_SLOTS) * sizeof(uint32_t));
+    (void)cudaMallocHost(&m->h_batch_argmax_pinned, (size_t)PRISM_MAX_VARLEN_TOKENS * sizeof(uint32_t));
+    (void)cudaMallocHost(&m->h_varlen_meta_pinned, (size_t)(4u * PRISM_MAX_VARLEN_TOKENS + 5u * PRISM_MAX_PAGED_SEQS) * sizeof(uint32_t));
+    (void)cudaGetLastError();
 
     if (moe_ext_layers > 0u && !cg_alloc_external_moe_pool(m, cfg, moe_ext_layers)) {
         cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
@@ -4473,6 +6017,9 @@ static uint64_t cg_create(
         !m->buf_tree_positions || !m->buf_tree_masks ||
         !m->buf_flash_o || !m->buf_xq || !m->buf_xs || !m->d_step_params || !m->h_step_params || !m->h_argmax_pinned ||
         !cg_build_graph_segments(m)) {
+        fprintf(stderr, "[prism_hal_cuda] final buffer/segment check failed (x=%p q=%p g=%p logits=%p hp=%p ha=%p)\n",
+                (void*)m->buf_x, (void*)m->buf_q, (void*)m->buf_gate, (void*)m->buf_logits,
+                (void*)m->h_step_params, (void*)m->h_argmax_pinned);
         cg_free_model(m); PRISM_MUTEX_UNLOCK(&g_cg_mutex); return 0;
     }
 
@@ -4507,6 +6054,7 @@ static int cg_attach_ple(
     PRISM_MUTEX_LOCK(&g_cg_mutex);
     CudaGraphModel* m = cg_lookup(handle);
     if (!m || m->cfg.ple_dim == 0u) { PRISM_MUTEX_UNLOCK(&g_cg_mutex); return -1; }
+    cg_drain_pending_async_locked(m);
     uint32_t h = m->cfg.hidden_size;
     uint32_t pd = m->cfg.ple_dim;
     uint32_t nl = m->cfg.num_layers;
@@ -4534,11 +6082,175 @@ static int cg_attach_ple(
     return ok ? 0 : -1;
 }
 
+static int32_t cg_attach_ple_table(
+    uint64_t handle,
+    const uint8_t* table_bytes,
+    size_t table_byte_len,
+    uint32_t num_rows,
+    uint32_t ggml_type,
+    float embed_scale
+) {
+    if (!table_bytes || table_byte_len == 0u || num_rows == 0u || !isfinite(embed_scale)) return -1;
+    PRISM_MUTEX_LOCK(&g_cg_mutex);
+    CudaGraphModel* m = cg_lookup(handle);
+    if (!m || m->cfg.ple_dim == 0u || m->cfg.num_layers == 0u) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+    cg_drain_pending_async_locked(m);
+    if (m->stream) (void)cudaStreamSynchronize(m->stream);
+
+    uint32_t abi_kind = 0u;
+    if (!cg_ple_table_ggml_supported(ggml_type, &abi_kind)) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -2;
+    }
+    uint32_t row_elems = m->cfg.num_layers * m->cfg.ple_dim;
+    size_t row_bytes = cg_ggml_row_bytes(abi_kind, row_elems);
+    if (row_bytes == 0u) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -2;
+    }
+    if ((size_t)num_rows > ((size_t)-1) / row_bytes || table_byte_len < (size_t)num_rows * row_bytes) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+
+    size_t free_v = 0u, total_v = 0u;
+    if (cudaMemGetInfo(&free_v, &total_v) != cudaSuccess ||
+        free_v < table_byte_len + (512ull << 20)) {
+        (void)cudaGetLastError();
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -2;
+    }
+
+    uint8_t* d_tbl = NULL;
+    if (cudaMalloc((void**)&d_tbl, table_byte_len) != cudaSuccess) {
+        (void)cudaGetLastError();
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -2;
+    }
+    if (cudaMemcpy(d_tbl, table_bytes, table_byte_len, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(d_tbl);
+        (void)cudaGetLastError();
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -2;
+    }
+
+    cudaFree(m->d_ple_table);
+    m->d_ple_table = d_tbl;
+    m->ple_table_bytes = table_byte_len;
+    m->ple_table_row_bytes = row_bytes;
+    m->ple_table_num_rows = num_rows;
+    m->ple_table_abi_kind = abi_kind;
+    m->ple_table_embed_scale = embed_scale;
+    cg_invalidate_graphs(m);
+    PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+    return 0;
+}
+
+static int32_t cg_attach_embed_ggml(
+    uint64_t handle,
+    const uint8_t* raw_table,
+    size_t raw_bytes,
+    uint32_t ggml_type,
+    uint32_t reuse_lm_head
+) {
+    PRISM_MUTEX_LOCK(&g_cg_mutex);
+    CudaGraphModel* m = cg_lookup(handle);
+    if (!m || m->cfg.vocab_size == 0u || m->cfg.hidden_size == 0u) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+    cg_drain_pending_async_locked(m);
+    if (m->stream) (void)cudaStreamSynchronize(m->stream);
+
+    uint32_t abi_kind = 0u;
+    if (!cg_ple_table_ggml_supported(ggml_type, &abi_kind)) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -2;
+    }
+    size_t row_bytes = cg_ggml_row_bytes(abi_kind, m->cfg.hidden_size);
+    if (row_bytes == 0u) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -2;
+    }
+    if ((size_t)m->cfg.vocab_size > ((size_t)-1) / row_bytes) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+    size_t required_bytes = (size_t)m->cfg.vocab_size * row_bytes;
+
+    if (reuse_lm_head != 0u) {
+        if (!m->lm_head_w ||
+            m->lm_head_spec.mode != PRISM_METAL_QUANT_GGML ||
+            m->lm_head_spec.ggml_kind != abi_kind) {
+            PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+            return -1;
+        }
+        if (m->embed_ggml_w && m->embed_ggml_reuses_lm_head == 0u) {
+            cg_cuda_free_orig_w(m, m->embed_ggml_w);
+        }
+        m->embed_ggml_w = m->lm_head_w;
+        m->embed_ggml_bytes = required_bytes;
+        m->embed_ggml_row_bytes = row_bytes;
+        m->embed_ggml_abi_kind = abi_kind;
+        m->embed_ggml_type = ggml_type;
+        m->embed_ggml_reuses_lm_head = 1u;
+        cg_invalidate_graphs(m);
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return 0;
+    }
+
+    if (!raw_table || raw_bytes < required_bytes) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+    uint8_t* d_emb = NULL;
+    if (cudaMalloc((void**)&d_emb, required_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+    if (cudaMemcpy(d_emb, raw_table, required_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(d_emb);
+        (void)cudaGetLastError();
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+
+    if (m->embed_ggml_w && m->embed_ggml_reuses_lm_head == 0u) {
+        cg_cuda_free_orig_w(m, m->embed_ggml_w);
+    }
+    m->embed_ggml_w = d_emb;
+    m->embed_ggml_bytes = required_bytes;
+    m->embed_ggml_row_bytes = row_bytes;
+    m->embed_ggml_abi_kind = abi_kind;
+    m->embed_ggml_type = ggml_type;
+    m->embed_ggml_reuses_lm_head = 0u;
+
+    if (!m->has_separate_lm_head && !m->lm_head_w && !m->embed_f16) {
+        m->lm_head_w = d_emb;
+        m->lm_head_s = NULL;
+        m->lm_head_spec.mode = PRISM_METAL_QUANT_GGML;
+        m->lm_head_spec.ggml_kind = abi_kind;
+        m->lm_head_is_w4 = 0u;
+        m->lm_head_no_wht = 1u;
+        m->has_separate_lm_head = 1u;
+        m->embed_ggml_reuses_lm_head = 1u;
+    }
+
+    cg_invalidate_graphs(m);
+    PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+    return 0;
+}
+
 static int cg_set_ple_tok(uint64_t handle, const float* ple_tok_scaled) {
     if (!ple_tok_scaled) return -1;
     PRISM_MUTEX_LOCK(&g_cg_mutex);
     CudaGraphModel* m = cg_lookup(handle);
     if (!m || !m->buf_ple_tok || m->cfg.ple_dim == 0u) { PRISM_MUTEX_UNLOCK(&g_cg_mutex); return -1; }
+    cg_drain_pending_async_locked(m);
     size_t bytes = (size_t)m->cfg.num_layers * m->cfg.ple_dim * sizeof(float);
     cudaError_t err;
     if (m->h_ple_tok_pinned) {
@@ -4586,8 +6298,13 @@ static void cg_rollback_qwen4_attach(CudaGraphModel* m) {
     m->q4_ple_conv_kernel = 0u;
     m->q4_ple_conv_dilation = 0u;
     m->q4_ple_conv_slen = 0u;
-    m->q4_ple_conv_cursor = 0u;
+    memset(m->q4_ple_conv_cursor, 0, sizeof(m->q4_ple_conv_cursor));
+    memset(m->q4_ple_next_pos, 0, sizeof(m->q4_ple_next_pos));
+    memset(m->q4_ple_needs_reset, 0, sizeof(m->q4_ple_needs_reset));
     m->q4_ple_conv_cursor_shadow = 0u;
+    m->q4_ple_next_pos_shadow = 0u;
+    m->q4_ple_needs_reset_shadow = 0u;
+    m->q4_ple_shadow_slot = 0u;
     m->q4_ple_key_w4 = 0u;
     m->q4_ple_val_w4 = 0u;
     if (m->layers) {
@@ -4635,6 +6352,7 @@ static int cg_attach_qwen4(
         PRISM_MUTEX_UNLOCK(&g_cg_mutex);
         return -1;
     }
+    cg_drain_pending_async_locked(m);
     for (uint32_t l = 0u; l < m->cfg.num_layers; ++l) {
         const PrismMetalQwen4LayerDesc* qd = &q4_layers[l];
         if (!qd->attn_hc_norm || !qd->attn_hc_down || !qd->attn_hc_up || !qd->attn_hc_inject ||
@@ -4709,7 +6427,9 @@ static int cg_attach_qwen4(
         m->q4_ple_conv_kernel = ple_conv_kernel;
         m->q4_ple_conv_dilation = ple_conv_dilation ? ple_conv_dilation : 1u;
         m->q4_ple_conv_slen = slen;
-        m->q4_ple_conv_cursor = 0u;
+        memset(m->q4_ple_conv_cursor, 0, sizeof(m->q4_ple_conv_cursor));
+        memset(m->q4_ple_next_pos, 0, sizeof(m->q4_ple_next_pos));
+        memset(m->q4_ple_needs_reset, 0, sizeof(m->q4_ple_needs_reset));
         m->q4_ple_key_w4 = ple_key_w4 ? 1u : 0u;
         m->q4_ple_val_w4 = ple_val_w4 ? 1u : 0u;
         m->q4_ple_key_w = (uint8_t*)cg_upload_raw(ple_key_w, cg_weight_bytes((uint32_t)hc_h, ple_embed_dim, m->q4_ple_key_w4));
@@ -4721,7 +6441,8 @@ static int cg_attach_qwen4(
         m->q4_ple_norm_conv = (float*)cg_upload_raw(ple_norm_conv, hc_h * sizeof(float));
         m->q4_ple_conv_w = (float*)cg_upload_raw(ple_conv_w, hc_h * ple_conv_kernel * sizeof(float));
         if (slen > 0u) {
-            m->q4_ple_conv_ring = (float*)cg_alloc_zero((size_t)slen * hc_h * sizeof(float));
+            uint32_t kv_slots = cg_resolve_kv_slots(m->kv_slot_count);
+            m->q4_ple_conv_ring = (float*)cg_alloc_zero((size_t)kv_slots * (size_t)slen * hc_h * sizeof(float));
         }
         m->buf_q4_ple_embed = (float*)cg_alloc_zero((size_t)ple_embed_dim * sizeof(float));
         cudaMallocHost(&m->h_q4_ple_pinned, (size_t)ple_embed_dim * sizeof(float));
@@ -4748,6 +6469,7 @@ static int cg_attach_qwen4(
     m->q4_attached = 1;
     m->q4_batch_cap = 1u;
     cg_invalidate_graphs(m);
+    (void)cg_build_graph_segments(m);
     PRISM_MUTEX_UNLOCK(&g_cg_mutex);
     return 0;
 }
@@ -4756,6 +6478,7 @@ static int cg_write_qwen4_ple_embed_locked(CudaGraphModel* m, const float* ple_e
     if (!m || !ple_embed || !m->buf_q4_ple_embed || m->q4_ple_embed_dim == 0u) {
         return -1;
     }
+    cg_drain_pending_async_locked(m);
     size_t bytes = (size_t)m->q4_ple_embed_dim * sizeof(float);
     cudaError_t err;
     if (m->h_q4_ple_pinned) {
@@ -4809,6 +6532,7 @@ static int cg_attach_qsa_layer(uint64_t handle, const PrismQsaLayerDesc* d) {
         PRISM_MUTEX_UNLOCK(&g_cg_mutex);
         return -1;
     }
+    cg_drain_pending_async_locked(m);
     if (m->stream) (void)cudaStreamSynchronize(m->stream);
 
     uint32_t q_out = d->n_heads * d->head_dim;
@@ -4912,6 +6636,7 @@ static int cg_attach_qsa_layer(uint64_t handle, const PrismQsaLayerDesc* d) {
     if (ratio > m->qsa_max_ratio) m->qsa_max_ratio = ratio;
 
     cg_invalidate_graphs(m);
+    (void)cg_build_graph_segments(m);
     PRISM_MUTEX_UNLOCK(&g_cg_mutex);
     return 0;
 }
@@ -4920,6 +6645,7 @@ static int cg_attach_qsa_layer(uint64_t handle, const PrismQsaLayerDesc* d) {
 
 static void cg_reset_kv_slot_locked(CudaGraphModel* m, uint32_t slot_idx, int secure_zero) {
     if (!m || slot_idx >= m->kv_slot_count) return;
+    cg_drain_pending_async_locked(m);
     int reset_active_recurrent = (slot_idx == m->active_kv_slot);
     if (reset_active_recurrent) {
         m->shadow_captured = 0;
@@ -4945,24 +6671,24 @@ static void cg_reset_kv_slot_locked(CudaGraphModel* m, uint32_t slot_idx, int se
             }
             need_sync = 1;
         }
-        if (reset_active_recurrent) {
-            if (lb->gdn_conv_state) {
-                uint32_t conv_dim = 2u * m->cfg.gdn_num_k_heads * m->cfg.gdn_k_head_dim + m->cfg.gdn_num_v_heads * m->cfg.gdn_v_head_dim;
-                uint32_t sl = (m->cfg.gdn_conv_kernel > 1u) ? (m->cfg.gdn_conv_kernel - 1u) : 1u;
-                size_t cb = (size_t)conv_dim * sl * sizeof(float);
-                cudaMemsetAsync(lb->gdn_conv_state, 0, cb, m->stream);
-                if (secure_zero && lb->gdn_conv_shadow) cudaMemsetAsync(lb->gdn_conv_shadow, 0, cb, m->stream);
-                need_sync = 1;
+        if (lb->gdn_conv_state && lb->gdn_conv_slot_elems > 0u) {
+            size_t cb = lb->gdn_conv_slot_elems * sizeof(float);
+            cudaMemsetAsync(lb->gdn_conv_state + (size_t)slot_idx * lb->gdn_conv_slot_elems, 0, cb, m->stream);
+            if (secure_zero && lb->gdn_conv_shadow && (reset_active_recurrent || m->gdn_shadow_slot == slot_idx)) {
+                cudaMemsetAsync(lb->gdn_conv_shadow, 0, cb, m->stream);
             }
-            if (lb->gdn_ssm_state) {
-                size_t ssm_bytes = (size_t)m->cfg.gdn_num_v_heads * m->cfg.gdn_k_head_dim * m->cfg.gdn_v_head_dim * sizeof(float);
-                cudaMemsetAsync(lb->gdn_ssm_state, 0, ssm_bytes, m->stream);
-                if (secure_zero && lb->gdn_ssm_shadow) cudaMemsetAsync(lb->gdn_ssm_shadow, 0, ssm_bytes, m->stream);
-                need_sync = 1;
+            need_sync = 1;
+        }
+        if (lb->gdn_ssm_state && lb->gdn_ssm_slot_elems > 0u) {
+            size_t ssm_bytes = lb->gdn_ssm_slot_elems * sizeof(float);
+            cudaMemsetAsync(lb->gdn_ssm_state + (size_t)slot_idx * lb->gdn_ssm_slot_elems, 0, ssm_bytes, m->stream);
+            if (secure_zero && lb->gdn_ssm_shadow && (reset_active_recurrent || m->gdn_shadow_slot == slot_idx)) {
+                cudaMemsetAsync(lb->gdn_ssm_shadow, 0, ssm_bytes, m->stream);
             }
-            if (secure_zero) {
-                cg_volatile_zero(lb->moe_last_top_idx, sizeof(lb->moe_last_top_idx));
-            }
+            need_sync = 1;
+        }
+        if (reset_active_recurrent && secure_zero) {
+            cg_volatile_zero(lb->moe_last_top_idx, sizeof(lb->moe_last_top_idx));
         }
         if (lb->has_qsa) {
             lb->qsa_seq_len[slot_idx] = 0u;
@@ -4995,17 +6721,25 @@ static void cg_reset_kv_slot_locked(CudaGraphModel* m, uint32_t slot_idx, int se
             }
         }
     }
-    if (reset_active_recurrent) {
-        if (m->q4_ple_conv_ring && m->q4_ple_conv_slen > 0u) {
-            size_t ring_bytes = (size_t)m->q4_ple_conv_slen * m->cfg.qwen4_hc_count * m->cfg.hidden_size * sizeof(float);
-            cudaMemsetAsync(m->q4_ple_conv_ring, 0, ring_bytes, m->stream);
-            if (secure_zero && m->q4_ple_conv_ring_shadow) {
-                cudaMemsetAsync(m->q4_ple_conv_ring_shadow, 0, ring_bytes, m->stream);
-            }
-            m->q4_ple_conv_cursor = 0u;
-            m->q4_ple_conv_cursor_shadow = 0u;
-            need_sync = 1;
+    if (m->q4_ple_conv_ring && m->q4_ple_conv_slen > 0u) {
+        size_t ring_elems = (size_t)m->q4_ple_conv_slen * m->cfg.qwen4_hc_count * m->cfg.hidden_size;
+        size_t ring_bytes = ring_elems * sizeof(float);
+        float* ring_slot = m->q4_ple_conv_ring + (size_t)slot_idx * ring_elems;
+        cudaMemsetAsync(ring_slot, 0, ring_bytes, m->stream);
+        if (secure_zero && m->q4_ple_conv_ring_shadow && m->q4_ple_shadow_slot == slot_idx) {
+            cudaMemsetAsync(m->q4_ple_conv_ring_shadow, 0, ring_bytes, m->stream);
         }
+        m->q4_ple_conv_cursor[slot_idx] = 0u;
+        m->q4_ple_next_pos[slot_idx] = 0u;
+        m->q4_ple_needs_reset[slot_idx] = 1u;
+        if (m->q4_ple_shadow_slot == slot_idx) {
+            m->q4_ple_conv_cursor_shadow = 0u;
+            m->q4_ple_next_pos_shadow = 0u;
+            m->q4_ple_needs_reset_shadow = 1u;
+        }
+        need_sync = 1;
+    }
+    if (reset_active_recurrent) {
         if (secure_zero) {
             if (m->prefetch_stream) (void)cudaStreamSynchronize(m->prefetch_stream);
             cg_zero_request_scratch_device_locked(m, max_hd);
@@ -5023,6 +6757,7 @@ static void cg_reset_kv(uint64_t handle, int secure_zero) {
     CudaGraphModel* m = cg_lookup(handle);
     if (m) {
         cg_reset_kv_slot_locked(m, m->active_kv_slot, secure_zero);
+        if (secure_zero && m->paged_kv_enabled) cg_reset_paged_kv_locked(m);
     }
     PRISM_MUTEX_UNLOCK(&g_cg_mutex);
 }
@@ -5034,6 +6769,7 @@ static int32_t cg_select_kv_slot(uint64_t handle, uint32_t slot_idx) {
         PRISM_MUTEX_UNLOCK(&g_cg_mutex);
         return -1;
     }
+    cg_drain_pending_async_locked(m);
     if (m->active_kv_slot != slot_idx) {
         m->active_kv_slot = slot_idx;
         m->shadow_captured = 0;
@@ -5060,7 +6796,7 @@ static int cg_exec_forward_token_graph(
     uint32_t pos,
     int want_logits
 ) {
-    if (m->num_segments == 0u || m->has_qsa != 0u) {
+    if (m->num_segments == 0u) {
         return cg_encode_single_token(m, token_id, pos, want_logits, 1, NULL, 0u);
     }
     int split_bucket = 0;
@@ -5070,12 +6806,18 @@ static int cg_exec_forward_token_graph(
     static const uint32_t kSplitBuckets[4] = { 1u, 8u, 16u, 64u };
     uint32_t gsplits = kSplitBuckets[split_bucket];
     int gslot = split_bucket * CG_GRAPH_MODES + (want_logits ? 1 : 0);
+    uint32_t q4_slot = m->active_kv_slot;
+    uint32_t ple_reset = (pos == 0u || m->q4_ple_needs_reset[q4_slot] || pos != m->q4_ple_next_pos[q4_slot]) ? 1u : 0u;
+    if (ple_reset) {
+        m->q4_ple_conv_cursor[q4_slot] = 0u;
+    }
     m->h_step_params[0] = token_id;
     m->h_step_params[1] = pos;
-    m->h_step_params[2] = m->q4_ple_conv_cursor;
+    m->h_step_params[2] = m->q4_ple_conv_cursor[q4_slot];
     m->h_step_params[3] = (pos == 0u) ? 1u : 0u;
     m->h_step_params[4] = m->active_kv_slot;
-    if (cudaMemcpyAsync(m->d_step_params, m->h_step_params, 5u * sizeof(uint32_t), cudaMemcpyHostToDevice, m->stream) != cudaSuccess) {
+    m->h_step_params[5] = ple_reset;
+    if (cudaMemcpyAsync(m->d_step_params, m->h_step_params, 6u * sizeof(uint32_t), cudaMemcpyHostToDevice, m->stream) != cudaSuccess) {
         return -1;
     }
     uint32_t seg_idx = 0u, host_moe_step_count = 0u;
@@ -5084,23 +6826,31 @@ static int cg_exec_forward_token_graph(
         if (cg_exec_or_capture_segment(m, seg, gslot, gsplits, want_logits ? 1 : 0, 1) != 0) return -1;
         if (!seg->includes_head && seg->end_layer < m->cfg.num_layers) {
             uint32_t next_stop = (seg_idx + 1u < m->num_segments) ? m->segments[seg_idx + 1u].start_layer : m->cfg.num_layers;
+            CgDensePrefetchState dense_pf = { -1, 0, 0 };
             for (uint32_t hl = seg->end_layer; hl < next_stop; ++hl) {
                 cg_lookahead_handoff_to_layer(m, hl);
-                if (cg_encode_single_layer_dispatch(m, hl, pos, m->d_step_params, gsplits) != 0) return -1;
+                cg_dense_prefetch_before_attn(m, hl, &dense_pf);
+                if (cg_encode_single_layer_dispatch(m, hl, pos, m->d_step_params, gsplits, &dense_pf) != 0) return -1;
                 if (((++host_moe_step_count) & 7u) == 0u && m->prefetch_done_event) (void)cudaEventQuery(m->prefetch_done_event);
             }
         }
         seg_idx++;
     }
-    if (m->q4_ple_layer_idx >= 0 && m->q4_ple_conv_slen > 0u) {
-        m->q4_ple_conv_cursor = (m->q4_ple_conv_cursor + 1u) % m->q4_ple_conv_slen;
+    if (m->q4_ple_layer_idx >= 0) {
+        if (m->q4_ple_conv_slen > 0u) {
+            m->q4_ple_conv_cursor[q4_slot] = (m->q4_ple_conv_cursor[q4_slot] + 1u) % m->q4_ple_conv_slen;
+        }
+        m->q4_ple_needs_reset[q4_slot] = 0u;
+        m->q4_ple_next_pos[q4_slot] = pos + 1u;
     }
     return 0;
 }
 
 static CudaGraphModel* cg_lookup_token_locked(uint64_t handle, uint32_t token_id, uint32_t pos) {
     CudaGraphModel* m = cg_lookup(handle);
-    if (!m || pos >= m->cfg.max_seq_len || token_id >= m->cfg.vocab_size ||
+    if (!m) return NULL;
+    cg_drain_pending_async_locked(m);
+    if (pos >= m->cfg.max_seq_len || token_id >= m->cfg.vocab_size ||
         (m->cfg.qwen4_hc_count > 0u && !m->q4_attached) ||
         (m->cfg.ple_dim > 0u && (!m->ple_model_proj_w || !m->buf_ple_ctx)) ||
         (m->has_ext_tiered_moe && !m->ext_moe_fetch_fn) ||
@@ -5175,6 +6925,93 @@ extern "C" PRISM_HAL_EXPORT int prism_cuda_graph_forward_token_sampled(
     return cg_forward_token_sampled(handle, token_id, pos, params, out_token, out_nan_flag);
 }
 
+static int32_t cg_submit_token_sampled(
+    uint64_t handle,
+    uint32_t token_id,
+    uint32_t pos,
+    const PrismMetalSampleParams* params
+) {
+    if (!params) return -1;
+    if ((params->history_len > 0u && !params->history_tokens) ||
+        (params->vocab_bitmask_words > 0u && !params->vocab_bitmask) ||
+        !isfinite(params->temperature) || params->temperature < 0.0f ||
+        !isfinite(params->top_p) || !isfinite(params->min_p) ||
+        !isfinite(params->repetition_penalty) || !isfinite(params->frequency_penalty)) return -1;
+    PRISM_MUTEX_LOCK(&g_cg_mutex);
+    CudaGraphModel* m = cg_lookup_token_locked(handle, token_id, pos);
+    if (!m || !m->buf_logits || !m->dummy_bias) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+    if (!m->async_done_ev && cudaEventCreateWithFlags(&m->async_done_ev, cudaEventDisableTiming) != cudaSuccess) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+    if (!m->d_async_out) {
+        m->d_async_out = (uint32_t*)cg_alloc_zero(2u * sizeof(uint32_t));
+    }
+    if (!m->h_async_out) {
+        (void)cudaMallocHost(&m->h_async_out, 2u * sizeof(uint32_t));
+    }
+    if (!m->async_done_ev || !m->d_async_out || !m->h_async_out) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+    if (cg_exec_forward_token_graph(m, token_id, pos, 1) != 0 ||
+        cg_sample_logits_fused_launch_async(
+            m->stream, &m->async_sample_ws,
+            &m->h_async_hist_pinned, &m->h_async_hist_cap,
+            &m->h_async_mask_pinned, &m->h_async_mask_cap,
+            m->buf_logits, reinterpret_cast<const uint32_t*>(m->dummy_bias),
+            m->cfg.vocab_size, params, m->d_async_out, m->h_async_out) != 0 ||
+        cudaEventRecord(m->async_done_ev, m->stream) != cudaSuccess ||
+        cudaGetLastError() != cudaSuccess) {
+        (void)cudaStreamSynchronize(m->stream);
+        m->async_pending = 0;
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+    m->async_pending = 1;
+    PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+    return 0;
+}
+
+static int32_t cg_await_token_sampled(
+    uint64_t handle,
+    uint32_t* out_token,
+    uint8_t* out_nan_flag
+) {
+    if (!out_token) return -1;
+    PRISM_MUTEX_LOCK(&g_cg_mutex);
+    CudaGraphModel* m = cg_lookup(handle);
+    if (!m || !m->async_pending || !m->async_done_ev || !m->h_async_out) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+    cudaError_t err = cudaEventSynchronize(m->async_done_ev);
+    m->async_pending = 0;
+    if (err != cudaSuccess) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+    *out_token = m->h_async_out[0];
+    if (out_nan_flag) *out_nan_flag = (m->h_async_out[1] != 0u) ? 1u : 0u;
+    PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+    return 0;
+}
+
+static int32_t cg_cancel_pending_async(uint64_t handle) {
+    PRISM_MUTEX_LOCK(&g_cg_mutex);
+    CudaGraphModel* m = cg_lookup(handle);
+    if (!m) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+    cg_drain_pending_async_locked(m);
+    PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+    return 0;
+}
+
 static int cg_prefill_tokens_impl(
     uint64_t handle,
     const uint32_t* token_ids,
@@ -5187,10 +7024,14 @@ static int cg_prefill_tokens_impl(
     if (!token_ids || num_tokens == 0u) return -1;
     PRISM_MUTEX_LOCK(&g_cg_mutex);
     CudaGraphModel* m = cg_lookup(handle);
+    if (m) cg_drain_pending_async_locked(m);
+    int has_q4_ple = (m && m->q4_attached && m->q4_ple_layer_idx >= 0 &&
+                      m->q4_ple_key_w != NULL && m->q4_ple_val_w != NULL);
+    int use_q4_ple_batch = (ple_tok_batch != NULL && has_q4_ple && m->cfg.ple_dim == 0u);
     if (!m || start_pos > m->cfg.max_seq_len || num_tokens > m->cfg.max_seq_len - start_pos ||
         (m->cfg.qwen4_hc_count > 0u && !m->q4_attached) ||
-        (m->q4_attached && m->q4_ple_layer_idx >= 0 && m->q4_ple_key_w != NULL && m->q4_ple_val_w != NULL && num_tokens > 1u) ||
-        (ple_tok_batch != NULL && (m->cfg.ple_dim == 0u || m->q4_attached || m->cfg.qwen4_hc_count > 0u)) ||
+        (has_q4_ple && ple_tok_batch == NULL && num_tokens > 1u) ||
+        (ple_tok_batch != NULL && !use_q4_ple_batch && (m->cfg.ple_dim == 0u || m->q4_attached || m->cfg.qwen4_hc_count > 0u)) ||
         (m->has_ext_tiered_moe && !m->ext_moe_fetch_fn) ||
         !cg_ensure_kv_capacity(m, start_pos + num_tokens, 0)) {
         PRISM_MUTEX_UNLOCK(&g_cg_mutex);
@@ -5202,7 +7043,9 @@ static int cg_prefill_tokens_impl(
             return -1;
         }
     }
-    size_t total_ple = (size_t)m->cfg.num_layers * m->cfg.ple_dim;
+    size_t total_ple = use_q4_ple_batch
+        ? (size_t)m->q4_ple_embed_dim
+        : (size_t)m->cfg.num_layers * m->cfg.ple_dim;
     uint32_t idx = 0u, chunks_since_sync = 0u;
     while (idx < num_tokens) {
         uint32_t chunk = num_tokens - idx;
@@ -5269,6 +7112,7 @@ static int cg_forward_embed_mrope(
     if (!embed_f32) return -1;
     PRISM_MUTEX_LOCK(&g_cg_mutex);
     CudaGraphModel* m = cg_lookup(handle);
+    if (m) cg_drain_pending_async_locked(m);
     if (!m || pos >= m->cfg.max_seq_len ||
         (m->cfg.qwen4_hc_count > 0u && !m->q4_attached) ||
         (m->cfg.ple_dim > 0u && (!m->ple_model_proj_w || !m->buf_ple_ctx)) ||
@@ -5316,6 +7160,7 @@ static int cg_verify_tokens(
     if (!token_ids || !out_argmax || num_tokens == 0u || num_tokens > 8u) return -1;
     PRISM_MUTEX_LOCK(&g_cg_mutex);
     CudaGraphModel* m = cg_lookup(handle);
+    if (m) cg_drain_pending_async_locked(m);
     if (!m || m->cfg.ple_dim > 0u || m->q4_ple_layer_idx >= 0 ||
         (m->cfg.qwen4_hc_count > 0u && !m->q4_attached) ||
         (m->has_ext_tiered_moe && !m->ext_moe_fetch_fn)) {
@@ -5372,6 +7217,8 @@ static int cg_verify_tokens(
             } else {
                 m->buf_verify_logits_cap = num_tokens;
             }
+            cg_invalidate_batch_graphs(m);
+            cg_invalidate_varlen_graphs(m);
         }
         if (m->buf_verify_logits) {
             if (!is_q4) {
@@ -5402,8 +7249,11 @@ static int cg_verify_tokens(
             const float* src_norm = m->buf_norm + (size_t)i * h;
             if (has_sep_lm) {
                 cg_launch_gemv_spec(m, m->lm_head_spec, src_norm, m->lm_head_w, m->lm_head_s, NULL, m->buf_logits, c.vocab_size, h, 0u);
-            } else {
+            } else if (m->embed_f16) {
                 ck_gemv_f16_4w<<<(c.vocab_size + 7u) / 8u, 128, 0, m->stream>>>(src_norm, m->embed_f16, m->buf_logits, c.vocab_size, h);
+            } else {
+                PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+                return -1;
             }
         } else {
             ck_rmsnorm_wht<<<1, 256, 0, m->stream>>>(m->buf_x + (size_t)i * h, m->final_norm, m->buf_norm, h, c.rms_norm_eps, lm_wht);
@@ -5437,6 +7287,7 @@ static int32_t cg_verify_tree_tokens(
     }
     PRISM_MUTEX_LOCK(&g_cg_mutex);
     CudaGraphModel* m = cg_lookup(handle);
+    if (m) cg_drain_pending_async_locked(m);
     if (!m || m->q4_attached || m->cfg.qwen4_hc_count > 0u || m->cfg.ple_dim > 0u || m->has_gdn ||
         (m->has_ext_tiered_moe && !m->ext_moe_fetch_fn) ||
         base_pos > m->cfg.max_seq_len || num_tokens > m->cfg.max_seq_len - base_pos ||
@@ -5519,6 +7370,7 @@ static int cg_prefill_last_hidden(
     if (!token_ids || num_tokens == 0u || !out_last_hidden) return -1;
     PRISM_MUTEX_LOCK(&g_cg_mutex);
     CudaGraphModel* m = cg_lookup(handle);
+    if (m) cg_drain_pending_async_locked(m);
     if (!m || m->q4_attached || m->cfg.qwen4_hc_count > 0u || m->cfg.ple_dim > 0u ||
         (m->q4_ple_layer_idx >= 0 && num_tokens > 1u) ||
         (m->has_ext_tiered_moe && !m->ext_moe_fetch_fn) ||
@@ -5563,11 +7415,12 @@ static int cg_prefill_rerank_batch(
     uint32_t num_docs,
     float* out_last_hiddens
 ) {
-    if (!prefix_ids || prefix_len == 0u || prefix_cached_len > prefix_len || !doc_token_ids || !doc_offsets || num_docs == 0u || !out_last_hiddens) {
+    if ((prefix_len > 0u && !prefix_ids) || prefix_cached_len > prefix_len || !doc_token_ids || !doc_offsets || num_docs == 0u || !out_last_hiddens) {
         return -1;
     }
     PRISM_MUTEX_LOCK(&g_cg_mutex);
     CudaGraphModel* m = cg_lookup(handle);
+    if (m) cg_drain_pending_async_locked(m);
     if (!m || m->q4_attached || m->cfg.qwen4_hc_count > 0u || m->cfg.ple_dim > 0u || m->has_gdn ||
         (m->has_ext_tiered_moe && !m->ext_moe_fetch_fn) || doc_offsets[0] != 0u) {
         PRISM_MUTEX_UNLOCK(&g_cg_mutex);
@@ -5695,6 +7548,10 @@ static int cg_prefill_rerank_batch(
     return (err == cudaSuccess) ? 0 : -1;
 }
 
+#include "cuda_batch_decode.cuh"
+#include "cuda_paged_varlen.cuh"
+#include "cuda_varlen_runtime.cuh"
+
 static int cg_set_external_moe_provider(
     uint64_t handle,
     PrismExternalMoeFetchFn fetch_fn,
@@ -5708,10 +7565,38 @@ static int cg_set_external_moe_provider(
         PRISM_MUTEX_UNLOCK(&g_cg_mutex);
         return -1;
     }
+    cg_drain_pending_async_locked(m);
     if (m->stream) (void)cudaStreamSynchronize(m->stream);
+    if (m->copy_stream) (void)cudaStreamSynchronize(m->copy_stream);
     m->ext_moe_fetch_fn = fetch_fn;
     m->ext_moe_release_fn = release_fn;
+    m->ext_moe_prefetch_async_fn = NULL;
+    m->ext_moe_v2_flags = 0u;
     m->ext_moe_user_ctx = user_ctx;
+    PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+    return 0;
+}
+
+static int cg_set_external_moe_provider_v2(
+    uint64_t handle,
+    const PrismExternalMoeProviderV2Desc* desc
+) {
+    if (!desc || desc->struct_size < sizeof(PrismExternalMoeProviderV2Desc)) return -1;
+    if (desc->fetch_fn != NULL && desc->release_fn == NULL) return -1;
+    PRISM_MUTEX_LOCK(&g_cg_mutex);
+    CudaGraphModel* m = cg_lookup(handle);
+    if (!m) {
+        PRISM_MUTEX_UNLOCK(&g_cg_mutex);
+        return -1;
+    }
+    cg_drain_pending_async_locked(m);
+    if (m->stream) (void)cudaStreamSynchronize(m->stream);
+    if (m->copy_stream) (void)cudaStreamSynchronize(m->copy_stream);
+    m->ext_moe_fetch_fn = desc->fetch_fn;
+    m->ext_moe_release_fn = desc->release_fn;
+    m->ext_moe_prefetch_async_fn = (desc->fetch_fn != NULL) ? desc->prefetch_async_fn : NULL;
+    m->ext_moe_v2_flags = (desc->fetch_fn != NULL) ? desc->flags : 0u;
+    m->ext_moe_user_ctx = desc->user_ctx;
     PRISM_MUTEX_UNLOCK(&g_cg_mutex);
     return 0;
 }
@@ -5866,5 +7751,8 @@ cleanup:
     (void)cudaGetLastError();
     return rc;
 }
+
+#include "cuda_decode_floor.cuh"
+#include "cuda_gdn_snapshot.cuh"
 
 #endif /* PRISM_HAL_CUDA_GRAPH_RUNTIME_CUH */

@@ -6,8 +6,8 @@ use prism_protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    ConcurrencySnapshot, DeviceHealthRecord, HealthzCapabilities, ResponseFormatSchemaDto,
-    TelemetrySummaryDto,
+    ConcurrencySnapshot, DeviceHealthRecord, HealthzCapabilities, PredictionConfig,
+    ResponseFormatSchemaDto, TelemetrySummaryDto,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -134,6 +134,8 @@ pub struct ChatClientRequest {
     pub seed: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prediction: Option<PredictionConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<ClientStreamOptions>,
 }

@@ -14,6 +14,63 @@ use super::super::CausalLmModel;
 use super::super::qwen4::Qwen4PleLayer;
 use super::super::types::Gemma4PleModel;
 
+pub(super) fn advance_q4_ple_prevs(prevs: &mut [Vec<u32>], tokens: &[u32]) {
+    if tokens.is_empty() {
+        return;
+    }
+    for prev in prevs {
+        let win = prev.len();
+        if win == 0 {
+            continue;
+        }
+        if tokens.len() >= win {
+            prev.copy_from_slice(&tokens[tokens.len() - win..]);
+        } else {
+            let keep = win - tokens.len();
+            prev.copy_within(tokens.len().., 0);
+            prev[keep..].copy_from_slice(tokens);
+        }
+    }
+}
+
+pub(super) fn build_staged_chunk_ple_batch(
+    gemma4_ple: Option<&Gemma4PleModel>,
+    gemma4_row_len: usize,
+    q4_ple_layers: &[Qwen4PleLayer],
+    q4_ple_prevs: &[Vec<u32>],
+    tokens: &[u32],
+    has_gpu_ple_table: bool,
+) -> Result<Option<Vec<f32>>, InferError> {
+    if let Some(ple) = gemma4_ple
+        && !has_gpu_ple_table
+    {
+        let max_tid = ple.embed_tokens_per_layer.rows().saturating_sub(1);
+        let scale = ple.embed_scale();
+        let mut out = vec![0.0f32; tokens.len() * gemma4_row_len];
+        for (i, &tok) in tokens.iter().enumerate() {
+            let row = &mut out[i * gemma4_row_len..(i + 1) * gemma4_row_len];
+            ple.embed_tokens_per_layer
+                .read_row_into((tok as usize).min(max_tid), row)?;
+            for v in row.iter_mut() {
+                *v *= scale;
+            }
+        }
+        return Ok(Some(out));
+    }
+    if !q4_ple_layers.is_empty() {
+        let row_len: usize = q4_ple_layers.iter().map(|l| l.ple_embed_dim).sum();
+        let mut out = vec![0.0f32; tokens.len() * row_len];
+        let mut col = 0usize;
+        for (layer, prev) in q4_ple_layers.iter().zip(q4_ple_prevs.iter()) {
+            let mut staged_prev = prev.clone();
+            layer.lookup_ngram_embed_batch(tokens, &mut staged_prev, &mut out, row_len, col)?;
+            col += layer.ple_embed_dim;
+        }
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
 pub(super) struct PleUploadState<'a> {
     gemma4_ple: Option<&'a Gemma4PleModel>,
     ple_tok_buf: Option<Vec<f32>>,
@@ -61,11 +118,81 @@ impl<'a> PleUploadState<'a> {
         }
     }
 
-    pub(super) fn upload(&mut self, graph: &MetalCausalGraph, tok_id: u32) -> Result<(), InferError> {
-        if let (Some(ple), Some(buf)) = (self.gemma4_ple, self.ple_tok_buf.as_mut()) {
+    pub(super) fn has_q4_ple(&self) -> bool {
+        !self.q4_ple_layers.is_empty()
+    }
+
+    pub(super) fn q4_ple_parts_mut(&mut self) -> Option<(&'a [Qwen4PleLayer], &mut [Vec<u32>])> {
+        if self.q4_ple_layers.is_empty() {
+            None
+        } else {
+            Some((self.q4_ple_layers, &mut self.q4_ple_prevs))
+        }
+    }
+
+    pub(super) fn compute_gemma4_ple_vec(&mut self, tok_id: u32) -> Result<Option<Vec<f32>>, InferError> {
+        let (Some(ple), Some(buf)) = (self.gemma4_ple, self.ple_tok_buf.as_mut()) else {
+            return Ok(None);
+        };
+        let tid = (tok_id as usize).min(ple.embed_tokens_per_layer.rows().saturating_sub(1));
+        ple.embed_tokens_per_layer.read_row_into(tid, buf)?;
+        let scale = ple.embed_scale();
+        for v in buf.iter_mut() {
+            *v *= scale;
+        }
+        Ok(Some(buf.clone()))
+    }
+
+    /// Computes a single-token PLE row vector without mutating `q4_ple_prevs`.
+    ///
+    /// - Gemma-4 PLE (when `!has_gpu_ple_table`): `[num_layers * ple_dim]`
+    /// - Qwen4 `q4_ple`: `[sum(ple_embed_dim)]` computed from a staged copy of `q4_ple_prevs`
+    ///
+    /// Call [`Self::commit_step_ple_token`] ONLY after the GPU step completes so cancellation or
+    /// fallback paths never drift `q4_ple_prevs`.
+    pub(super) fn compute_step_ple_vec(
+        &mut self,
+        token_id: u32,
+        has_gpu_ple_table: bool,
+    ) -> Result<Option<Vec<f32>>, InferError> {
+        if self.gemma4_ple.is_some() && !has_gpu_ple_table {
+            return self.compute_gemma4_ple_vec(token_id);
+        }
+        if !self.q4_ple_layers.is_empty() {
+            let total_dim: usize = self.q4_ple_layers.iter().map(|l| l.ple_embed_dim).sum();
+            let mut out = Vec::with_capacity(total_dim);
+            for ((ple, prev), buf) in self
+                .q4_ple_layers
+                .iter()
+                .zip(self.q4_ple_prevs.iter())
+                .zip(self.q4_ple_bufs.iter_mut())
+            {
+                let mut staged_prev = prev.clone();
+                ple.lookup_ngram_embed(token_id, &mut staged_prev, buf)?;
+                out.extend_from_slice(buf);
+            }
+            return Ok(Some(out));
+        }
+        Ok(None)
+    }
+
+    /// Commits one completed decode token into `q4_ple_prevs` after a successful step.
+    pub(super) fn commit_step_ple_token(&mut self, token_id: u32) {
+        advance_q4_ple_prevs(&mut self.q4_ple_prevs, &[token_id]);
+    }
+
+    pub(super) fn upload(
+        &mut self,
+        graph: &MetalCausalGraph,
+        tok_id: u32,
+        force_host_gemma4: bool,
+    ) -> Result<(), InferError> {
+        if (force_host_gemma4 || !graph.has_gpu_ple_table())
+            && let (Some(ple), Some(buf)) = (self.gemma4_ple, self.ple_tok_buf.as_mut())
+        {
             let tid = (tok_id as usize).min(ple.embed_tokens_per_layer.rows().saturating_sub(1));
             ple.embed_tokens_per_layer.read_row_into(tid, buf)?;
-            let scale = (ple.ple_dim as f32).sqrt();
+            let scale = ple.embed_scale();
             for v in buf.iter_mut() {
                 *v *= scale;
             }
@@ -91,6 +218,7 @@ pub(super) struct PrefillPhaseConfig<'a> {
     pub(super) has_mrope: bool,
     pub(super) mrope_sec: [u32; 2],
     pub(super) gdn_checkpoints: &'a [(usize, GdnAnchorBoundary)],
+    pub(super) use_varlen: bool,
 }
 
 impl CausalLmModel {
@@ -105,12 +233,16 @@ impl CausalLmModel {
         let prompt_ids = &run.prepared.prompt_ids;
         let rem = &prompt_ids[cfg.radix_hit_tokens..];
         let has_media = run.prepared.has_media();
+        let has_q4_ple = self
+            .qwen4
+            .as_ref()
+            .is_some_and(|q| !q.ple_layers.is_empty());
         let mut prefill_ctrl = self.build_metal_prefill_controller()?;
 
         if !has_media
-            && self.qwen4.is_none()
+            && !has_q4_ple
             && self.gemma4_ple.is_some()
-            && graph.supports_prefill_tokens_ple()
+            && (graph.has_gpu_ple_table() || graph.supports_prefill_tokens_ple())
         {
             let ple = self.gemma4_ple.as_ref().ok_or_else(|| {
                 InferError::InvalidArtifact("missing gemma4_ple state".to_owned())
@@ -128,13 +260,49 @@ impl CausalLmModel {
                     emit_final_logits: !cfg.greedy_gpu,
                     logits: scratch.logits,
                     ple: Some(ple),
+                    q4_ple: None,
                     cancel: step.cancel,
                     stop_abort: step.stop_abort,
+                    use_varlen: cfg.use_varlen,
                 },
             );
         }
 
-        if has_media || self.gemma4_ple.is_some() || self.qwen4.is_some() {
+        if !has_media
+            && has_q4_ple
+            && (graph.supports_prefill_tokens_ple()
+                || (cfg.use_varlen && self.varlen_batch.is_active()))
+        {
+            let chunk_args = MetalChunkPrefillArgs {
+                graph,
+                req_id: step.req_id,
+                slot_idx: step.slot_idx,
+                priority: step.priority,
+                slot_dirtied: scratch.slot_dirtied,
+                tokens: rem,
+                start_pos: cfg.radix_hit_tokens,
+                emit_final_logits: !cfg.greedy_gpu,
+                logits: scratch.logits,
+                ple: None,
+                q4_ple: scratch.ple.q4_ple_parts_mut(),
+                cancel: step.cancel,
+                stop_abort: step.stop_abort,
+                use_varlen: cfg.use_varlen,
+            };
+            return if !cfg.gdn_checkpoints.is_empty() {
+                self.prefill_metal_with_gdn_checkpoints(
+                    &mut prefill_ctrl,
+                    chunk_args,
+                    prompt_ids,
+                    cfg.gdn_checkpoints,
+                    run.effective_salt,
+                )
+            } else {
+                self.prefill_metal_chunked(&mut prefill_ctrl, chunk_args)
+            };
+        }
+
+        if has_media || self.gemma4_ple.is_some() || has_q4_ple {
             let zero_ple_tok = self
                 .gemma4_ple
                 .as_ref()
@@ -149,8 +317,10 @@ impl CausalLmModel {
             let mut last_id = 0u32;
             let can_batch_text = !cfg.has_mrope
                 && (!cfg.has_gdn || cfg.gdn_checkpoints.is_empty())
-                && self.qwen4.is_none()
-                && (self.gemma4_ple.is_none() || graph.supports_prefill_tokens_ple());
+                && ((self.gemma4_ple.is_none() && !has_q4_ple)
+                    || graph.has_gpu_ple_table()
+                    || (cfg.use_varlen && self.varlen_batch.is_active())
+                    || graph.supports_prefill_tokens_ple());
             let mut i = 0usize;
             while i < rem.len() {
                 if step.cancel.load(Ordering::Acquire)
@@ -212,11 +382,13 @@ impl CausalLmModel {
                             emit_final_logits: is_last && !cfg.greedy_gpu,
                             logits: scratch.logits,
                             ple: self.gemma4_ple.as_ref(),
-                            cancel: step.cancel,
-                            stop_abort: step.stop_abort,
-                        },
-                    )?;
-                    i = end;
+                            q4_ple: scratch.ple.q4_ple_parts_mut(),
+                    cancel: step.cancel,
+                    stop_abort: step.stop_abort,
+                    use_varlen: cfg.use_varlen,
+                },
+            )?;
+            i = end;
                 } else {
                     let _step_permit = step.acquire(self, true)?;
                     *scratch.slot_dirtied = true;
@@ -227,7 +399,9 @@ impl CausalLmModel {
                     } else {
                         None
                     };
-                    scratch.ple.upload(graph, tok)?;
+                    let use_mrope_embed =
+                        cfg.has_mrope && run.prepared.position_3d_at(pos).is_some();
+                    scratch.ple.upload(graph, tok, use_mrope_embed)?;
                     last_id = if cfg.has_mrope
                         && let Some([ct, ch, cw]) = run.prepared.position_3d_at(pos)
                     {
@@ -272,8 +446,10 @@ impl CausalLmModel {
             emit_final_logits: !cfg.greedy_gpu,
             logits: scratch.logits,
             ple: None,
+            q4_ple: None,
             cancel: step.cancel,
             stop_abort: step.stop_abort,
+            use_varlen: cfg.use_varlen,
         };
         if !cfg.gdn_checkpoints.is_empty() {
             self.prefill_metal_with_gdn_checkpoints(
@@ -286,5 +462,36 @@ impl CausalLmModel {
         } else {
             self.prefill_metal_chunked(&mut prefill_ctrl, chunk_args)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::advance_q4_ple_prevs;
+
+    #[test]
+    fn advance_q4_ple_prevs_handles_partial_consumed_and_exact_windows() {
+        let eos = 999u32;
+        let mut prevs = vec![vec![eos, eos, eos], vec![eos], vec![]];
+        // Partial prefill consumed 2 of 5 tokens: [10, 11]
+        advance_q4_ple_prevs(&mut prevs, &[10, 11]);
+        assert_eq!(prevs[0], vec![eos, 10, 11]);
+        assert_eq!(prevs[1], vec![11]);
+        assert!(prevs[2].is_empty());
+
+        // Remaining 3 tokens consumed: [12, 13, 14]
+        advance_q4_ple_prevs(&mut prevs, &[12, 13, 14]);
+        assert_eq!(prevs[0], vec![12, 13, 14]);
+        assert_eq!(prevs[1], vec![14]);
+
+        // Single decode token commit: 15
+        advance_q4_ple_prevs(&mut prevs, &[15]);
+        assert_eq!(prevs[0], vec![13, 14, 15]);
+        assert_eq!(prevs[1], vec![15]);
+
+        // Empty slice is a no-op (cancel/rollback safety).
+        advance_q4_ple_prevs(&mut prevs, &[]);
+        assert_eq!(prevs[0], vec![13, 14, 15]);
+        assert_eq!(prevs[1], vec![15]);
     }
 }

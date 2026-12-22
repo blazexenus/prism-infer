@@ -166,43 +166,15 @@ __global__ __launch_bounds__(128, 4) void ck_gemv_nvfp4_4w(
     cg_pdl_wait();
 
     if (can_vec32) {
-        __shared__ float s_X[1024];
-        float4* sX4 = reinterpret_cast<float4*>(s_X);
         const uint4* W4 = reinterpret_cast<const uint4*>(w_row);
         uint32_t gs_shift = (safe_gpr == 1u || safe_gs == 16u) ? 0u : (uint32_t)(__ffs((int)safe_gs) - 1);
         uint32_t k_main = in_dim & ~1023u;
 
-        for (uint32_t k = 0u; k < k_main; k += 1024u) {
-            const float4* gX4 = reinterpret_cast<const float4*>(X + k);
-            sX4[threadIdx.x] = __ldg(&gX4[threadIdx.x]);
-            sX4[threadIdx.x + 128u] = __ldg(&gX4[threadIdx.x + 128u]);
-            __syncthreads();
-            if (valid_row) {
-                uint4 qv = __ldg(&W4[(k >> 5) + lane]);
-                const float4* lx4 = sX4 + (lane << 3);
-                float d0 = cg_nvfp4_u32_dot_f4(qv.x, lx4[0], lx4[1])
-                         + cg_nvfp4_u32_dot_f4(qv.y, lx4[2], lx4[3]);
-                float d1 = cg_nvfp4_u32_dot_f4(qv.z, lx4[4], lx4[5])
-                         + cg_nvfp4_u32_dot_f4(qv.w, lx4[6], lx4[7]);
-                if (safe_gs == 16u && safe_gpr > 1u) {
-                    uint32_t g0 = (k >> 4) + (lane << 1);
-                    float sc0 = scale_is_ue8m0 ? cg_ue8m0_to_f32(__ldg(&s_u8[g0])) : __half2float(__ldg(&s_f16[g0]));
-                    float sc1 = scale_is_ue8m0 ? cg_ue8m0_to_f32(__ldg(&s_u8[g0 + 1u])) : __half2float(__ldg(&s_f16[g0 + 1u]));
-                    acc = fmaf(d0, sc0, fmaf(d1, sc1, acc));
-                } else {
-                    uint32_t c = k + (lane << 5);
-                    uint32_t g = (safe_gpr == 1u) ? 0u : (c >> gs_shift);
-                    float sc = scale_is_ue8m0 ? cg_ue8m0_to_f32(__ldg(&s_u8[g])) : __half2float(__ldg(&s_f16[g]));
-                    acc = fmaf(d0 + d1, sc, acc);
-                }
-            }
-            __syncthreads();
-        }
-        if (valid_row && k_main < in_dim) {
-            uint32_t c = k_main + (lane << 5);
-            if (c < in_dim) {
-                uint4 qv = __ldg(&W4[c >> 5]);
+        if (valid_row) {
+            for (uint32_t k = 0u; k < k_main; k += 1024u) {
+                uint32_t c = k + (lane << 5);
                 const float4* X4 = reinterpret_cast<const float4*>(X + c);
+                uint4 qv = __ldg(&W4[(k >> 5) + lane]);
                 float d0 = cg_nvfp4_u32_dot_f4(qv.x, __ldg(&X4[0]), __ldg(&X4[1]))
                          + cg_nvfp4_u32_dot_f4(qv.y, __ldg(&X4[2]), __ldg(&X4[3]));
                 float d1 = cg_nvfp4_u32_dot_f4(qv.z, __ldg(&X4[4]), __ldg(&X4[5]))
@@ -216,6 +188,27 @@ __global__ __launch_bounds__(128, 4) void ck_gemv_nvfp4_4w(
                     uint32_t g = (safe_gpr == 1u) ? 0u : (c >> gs_shift);
                     float sc = scale_is_ue8m0 ? cg_ue8m0_to_f32(__ldg(&s_u8[g])) : __half2float(__ldg(&s_f16[g]));
                     acc = fmaf(d0 + d1, sc, acc);
+                }
+            }
+            if (k_main < in_dim) {
+                uint32_t c = k_main + (lane << 5);
+                if (c < in_dim) {
+                    uint4 qv = __ldg(&W4[c >> 5]);
+                    const float4* X4 = reinterpret_cast<const float4*>(X + c);
+                    float d0 = cg_nvfp4_u32_dot_f4(qv.x, __ldg(&X4[0]), __ldg(&X4[1]))
+                             + cg_nvfp4_u32_dot_f4(qv.y, __ldg(&X4[2]), __ldg(&X4[3]));
+                    float d1 = cg_nvfp4_u32_dot_f4(qv.z, __ldg(&X4[4]), __ldg(&X4[5]))
+                             + cg_nvfp4_u32_dot_f4(qv.w, __ldg(&X4[6]), __ldg(&X4[7]));
+                    if (safe_gs == 16u && safe_gpr > 1u) {
+                        uint32_t g0 = c >> 4;
+                        float sc0 = scale_is_ue8m0 ? cg_ue8m0_to_f32(__ldg(&s_u8[g0])) : __half2float(__ldg(&s_f16[g0]));
+                        float sc1 = scale_is_ue8m0 ? cg_ue8m0_to_f32(__ldg(&s_u8[g0 + 1u])) : __half2float(__ldg(&s_f16[g0 + 1u]));
+                        acc = fmaf(d0, sc0, fmaf(d1, sc1, acc));
+                    } else {
+                        uint32_t g = (safe_gpr == 1u) ? 0u : (c >> gs_shift);
+                        float sc = scale_is_ue8m0 ? cg_ue8m0_to_f32(__ldg(&s_u8[g])) : __half2float(__ldg(&s_f16[g]));
+                        acc = fmaf(d0 + d1, sc, acc);
+                    }
                 }
             }
         }

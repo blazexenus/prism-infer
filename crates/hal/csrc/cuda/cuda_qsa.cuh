@@ -477,29 +477,20 @@ __global__ void ck_qwen4_hc_inject_and_norm_batch(
 
 /* ==================== QSA Sparse Attention CUDA Kernels ==================== */
 
-__global__ void ck_qsa_k_append(
-    const float* __restrict__ k_in,
-    const float* __restrict__ k_norm_w,
-    const float* __restrict__ k_norm_b,
-    float* __restrict__ token_keys,
-    uint32_t kv_heads,
+__device__ __forceinline__ void cg_qsa_k_norm_copy_lane(
+    const float* src,
+    float* dst,
+    const float* k_norm_w,
+    const float* k_norm_b,
+    uint32_t kh,
     uint32_t head_dim,
-    uint32_t start_pos,
-    uint32_t batch_size,
-    uint32_t slot_tok_base,
     uint32_t k_norm_w_len,
     uint32_t k_norm_b_len,
     float eps,
     uint32_t do_k_norm,
-    uint32_t has_k_bias
+    uint32_t has_k_bias,
+    uint32_t lane
 ) {
-    uint32_t kh = blockIdx.x;
-    uint32_t b = blockIdx.y;
-    uint32_t lane = threadIdx.x;
-    if (kh >= kv_heads || b >= batch_size || lane >= 32u) return;
-    size_t stride = (size_t)kv_heads * head_dim;
-    const float* src = k_in + (size_t)b * stride + (size_t)kh * head_dim;
-    float* dst = token_keys + (size_t)(slot_tok_base + start_pos + b) * stride + (size_t)kh * head_dim;
     if (do_k_norm == 0u) {
         for (uint32_t d = lane; d < head_dim; d += 32u) dst[d] = src[d];
         return;
@@ -534,6 +525,68 @@ __global__ void ck_qsa_k_append(
     }
 }
 
+__global__ void ck_qsa_k_append(
+    const float* __restrict__ k_in,
+    const float* __restrict__ k_norm_w,
+    const float* __restrict__ k_norm_b,
+    float* __restrict__ token_keys,
+    uint32_t kv_heads,
+    uint32_t head_dim,
+    uint32_t start_pos,
+    uint32_t batch_size,
+    uint32_t slot_tok_base,
+    uint32_t k_norm_w_len,
+    uint32_t k_norm_b_len,
+    float eps,
+    uint32_t do_k_norm,
+    uint32_t has_k_bias
+) {
+    uint32_t kh = blockIdx.x;
+    uint32_t b = blockIdx.y;
+    uint32_t lane = threadIdx.x;
+    if (kh >= kv_heads || b >= batch_size || lane >= 32u) return;
+    size_t stride = (size_t)kv_heads * head_dim;
+    const float* src = k_in + (size_t)b * stride + (size_t)kh * head_dim;
+    float* dst = token_keys + (size_t)(slot_tok_base + start_pos + b) * stride + (size_t)kh * head_dim;
+    cg_qsa_k_norm_copy_lane(
+        src, dst, k_norm_w, k_norm_b, kh, head_dim,
+        k_norm_w_len, k_norm_b_len, eps, do_k_norm, has_k_bias, lane);
+}
+
+__global__ void ck_qsa_k_append_varlen(
+    const float* __restrict__ k_in,
+    const float* __restrict__ k_norm_w,
+    const float* __restrict__ k_norm_b,
+    float* __restrict__ token_keys,
+    const uint32_t* __restrict__ positions,
+    const uint32_t* __restrict__ tok_seq,
+    const uint32_t* __restrict__ seq_ids,
+    uint32_t kv_heads,
+    uint32_t head_dim,
+    uint32_t total_tokens,
+    uint32_t qsa_cap,
+    uint32_t k_norm_w_len,
+    uint32_t k_norm_b_len,
+    float eps,
+    uint32_t do_k_norm,
+    uint32_t has_k_bias
+) {
+    uint32_t kh = blockIdx.x;
+    uint32_t b = blockIdx.y;
+    uint32_t lane = threadIdx.x;
+    if (kh >= kv_heads || b >= total_tokens || lane >= 32u) return;
+    uint32_t pos = positions[b];
+    if (pos >= qsa_cap) return;
+    uint32_t slot = seq_ids[tok_seq[b]];
+    size_t slot_tok_base = (size_t)slot * (size_t)qsa_cap;
+    size_t stride = (size_t)kv_heads * (size_t)head_dim;
+    const float* src = k_in + (size_t)b * stride + (size_t)kh * head_dim;
+    float* dst = token_keys + (slot_tok_base + (size_t)pos) * stride + (size_t)kh * head_dim;
+    cg_qsa_k_norm_copy_lane(
+        src, dst, k_norm_w, k_norm_b, kh, head_dim,
+        k_norm_w_len, k_norm_b_len, eps, do_k_norm, has_k_bias, lane);
+}
+
 __global__ void ck_qsa_block_mean_update(
     const float* __restrict__ token_keys,
     float* __restrict__ block_keys,
@@ -562,6 +615,51 @@ __global__ void ck_qsa_block_mean_update(
         float acc = 0.0f;
         for (uint32_t t = b_start; t < b_end; ++t) {
             acc += token_keys[(size_t)(slot_tok_base + t) * stride + h_off + d];
+        }
+        blk_dst[d] = acc * inv;
+    }
+}
+
+/* Varlen pure-decode QSA block mean update (max_seq_toks == 1): Grid=(num_seqs, kv_heads, 1) */
+__global__ void ck_qsa_block_mean_update_varlen(
+    const float* __restrict__ token_keys,
+    float* __restrict__ block_keys,
+    const uint32_t* __restrict__ positions,
+    const uint32_t* __restrict__ seq_tok_off,
+    const uint32_t* __restrict__ seq_ids,
+    uint32_t num_seqs,
+    uint32_t kv_heads,
+    uint32_t head_dim,
+    uint32_t compress_ratio,
+    uint32_t qsa_cap,
+    uint32_t qsa_blk_cap
+) {
+    uint32_t s = blockIdx.x;
+    uint32_t kh = blockIdx.y;
+    uint32_t tid = threadIdx.x;
+    if (s >= num_seqs || kh >= kv_heads) return;
+    uint32_t pos = positions[seq_tok_off[s]];
+    if (pos >= qsa_cap) return;
+    uint32_t seq_len = pos + 1u;
+    uint32_t ratio = (compress_ratio > 0u) ? compress_ratio : 1u;
+    uint32_t blk = (seq_len - 1u) / ratio;
+    if (blk >= qsa_blk_cap) return;
+    uint32_t slot = seq_ids[s];
+    size_t slot_tok_base = (size_t)slot * (size_t)qsa_cap;
+    size_t slot_blk_base = (size_t)slot * (size_t)qsa_blk_cap;
+    uint32_t b_start = blk * ratio;
+    uint32_t b_end = b_start + ratio;
+    if (b_end > seq_len) b_end = seq_len;
+    if (b_end > qsa_cap) b_end = qsa_cap;
+    if (b_start >= b_end) return;
+    float inv = 1.0f / (float)(b_end - b_start);
+    size_t stride = (size_t)kv_heads * (size_t)head_dim;
+    size_t h_off = (size_t)kh * (size_t)head_dim;
+    float* blk_dst = block_keys + (slot_blk_base + (size_t)blk) * stride + h_off;
+    for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (uint32_t t = b_start; t < b_end; ++t) {
+            acc += token_keys[(slot_tok_base + (size_t)t) * stride + h_off + d];
         }
         blk_dst[d] = acc * inv;
     }
@@ -672,6 +770,209 @@ __device__ __forceinline__ float cg_qsa_score_mean_slice(
     return total;
 }
 
+__device__ __forceinline__ void cg_qsa_select_tokens_impl(
+    float* q_all,
+    float* w_all,
+    const float* q_norm,
+    const float* token_keys,
+    const float* block_keys,
+    uint32_t* active_idx_all,
+    uint32_t* active_cnt_all,
+    float* blk_scores_all,
+    uint32_t* blk_order_all,
+    uint32_t* cand_pos_all,
+    float* cand_score_all,
+    uint32_t* bits_all,
+    uint32_t b,
+    uint32_t row,
+    uint32_t eff_len,
+    uint32_t total_seq_for_blk,
+    size_t slot_tok_base,
+    size_t slot_blk_base,
+    uint32_t n_heads,
+    uint32_t kv_heads,
+    uint32_t head_dim,
+    uint32_t budget,
+    uint32_t compress_ratio,
+    uint32_t sliding_window,
+    float eps,
+    uint32_t q_norm_len,
+    uint32_t has_weights_proj,
+    uint32_t block_stride,
+    uint32_t cand_stride,
+    uint32_t bit_words,
+    uint32_t active_stride,
+    uint32_t tid,
+    uint32_t tg_size,
+    float* tg_ss,
+    uint32_t* tg_meta
+) {
+    if (eff_len == 0u) {
+        if (tid == 0u) active_cnt_all[b] = 0u;
+        return;
+    }
+    uint32_t start_t = (sliding_window > 0u && eff_len > sliding_window) ? (eff_len - sliding_window) : 0u;
+    uint32_t win_len = eff_len - start_t;
+    if (budget == 0u || win_len <= budget) {
+        if (tid == 0u) active_cnt_all[b] = 0xFFFFFFFFu;
+        return;
+    }
+
+    uint32_t q_dim = n_heads * head_dim;
+    float* q_row = q_all + (size_t)row * q_dim;
+    float* w_row = w_all + (size_t)row * n_heads;
+
+    if (q_norm_len > 0u && q_norm != NULL) {
+        uint32_t warp = tid >> 5;
+        uint32_t lane = tid & 31u;
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            float* qh = q_row + (size_t)h * head_dim;
+            const float* qw = q_norm + ((q_norm_len == head_dim) ? 0u : (h * head_dim));
+            float ss = 0.0f;
+            for (uint32_t d = tid; d < head_dim; d += tg_size) {
+                float v = qh[d];
+                ss += v * v;
+            }
+            ss = cg_warp_sum(ss);
+            if (lane == 0u) tg_ss[warp] = ss;
+            __syncthreads();
+            if (tid == 0u) {
+                float tot = 0.0f;
+                for (uint32_t k = 0u; k < (tg_size >> 5); ++k) tot += tg_ss[k];
+                tg_ss[0] = rsqrtf(tot / (float)head_dim + eps);
+            }
+            __syncthreads();
+            float inv = tg_ss[0];
+            for (uint32_t d = tid; d < head_dim; d += tg_size) qh[d] = qh[d] * inv * __ldg(&qw[d]);
+            __syncthreads();
+        }
+    }
+    if (has_weights_proj == 0u) {
+        float iw = 1.0f / (float)n_heads;
+        for (uint32_t h = tid; h < n_heads; h += tg_size) w_row[h] = iw;
+    }
+
+    uint32_t* bits = bits_all + (size_t)b * bit_words;
+    uint32_t words = (eff_len + 31u) >> 5;
+    if (words > bit_words) words = bit_words;
+    for (uint32_t w = tid; w < words; w += tg_size) bits[w] = 0u;
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint32_t sink_keep = (budget >= 64u) ? 4u : ((budget >= 8u) ? 1u : 0u);
+        uint32_t lk_div = budget / 8u;
+        uint32_t local_keep = (budget >= 16u) ? ((lk_div < 1u) ? 1u : ((lk_div > 128u) ? 128u : lk_div)) : 1u;
+        uint32_t cnt = 0u;
+        uint32_t s_end = start_t + sink_keep;
+        if (s_end > eff_len) s_end = eff_len;
+        for (uint32_t t = start_t; t < s_end; ++t) {
+            uint32_t w = t >> 5, mask = 1u << (t & 31u);
+            if (w < words && (bits[w] & mask) == 0u) { bits[w] |= mask; cnt++; }
+        }
+        uint32_t l_start = (eff_len > local_keep) ? (eff_len - local_keep) : start_t;
+        if (l_start < start_t) l_start = start_t;
+        for (uint32_t t = l_start; t < eff_len; ++t) {
+            uint32_t w = t >> 5, mask = 1u << (t & 31u);
+            if (w < words && (bits[w] & mask) == 0u) { bits[w] |= mask; cnt++; }
+        }
+        tg_meta[0] = (budget > cnt) ? (budget - cnt) : 0u;
+    }
+    __syncthreads();
+
+    uint32_t remaining = tg_meta[0];
+    size_t kv_stride = (size_t)kv_heads * head_dim;
+    const float* tok_slot = token_keys + slot_tok_base * kv_stride;
+    const float* blk_slot = block_keys + slot_blk_base * kv_stride;
+
+    if (remaining > 0u) {
+        uint32_t ratio = (compress_ratio > 0u) ? compress_ratio : 1u;
+        uint32_t first_blk = start_t / ratio;
+        uint32_t end_blk = (eff_len + ratio - 1u) / ratio;
+        uint32_t num_blocks = (end_blk > first_blk) ? (end_blk - first_blk) : 0u;
+        float* b_scores = blk_scores_all + (size_t)b * block_stride;
+        uint32_t* b_order = blk_order_all + (size_t)b * block_stride;
+        for (uint32_t lb_idx = tid; lb_idx < num_blocks; lb_idx += tg_size) {
+            uint32_t blk = first_blk + lb_idx;
+            uint32_t raw_bs = blk * ratio;
+            uint32_t bs = (raw_bs < start_t) ? start_t : raw_bs;
+            uint32_t be = raw_bs + ratio;
+            if (be > eff_len) be = eff_len;
+            uint32_t full_be = raw_bs + ratio;
+            if (full_be > total_seq_for_blk) full_be = total_seq_for_blk;
+            float sc = (bs == raw_bs && be == full_be)
+                ? cg_qsa_score_key(q_row, w_row, blk_slot + (size_t)blk * kv_stride, n_heads, kv_heads, head_dim)
+                : cg_qsa_score_mean_slice(q_row, w_row, tok_slot, bs, be, n_heads, kv_heads, head_dim);
+            b_scores[lb_idx] = sc;
+            b_order[lb_idx] = blk;
+        }
+        uint32_t p2_blk = cg_qsa_next_pow2(num_blocks);
+        if (p2_blk > block_stride) p2_blk = block_stride;
+        cg_qsa_bitonic_sort_desc(b_scores, b_order, num_blocks, p2_blk, tid, tg_size);
+
+        uint32_t* c_pos = cand_pos_all + (size_t)b * cand_stride;
+        float* c_score = cand_score_all + (size_t)b * cand_stride;
+        if (tid == 0u) {
+            uint32_t c_cnt = 0u;
+            for (uint32_t r = 0u; r < num_blocks; ++r) {
+                uint32_t blk = b_order[r];
+                uint32_t bs = blk * ratio;
+                if (bs < start_t) bs = start_t;
+                uint32_t be = blk * ratio + ratio;
+                if (be > eff_len) be = eff_len;
+                for (uint32_t pos = bs; pos < be; ++pos) {
+                    uint32_t pw = pos >> 5;
+                    if (pw < words && (bits[pw] & (1u << (pos & 31u))) == 0u) {
+                        if (c_cnt < cand_stride) c_pos[c_cnt++] = pos;
+                    }
+                }
+                if (c_cnt >= remaining || c_cnt >= cand_stride) break;
+            }
+            tg_meta[1] = c_cnt;
+        }
+        __syncthreads();
+
+        uint32_t cand_cnt = tg_meta[1];
+        if (cand_cnt > 0u) {
+            for (uint32_t c = tid; c < cand_cnt; c += tg_size) {
+                uint32_t pos = c_pos[c];
+                c_score[c] = cg_qsa_score_key(q_row, w_row, tok_slot + (size_t)pos * kv_stride, n_heads, kv_heads, head_dim);
+            }
+            uint32_t p2_cand = cg_qsa_next_pow2(cand_cnt);
+            if (p2_cand > cand_stride) p2_cand = cand_stride;
+            cg_qsa_bitonic_sort_desc(c_score, c_pos, cand_cnt, p2_cand, tid, tg_size);
+            if (tid == 0u) {
+                uint32_t take = (remaining < cand_cnt) ? remaining : cand_cnt;
+                for (uint32_t c = 0u; c < take; ++c) {
+                    uint32_t pos = c_pos[c];
+                    uint32_t pw = pos >> 5;
+                    if (pw < words) bits[pw] |= (1u << (pos & 31u));
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0u) {
+        uint32_t* out_idx = active_idx_all + (size_t)b * active_stride;
+        uint32_t out_cnt = 0u;
+        for (uint32_t w = (start_t >> 5); w < words; ++w) {
+            uint32_t mask = bits[w];
+            while (mask != 0u) {
+                uint32_t bit = (uint32_t)(__ffs((int)mask) - 1);
+                mask &= (mask - 1u);
+                uint32_t pos = (w << 5) + bit;
+                if (pos >= start_t && pos < eff_len && out_cnt < active_stride) {
+                    out_idx[out_cnt++] = pos;
+                }
+            }
+        }
+        if (out_cnt == 0u && eff_len > start_t && active_stride > 0u) {
+            out_idx[out_cnt++] = eff_len - 1u;
+        }
+        active_cnt_all[b] = out_cnt;
+    }
+}
+
 __global__ void ck_qsa_select_tokens(
     float* __restrict__ q_all,
     float* __restrict__ w_all,
@@ -712,292 +1013,166 @@ __global__ void ck_qsa_select_tokens(
     uint32_t row = sub_off + b;
     uint32_t eff_len = start_pos + row + 1u;
     if (eff_len > total_qsa_seq) eff_len = total_qsa_seq;
-    if (eff_len == 0u) {
-        if (tid == 0u) active_cnt_all[b] = 0u;
-        return;
-    }
-    uint32_t start_t = (sliding_window > 0u && eff_len > sliding_window) ? (eff_len - sliding_window) : 0u;
-    uint32_t win_len = eff_len - start_t;
-    if (budget == 0u || win_len <= budget) {
-        if (tid == 0u) active_cnt_all[b] = 0xFFFFFFFFu;
-        return;
-    }
-
-    uint32_t q_dim = n_heads * head_dim;
-    float* q_row = q_all + (size_t)row * q_dim;
-    float* w_row = w_all + (size_t)row * n_heads;
     __shared__ float tg_ss[8];
     __shared__ uint32_t tg_meta[2];
-
-    if (q_norm_len > 0u && q_norm != NULL) {
-        uint32_t warp = tid >> 5;
-        uint32_t lane = tid & 31u;
-        for (uint32_t h = 0u; h < n_heads; ++h) {
-            float* qh = q_row + (size_t)h * head_dim;
-            const float* qw = q_norm + ((q_norm_len == head_dim) ? 0u : (h * head_dim));
-            float ss = 0.0f;
-            for (uint32_t d = tid; d < head_dim; d += tg_size) {
-                float v = qh[d];
-                ss += v * v;
-            }
-            ss = cg_warp_sum(ss);
-            if (lane == 0u) tg_ss[warp] = ss;
-            __syncthreads();
-            if (tid == 0u) {
-                float tot = 0.0f;
-                for (uint32_t k = 0u; k < (tg_size >> 5); ++k) tot += tg_ss[k];
-                tg_ss[0] = rsqrtf(tot / (float)head_dim + eps);
-            }
-            __syncthreads();
-            float inv = tg_ss[0];
-            for (uint32_t d = tid; d < head_dim; d += tg_size) qh[d] = qh[d] * inv * __ldg(&qw[d]);
-            __syncthreads();
-        }
-    }
-    if (has_weights_proj == 0u) {
-        float iw = 1.0f / (float)n_heads;
-        for (uint32_t h = tid; h < n_heads; h += tg_size) w_row[h] = iw;
-    }
-
-    uint32_t* bits = bits_all + (size_t)b * bit_words;
-    uint32_t words = (eff_len + 31u) >> 5;
-    for (uint32_t w = tid; w < words; w += tg_size) bits[w] = 0u;
-    __syncthreads();
-
-    if (tid == 0u) {
-        uint32_t sink_keep = (budget >= 64u) ? 4u : ((budget >= 8u) ? 1u : 0u);
-        uint32_t local_keep = (budget >= 16u) ? min(max(budget / 8u, 1u), 128u) : 1u;
-        uint32_t cnt = 0u;
-        uint32_t s_end = start_t + sink_keep;
-        if (s_end > eff_len) s_end = eff_len;
-        for (uint32_t t = start_t; t < s_end; ++t) {
-            uint32_t w = t >> 5, mask = 1u << (t & 31u);
-            if ((bits[w] & mask) == 0u) { bits[w] |= mask; cnt++; }
-        }
-        uint32_t l_start = (eff_len > local_keep) ? (eff_len - local_keep) : start_t;
-        if (l_start < start_t) l_start = start_t;
-        for (uint32_t t = l_start; t < eff_len; ++t) {
-            uint32_t w = t >> 5, mask = 1u << (t & 31u);
-            if ((bits[w] & mask) == 0u) { bits[w] |= mask; cnt++; }
-        }
-        tg_meta[0] = (budget > cnt) ? (budget - cnt) : 0u;
-    }
-    __syncthreads();
-
-    uint32_t remaining = tg_meta[0];
-    size_t kv_stride = (size_t)kv_heads * head_dim;
-    const float* tok_slot = token_keys + (size_t)slot_tok_base * kv_stride;
-    const float* blk_slot = block_keys + (size_t)slot_blk_base * kv_stride;
-
-    if (remaining > 0u) {
-        uint32_t ratio = (compress_ratio > 0u) ? compress_ratio : 1u;
-        uint32_t first_blk = start_t / ratio;
-        uint32_t end_blk = (eff_len + ratio - 1u) / ratio;
-        uint32_t num_blocks = (end_blk > first_blk) ? (end_blk - first_blk) : 0u;
-        float* b_scores = blk_scores_all + (size_t)b * block_stride;
-        uint32_t* b_order = blk_order_all + (size_t)b * block_stride;
-        for (uint32_t lb_idx = tid; lb_idx < num_blocks; lb_idx += tg_size) {
-            uint32_t blk = first_blk + lb_idx;
-            uint32_t raw_bs = blk * ratio;
-            uint32_t bs = (raw_bs < start_t) ? start_t : raw_bs;
-            uint32_t be = raw_bs + ratio;
-            if (be > eff_len) be = eff_len;
-            uint32_t full_be = raw_bs + ratio;
-            if (full_be > total_qsa_seq) full_be = total_qsa_seq;
-            float sc = (bs == raw_bs && be == full_be)
-                ? cg_qsa_score_key(q_row, w_row, blk_slot + (size_t)blk * kv_stride, n_heads, kv_heads, head_dim)
-                : cg_qsa_score_mean_slice(q_row, w_row, tok_slot, bs, be, n_heads, kv_heads, head_dim);
-            b_scores[lb_idx] = sc;
-            b_order[lb_idx] = blk;
-        }
-        uint32_t p2_blk = cg_qsa_next_pow2(num_blocks);
-        if (p2_blk > block_stride) p2_blk = block_stride;
-        cg_qsa_bitonic_sort_desc(b_scores, b_order, num_blocks, p2_blk, tid, tg_size);
-
-        uint32_t* c_pos = cand_pos_all + (size_t)b * cand_stride;
-        float* c_score = cand_score_all + (size_t)b * cand_stride;
-        if (tid == 0u) {
-            uint32_t c_cnt = 0u;
-            for (uint32_t r = 0u; r < num_blocks; ++r) {
-                uint32_t blk = b_order[r];
-                uint32_t bs = blk * ratio;
-                if (bs < start_t) bs = start_t;
-                uint32_t be = blk * ratio + ratio;
-                if (be > eff_len) be = eff_len;
-                for (uint32_t pos = bs; pos < be; ++pos) {
-                    if ((bits[pos >> 5] & (1u << (pos & 31u))) == 0u) {
-                        if (c_cnt < cand_stride) c_pos[c_cnt++] = pos;
-                    }
-                }
-                if (c_cnt >= remaining || c_cnt >= cand_stride) break;
-            }
-            tg_meta[1] = c_cnt;
-        }
-        __syncthreads();
-
-        uint32_t cand_cnt = tg_meta[1];
-        if (cand_cnt > 0u) {
-            for (uint32_t c = tid; c < cand_cnt; c += tg_size) {
-                uint32_t pos = c_pos[c];
-                c_score[c] = cg_qsa_score_key(q_row, w_row, tok_slot + (size_t)pos * kv_stride, n_heads, kv_heads, head_dim);
-            }
-            uint32_t p2_cand = cg_qsa_next_pow2(cand_cnt);
-            if (p2_cand > cand_stride) p2_cand = cand_stride;
-            cg_qsa_bitonic_sort_desc(c_score, c_pos, cand_cnt, p2_cand, tid, tg_size);
-            if (tid == 0u) {
-                uint32_t take = (remaining < cand_cnt) ? remaining : cand_cnt;
-                for (uint32_t c = 0u; c < take; ++c) {
-                    uint32_t pos = c_pos[c];
-                    bits[pos >> 5] |= (1u << (pos & 31u));
-                }
-            }
-            __syncthreads();
-        }
-    }
-
-    if (tid == 0u) {
-        uint32_t* out_idx = active_idx_all + (size_t)b * active_stride;
-        uint32_t out_cnt = 0u;
-        for (uint32_t w = (start_t >> 5); w < words; ++w) {
-            uint32_t mask = bits[w];
-            while (mask != 0u) {
-                uint32_t bit = (uint32_t)(__ffs((int)mask) - 1);
-                mask &= (mask - 1u);
-                uint32_t pos = (w << 5) + bit;
-                if (pos >= start_t && pos < eff_len && out_cnt < active_stride) {
-                    out_idx[out_cnt++] = pos;
-                }
-            }
-        }
-        if (out_cnt == 0u && eff_len > start_t && active_stride > 0u) {
-            out_idx[out_cnt++] = eff_len - 1u;
-        }
-        active_cnt_all[b] = out_cnt;
-    }
+    cg_qsa_select_tokens_impl(
+        q_all, w_all, q_norm, token_keys, block_keys,
+        active_idx_all, active_cnt_all, blk_scores_all, blk_order_all,
+        cand_pos_all, cand_score_all, bits_all,
+        b, row, eff_len, total_qsa_seq,
+        (size_t)slot_tok_base, (size_t)slot_blk_base,
+        n_heads, kv_heads, head_dim, budget, compress_ratio, sliding_window,
+        eps, q_norm_len, has_weights_proj,
+        block_stride, cand_stride, bit_words, active_stride,
+        tid, tg_size, tg_ss, tg_meta);
 }
 
-__global__ void ck_qsa_sparse_attn(
-    const float* __restrict__ Q,
-    const int8_t* __restrict__ K_cache,
-    const int8_t* __restrict__ V_cache,
-    float* __restrict__ Out,
-    const uint32_t* __restrict__ active_idx_all,
-    const uint32_t* __restrict__ active_cnt_all,
-    const __half* __restrict__ K_scale,
-    const __half* __restrict__ V_scale,
-    const float* __restrict__ attn_sinks,
-    uint32_t q_heads,
+__global__ void ck_qsa_select_tokens_varlen(
+    float* __restrict__ q_all,
+    float* __restrict__ w_all,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ token_keys,
+    const float* __restrict__ block_keys,
+    uint32_t* __restrict__ active_idx_all,
+    uint32_t* __restrict__ active_cnt_all,
+    float* __restrict__ blk_scores_all,
+    uint32_t* __restrict__ blk_order_all,
+    uint32_t* __restrict__ cand_pos_all,
+    float* __restrict__ cand_score_all,
+    uint32_t* __restrict__ bits_all,
+    const uint32_t* __restrict__ positions,
+    const uint32_t* __restrict__ tok_seq,
+    const uint32_t* __restrict__ seq_ids,
+    uint32_t n_heads,
     uint32_t kv_heads,
     uint32_t head_dim,
-    uint32_t start_pos,
+    uint32_t budget,
+    uint32_t compress_ratio,
     uint32_t sub_off,
-    uint32_t total_qsa_seq,
+    uint32_t sub_batch,
     uint32_t sliding_window,
-    float scale,
-    float softcap,
-    uint32_t q_stride,
-    uint32_t kv_cap,
-    uint32_t kv_dtype,
-    uint32_t kv_slot_base,
-    uint32_t has_sinks,
+    float eps,
+    uint32_t q_norm_len,
+    uint32_t has_weights_proj,
+    uint32_t qsa_cap,
+    uint32_t qsa_blk_cap,
+    uint32_t block_stride,
+    uint32_t cand_stride,
+    uint32_t bit_words,
     uint32_t active_stride
 ) {
-    uint32_t head = blockIdx.x;
-    uint32_t b = blockIdx.y;
-    uint32_t warp = threadIdx.x >> 5;
-    uint32_t lane = threadIdx.x & 31u;
-    if (head >= q_heads || head_dim > 512u) return;
-
+    uint32_t b = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t tg_size = blockDim.x;
+    if (b >= sub_batch) return;
     uint32_t row = sub_off + b;
-    uint32_t eff_len = start_pos + row + 1u;
-    if (eff_len > total_qsa_seq) eff_len = total_qsa_seq;
-    uint32_t start_t = (sliding_window > 0u && eff_len > sliding_window) ? (eff_len - sliding_window) : 0u;
-    uint32_t cnt = active_cnt_all[b];
-    bool is_dense = (cnt == 0xFFFFFFFFu);
-    uint32_t iter_end = is_dense ? eff_len : cnt;
-    uint32_t iter_beg = is_dense ? start_t : 0u;
-    const uint32_t* row_idx = active_idx_all + (size_t)b * active_stride;
+    uint32_t q_pos = positions[row];
+    uint32_t eff_len = (q_pos < qsa_cap) ? (q_pos + 1u) : qsa_cap;
+    uint32_t slot = seq_ids[tok_seq[row]];
+    __shared__ float tg_ss[8];
+    __shared__ uint32_t tg_meta[2];
+    cg_qsa_select_tokens_impl(
+        q_all, w_all, q_norm, token_keys, block_keys,
+        active_idx_all, active_cnt_all, blk_scores_all, blk_order_all,
+        cand_pos_all, cand_score_all, bits_all,
+        b, row, eff_len, eff_len,
+        (size_t)slot * (size_t)qsa_cap, (size_t)slot * (size_t)qsa_blk_cap,
+        n_heads, kv_heads, head_dim, budget, compress_ratio, sliding_window,
+        eps, q_norm_len, has_weights_proj,
+        block_stride, cand_stride, bit_words, active_stride,
+        tid, tg_size, tg_ss, tg_meta);
+}
 
-    uint32_t heads_per_kv = (kv_heads > 0u && q_heads >= kv_heads) ? (q_heads / kv_heads) : 1u;
-    uint32_t kv_h = head / heads_per_kv;
-    size_t q_dim = (size_t)q_heads * head_dim;
-    size_t q_row = (q_stride > 0u) ? (size_t)q_stride : q_dim;
-    size_t kv_dim = (size_t)kv_heads * head_dim;
-    size_t k_off = (size_t)kv_h * head_dim;
-    const float* q_vec = Q + (size_t)row * q_row + (size_t)head * head_dim;
-    float* out_vec = Out + (size_t)row * q_dim + (size_t)head * head_dim;
-
-    float acc[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-    float q_reg[16];
-    uint32_t elems_per_lane = (head_dim + 31u) >> 5;
-    for (uint32_t e = 0u; e < elems_per_lane; ++e) {
-        uint32_t d = lane + e * 32u;
-        q_reg[e] = (d < head_dim) ? __ldg(&q_vec[d]) : 0.0f;
-    }
-
-    bool is_ring = (sliding_window > 0u && kv_cap > 0u);
-    float m_max = -INFINITY;
-    float l_sum = 0.0f;
-    for (uint32_t it = iter_beg + warp; it < iter_end; it += 4u) {
-        uint32_t t = is_dense ? it : row_idx[it];
-        uint32_t local_slot = is_ring ? (t % kv_cap) : t;
-        size_t gslot = (size_t)kv_slot_base + local_slot;
-        size_t elem_off = gslot * kv_dim + k_off;
-        size_t sc_i = gslot * kv_heads + kv_h;
-        float dot_val = 0.0f;
-        float k_sc = 1.0f;
-        if (kv_dtype == PRISM_KV_DTYPE_FP16) {
-            const __half* k_vec = reinterpret_cast<const __half*>(K_cache) + elem_off;
-            for (uint32_t e = 0u; e < elems_per_lane; ++e) {
-                uint32_t d = lane + e * 32u;
-                if (d < head_dim) dot_val = fmaf(q_reg[e], __half2float(__ldg(&k_vec[d])), dot_val);
-            }
-        } else if (kv_dtype == PRISM_KV_DTYPE_FP8) {
-            const uint8_t* k_vec = reinterpret_cast<const uint8_t*>(K_cache) + elem_off;
-            for (uint32_t e = 0u; e < elems_per_lane; ++e) {
-                uint32_t d = lane + e * 32u;
-                if (d < head_dim) dot_val = fmaf(q_reg[e], cg_fp8_e4m3_to_f32(__ldg(&k_vec[d])), dot_val);
-            }
-        } else {
-            const int8_t* k_vec = K_cache + elem_off;
-            for (uint32_t e = 0u; e < elems_per_lane; ++e) {
-                uint32_t d = lane + e * 32u;
-                if (d < head_dim) dot_val = fmaf(q_reg[e], (float)__ldg(&k_vec[d]), dot_val);
-            }
-            k_sc = __half2float(__ldg(&K_scale[sc_i]));
+__device__ __forceinline__ void cg_qsa_sparse_attn_step_kv(
+    const int8_t* K_cache,
+    const int8_t* V_cache,
+    const __half* K_scale,
+    const __half* V_scale,
+    size_t gslot,
+    size_t kv_dim,
+    size_t k_off,
+    uint32_t kv_heads,
+    uint32_t kv_h,
+    uint32_t head_dim,
+    uint32_t elems_per_lane,
+    uint32_t kv_dtype,
+    float scale,
+    float softcap,
+    const float* q_reg,
+    float* acc,
+    float& m_max,
+    float& l_sum,
+    uint32_t lane
+) {
+    size_t elem_off = gslot * kv_dim + k_off;
+    size_t sc_i = gslot * kv_heads + kv_h;
+    float dot_val = 0.0f;
+    float k_sc = 1.0f;
+    if (kv_dtype == PRISM_KV_DTYPE_FP16) {
+        const __half* k_vec = reinterpret_cast<const __half*>(K_cache) + elem_off;
+        for (uint32_t e = 0u; e < elems_per_lane; ++e) {
+            uint32_t d = lane + e * 32u;
+            if (d < head_dim) dot_val = fmaf(q_reg[e], __half2float(__ldg(&k_vec[d])), dot_val);
         }
-        float score = cg_warp_all_sum(dot_val) * k_sc * scale;
-        if (softcap > 0.0f) score = softcap * cg_safe_tanh(score / softcap);
-        float m_new = fmaxf(m_max, score);
-        float alpha = (l_sum > 0.0f) ? __expf(m_max - m_new) : 0.0f;
-        float beta = __expf(score - m_new);
-        l_sum = l_sum * alpha + beta;
-        if (kv_dtype == PRISM_KV_DTYPE_FP16) {
-            const __half* v_vec = reinterpret_cast<const __half*>(V_cache) + elem_off;
-            for (uint32_t e = 0u; e < elems_per_lane; ++e) {
-                uint32_t d = lane + e * 32u;
-                if (d < head_dim) acc[e] = fmaf(beta, __half2float(__ldg(&v_vec[d])), acc[e] * alpha);
-            }
-        } else if (kv_dtype == PRISM_KV_DTYPE_FP8) {
-            const uint8_t* v_vec = reinterpret_cast<const uint8_t*>(V_cache) + elem_off;
-            for (uint32_t e = 0u; e < elems_per_lane; ++e) {
-                uint32_t d = lane + e * 32u;
-                if (d < head_dim) acc[e] = fmaf(beta, cg_fp8_e4m3_to_f32(__ldg(&v_vec[d])), acc[e] * alpha);
-            }
-        } else {
-            float bv = beta * __half2float(__ldg(&V_scale[sc_i]));
-            const int8_t* v_vec = V_cache + elem_off;
-            for (uint32_t e = 0u; e < elems_per_lane; ++e) {
-                uint32_t d = lane + e * 32u;
-                if (d < head_dim) acc[e] = fmaf(bv, (float)__ldg(&v_vec[d]), acc[e] * alpha);
-            }
+    } else if (kv_dtype == PRISM_KV_DTYPE_FP8) {
+        const uint8_t* k_vec = reinterpret_cast<const uint8_t*>(K_cache) + elem_off;
+        for (uint32_t e = 0u; e < elems_per_lane; ++e) {
+            uint32_t d = lane + e * 32u;
+            if (d < head_dim) dot_val = fmaf(q_reg[e], cg_fp8_e4m3_to_f32(__ldg(&k_vec[d])), dot_val);
         }
-        m_max = m_new;
+    } else {
+        const int8_t* k_vec = K_cache + elem_off;
+        for (uint32_t e = 0u; e < elems_per_lane; ++e) {
+            uint32_t d = lane + e * 32u;
+            if (d < head_dim) dot_val = fmaf(q_reg[e], (float)__ldg(&k_vec[d]), dot_val);
+        }
+        k_sc = __half2float(__ldg(&K_scale[sc_i]));
     }
+    float score = cg_warp_all_sum(dot_val) * k_sc * scale;
+    if (softcap > 0.0f) score = softcap * cg_safe_tanh(score / softcap);
+    float m_new = fmaxf(m_max, score);
+    float alpha = (l_sum > 0.0f) ? __expf(m_max - m_new) : 0.0f;
+    float beta = __expf(score - m_new);
+    l_sum = l_sum * alpha + beta;
+    if (kv_dtype == PRISM_KV_DTYPE_FP16) {
+        const __half* v_vec = reinterpret_cast<const __half*>(V_cache) + elem_off;
+        for (uint32_t e = 0u; e < elems_per_lane; ++e) {
+            uint32_t d = lane + e * 32u;
+            if (d < head_dim) acc[e] = fmaf(beta, __half2float(__ldg(&v_vec[d])), acc[e] * alpha);
+        }
+    } else if (kv_dtype == PRISM_KV_DTYPE_FP8) {
+        const uint8_t* v_vec = reinterpret_cast<const uint8_t*>(V_cache) + elem_off;
+        for (uint32_t e = 0u; e < elems_per_lane; ++e) {
+            uint32_t d = lane + e * 32u;
+            if (d < head_dim) acc[e] = fmaf(beta, cg_fp8_e4m3_to_f32(__ldg(&v_vec[d])), acc[e] * alpha);
+        }
+    } else {
+        float bv = beta * __half2float(__ldg(&V_scale[sc_i]));
+        const int8_t* v_vec = V_cache + elem_off;
+        for (uint32_t e = 0u; e < elems_per_lane; ++e) {
+            uint32_t d = lane + e * 32u;
+            if (d < head_dim) acc[e] = fmaf(bv, (float)__ldg(&v_vec[d]), acc[e] * alpha);
+        }
+    }
+    m_max = m_new;
+}
 
-    __shared__ float tg_m[4];
-    __shared__ float tg_l[4];
-    __shared__ float tg_o[4 * 512];
+__device__ __forceinline__ void cg_qsa_sparse_attn_reduce_tg(
+    float* tg_m,
+    float* tg_l,
+    float* tg_o,
+    float* out_vec,
+    const float* attn_sinks,
+    uint32_t head,
+    uint32_t has_sinks,
+    uint32_t head_dim,
+    uint32_t elems_per_lane,
+    uint32_t warp,
+    uint32_t lane,
+    float m_max,
+    float l_sum,
+    const float* acc
+) {
     if (lane == 0u) {
         tg_m[warp] = (l_sum > 0.0f) ? m_max : -1e38f;
         tg_l[warp] = l_sum;
@@ -1048,6 +1223,187 @@ __global__ void ck_qsa_sparse_attn(
             }
         }
     }
+}
+
+__global__ void ck_qsa_sparse_attn(
+    const float* __restrict__ Q,
+    const int8_t* __restrict__ K_cache,
+    const int8_t* __restrict__ V_cache,
+    float* __restrict__ Out,
+    const uint32_t* __restrict__ active_idx_all,
+    const uint32_t* __restrict__ active_cnt_all,
+    const __half* __restrict__ K_scale,
+    const __half* __restrict__ V_scale,
+    const float* __restrict__ attn_sinks,
+    uint32_t q_heads,
+    uint32_t kv_heads,
+    uint32_t head_dim,
+    uint32_t start_pos,
+    uint32_t sub_off,
+    uint32_t total_qsa_seq,
+    uint32_t sliding_window,
+    float scale,
+    float softcap,
+    uint32_t q_stride,
+    uint32_t kv_cap,
+    uint32_t kv_dtype,
+    uint32_t kv_slot_base,
+    uint32_t has_sinks,
+    uint32_t active_stride
+) {
+    uint32_t head = blockIdx.x;
+    uint32_t b = blockIdx.y;
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    if (head >= q_heads || head_dim == 0u || head_dim > 512u) return;
+
+    uint32_t row = sub_off + b;
+    uint32_t eff_len = start_pos + row + 1u;
+    if (eff_len > total_qsa_seq) eff_len = total_qsa_seq;
+    uint32_t start_t = (sliding_window > 0u && eff_len > sliding_window) ? (eff_len - sliding_window) : 0u;
+    uint32_t cnt = active_cnt_all[b];
+    bool is_dense = (cnt == 0xFFFFFFFFu);
+    uint32_t iter_end = is_dense ? eff_len : cnt;
+    uint32_t iter_beg = is_dense ? start_t : 0u;
+    const uint32_t* row_idx = active_idx_all + (size_t)b * active_stride;
+
+    uint32_t heads_per_kv = (kv_heads > 0u && q_heads >= kv_heads) ? (q_heads / kv_heads) : 1u;
+    uint32_t kv_h = head / heads_per_kv;
+    size_t q_dim = (size_t)q_heads * head_dim;
+    size_t q_row = (q_stride > 0u) ? (size_t)q_stride : q_dim;
+    size_t kv_dim = (size_t)kv_heads * head_dim;
+    size_t k_off = (size_t)kv_h * head_dim;
+    const float* q_vec = Q + (size_t)row * q_row + (size_t)head * head_dim;
+    float* out_vec = Out + (size_t)row * q_dim + (size_t)head * head_dim;
+
+    float acc[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+    float q_reg[16];
+    uint32_t elems_per_lane = (head_dim + 31u) >> 5;
+    for (uint32_t e = 0u; e < elems_per_lane; ++e) {
+        uint32_t d = lane + e * 32u;
+        q_reg[e] = (d < head_dim) ? __ldg(&q_vec[d]) : 0.0f;
+    }
+
+    bool is_ring = (sliding_window > 0u && kv_cap > 0u);
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+    for (uint32_t it = iter_beg + warp; it < iter_end; it += 4u) {
+        uint32_t t = is_dense ? it : row_idx[it];
+        uint32_t local_slot = is_ring ? (t % kv_cap) : t;
+        size_t gslot = (size_t)kv_slot_base + local_slot;
+        cg_qsa_sparse_attn_step_kv(
+            K_cache, V_cache, K_scale, V_scale, gslot, kv_dim, k_off,
+            kv_heads, kv_h, head_dim, elems_per_lane, kv_dtype,
+            scale, softcap, q_reg, acc, m_max, l_sum, lane);
+    }
+
+    __shared__ float tg_m[4];
+    __shared__ float tg_l[4];
+    __shared__ float tg_o[4 * 512];
+    cg_qsa_sparse_attn_reduce_tg(
+        tg_m, tg_l, tg_o, out_vec, attn_sinks, head, has_sinks,
+        head_dim, elems_per_lane, warp, lane, m_max, l_sum, acc);
+}
+
+__global__ void ck_qsa_sparse_attn_varlen(
+    const float* __restrict__ Q,
+    const int8_t* __restrict__ K_cache,
+    const int8_t* __restrict__ V_cache,
+    float* __restrict__ Out,
+    const uint32_t* __restrict__ active_idx_all,
+    const uint32_t* __restrict__ active_cnt_all,
+    const __half* __restrict__ K_scale,
+    const __half* __restrict__ V_scale,
+    const float* __restrict__ attn_sinks,
+    const uint32_t* __restrict__ positions,
+    const uint32_t* __restrict__ tok_seq,
+    const uint32_t* __restrict__ seq_ids,
+    const uint32_t* __restrict__ seq_blk_off,
+    const uint32_t* __restrict__ seq_num_blks,
+    const uint32_t* __restrict__ block_tables,
+    uint32_t q_heads,
+    uint32_t kv_heads,
+    uint32_t head_dim,
+    uint32_t sub_off,
+    uint32_t sliding_window,
+    float scale,
+    float softcap,
+    uint32_t q_stride,
+    uint32_t kv_cap,
+    uint32_t kv_dtype,
+    uint32_t has_sinks,
+    uint32_t active_stride,
+    uint32_t paged_kv,
+    uint32_t num_physical_blocks
+) {
+    uint32_t head = blockIdx.x;
+    uint32_t b = blockIdx.y;
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    if (head >= q_heads || head_dim == 0u || head_dim > 512u) return;
+
+    uint32_t row = sub_off + b;
+    uint32_t q_pos = positions[row];
+    uint32_t eff_len = q_pos + 1u;
+    uint32_t start_t = (sliding_window > 0u && eff_len > sliding_window) ? (eff_len - sliding_window) : 0u;
+    uint32_t cnt = active_cnt_all[b];
+    bool is_dense = (cnt == 0xFFFFFFFFu);
+    uint32_t iter_end = is_dense ? eff_len : cnt;
+    uint32_t iter_beg = is_dense ? start_t : 0u;
+    const uint32_t* row_idx = active_idx_all + (size_t)b * active_stride;
+
+    uint32_t seq_idx = tok_seq[row];
+    uint32_t slot = seq_ids[seq_idx];
+    uint32_t blk_off = paged_kv ? seq_blk_off[seq_idx] : 0u;
+    uint32_t n_blks = paged_kv ? seq_num_blks[seq_idx] : 0u;
+    size_t kv_slot_base = (size_t)slot * (size_t)kv_cap;
+
+    uint32_t heads_per_kv = (kv_heads > 0u && q_heads >= kv_heads) ? (q_heads / kv_heads) : 1u;
+    uint32_t kv_h = head / heads_per_kv;
+    size_t q_dim = (size_t)q_heads * head_dim;
+    size_t q_row = (q_stride > 0u) ? (size_t)q_stride : q_dim;
+    size_t kv_dim = (size_t)kv_heads * head_dim;
+    size_t k_off = (size_t)kv_h * head_dim;
+    const float* q_vec = Q + (size_t)row * q_row + (size_t)head * head_dim;
+    float* out_vec = Out + (size_t)row * q_dim + (size_t)head * head_dim;
+
+    float acc[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+    float q_reg[16];
+    uint32_t elems_per_lane = (head_dim + 31u) >> 5;
+    for (uint32_t e = 0u; e < elems_per_lane; ++e) {
+        uint32_t d = lane + e * 32u;
+        q_reg[e] = (d < head_dim) ? __ldg(&q_vec[d]) : 0.0f;
+    }
+
+    bool is_ring = (sliding_window > 0u && kv_cap > 0u);
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+    for (uint32_t it = iter_beg + warp; it < iter_end; it += 4u) {
+        uint32_t t = is_dense ? it : row_idx[it];
+        size_t gslot = 0u;
+        if (paged_kv != 0u) {
+            uint32_t lb_idx = t >> 4;
+            if (lb_idx >= n_blks) continue;
+            uint32_t phys_blk = __ldg(&block_tables[blk_off + lb_idx]);
+            if (phys_blk == 0u || phys_blk >= num_physical_blocks) continue;
+            gslot = (size_t)phys_blk * PRISM_KV_BLOCK_SIZE + (size_t)(t & 15u);
+        } else {
+            if (kv_cap == 0u || (!is_ring && t >= kv_cap)) continue;
+            uint32_t local_slot = is_ring ? (t % kv_cap) : t;
+            gslot = kv_slot_base + (size_t)local_slot;
+        }
+        cg_qsa_sparse_attn_step_kv(
+            K_cache, V_cache, K_scale, V_scale, gslot, kv_dim, k_off,
+            kv_heads, kv_h, head_dim, elems_per_lane, kv_dtype,
+            scale, softcap, q_reg, acc, m_max, l_sum, lane);
+    }
+
+    __shared__ float tg_m[4];
+    __shared__ float tg_l[4];
+    __shared__ float tg_o[4 * 512];
+    cg_qsa_sparse_attn_reduce_tg(
+        tg_m, tg_l, tg_o, out_vec, attn_sinks, head, has_sinks,
+        head_dim, elems_per_lane, warp, lane, m_max, l_sum, acc);
 }
 
 #endif /* PRISM_HAL_CUDA_QSA_CUH */

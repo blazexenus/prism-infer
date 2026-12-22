@@ -46,11 +46,12 @@ extern "C" {
 #define PRISM_ATTN_FLAG_MOE_NO_NORM_TOPK (1u << 5)
 #define PRISM_ATTN_FLAG_GDN_TILED_KH (1u << 6)
 #define PRISM_ATTN_FLAG_GPT_OSS_SWIGLU (1u << 7)
+#define PRISM_ATTN_FLAG_GGML_EMBED_TABLE (1u << 8)
 
 #define PRISM_KV_DTYPE_INT8 0u
 #define PRISM_KV_DTYPE_FP16 1u
 #define PRISM_KV_DTYPE_FP8  2u
-#define PRISM_MAX_KV_SLOTS  8u
+#define PRISM_MAX_KV_SLOTS  16u
 #define PRISM_MAX_TREE_VERIFY_TOKENS 16u
 
 typedef uint64_t PrismMetalGraphHandle;
@@ -82,7 +83,8 @@ typedef struct PrismMetalModelConfig {
     float embed_scale; /* <= 0 means 1.0 */
     /* bit 0: v_norm, bit 1: attn_scale_one, bit 2: proportional_rope, bit 3: gdn_output_gate_sigmoid,
      * bit 4 (16): interleaved_rope (GGUF normal RoPE), bit 5 (32): moe_no_norm_topk,
-     * bit 6 (64): gdn_tiled_kh, bit 7 (128): gpt_oss_swiglu */
+     * bit 6 (64): gdn_tiled_kh, bit 7 (128): gpt_oss_swiglu,
+     * bit 8 (256): ggml_embed_table (allows embed_tokens == NULL in create; attach via attach_embed_ggml) */
     uint32_t attn_flags;
     /* MoE (Gemma-4 Parallel MoE or Qwen4 FusedSparseMoe; 0 = disabled) */
     uint32_t moe_num_experts;
@@ -222,6 +224,25 @@ typedef int (*PrismExternalMoeFetchFn)(
 );
 typedef void (*PrismExternalMoeReleaseFn)(void* user_ctx);
 
+#define PRISM_EXT_MOE_V2_FLAG_ASYNC_PREFETCH (1u << 0)
+
+typedef int (*PrismExternalMoePrefetchAsyncFn)(
+    void* user_ctx,
+    uint32_t layer_idx,
+    const uint32_t* expert_ids,
+    uint32_t num_experts,
+    uint32_t is_speculative /* 0 = same-layer exact miss, 1 = next-layer lookahead */
+);
+
+typedef struct PrismExternalMoeProviderV2Desc {
+    uint32_t struct_size; /* sizeof(PrismExternalMoeProviderV2Desc) */
+    uint32_t flags;
+    PrismExternalMoeFetchFn fetch_fn;
+    PrismExternalMoeReleaseFn release_fn;
+    PrismExternalMoePrefetchAsyncFn prefetch_async_fn; /* nullable */
+    void* user_ctx;
+} PrismExternalMoeProviderV2Desc;
+
 typedef struct PrismMetalQwen4LayerDesc {
     const float* attn_hc_norm;       /* [hc * H] */
     const float* attn_hc_down;       /* [lowrank * hc * H] */
@@ -358,6 +379,63 @@ typedef struct PrismMetalSampleParams {
     uint32_t vocab_bitmask_words;
 } PrismMetalSampleParams;
 
+/* Phase 2 (ABI 210 optional extension): Paged KV, Varlen Batch, and Weight Repack flags. */
+#define PRISM_KV_BLOCK_SIZE 16u
+#define PRISM_MAX_PAGED_SEQS 64u
+#define PRISM_MAX_VARLEN_TOKENS 512u
+#define PRISM_PHASE2_FLAG_WEIGHT_REPACK_AUTO 0u
+#define PRISM_PHASE2_FLAG_WEIGHT_REPACK_OFF  (1u << 0)
+
+typedef struct PrismPhase2Config {
+    uint32_t struct_size;              /* sizeof(PrismPhase2Config) */
+    uint32_t flags;                    /* PRISM_PHASE2_FLAG_WEIGHT_REPACK_* */
+    uint32_t paged_kv_block_size;      /* 0 = unchanged, else block size (e.g. PRISM_KV_BLOCK_SIZE) */
+    uint32_t paged_kv_num_blocks;      /* 0 = unchanged, else physical block pool count */
+    uint32_t max_varlen_tokens;        /* 0 = default PRISM_MAX_VARLEN_TOKENS */
+    uint32_t max_paged_seqs;           /* 0 = default PRISM_MAX_PAGED_SEQS */
+    float repack_vram_budget_ratio;    /* 0.0 = default heuristic, else (0.0, 1.0] */
+    uint32_t reserved;                 /* must be 0 */
+} PrismPhase2Config;
+
+typedef struct PrismPhase2Status {
+    uint32_t struct_size;              /* sizeof(PrismPhase2Status) */
+    uint32_t active_flags;             /* effective PRISM_PHASE2_FLAG_* */
+    uint32_t paged_kv_enabled;         /* 0/1 */
+    uint32_t paged_kv_block_size;      /* active block size (0 if disabled) */
+    uint32_t paged_kv_num_blocks;      /* allocated physical blocks */
+    uint32_t weight_repack_active;     /* 0/1 */
+    uint32_t repacked_layer_count;     /* number of layers repacked */
+    uint32_t varlen_batch_supported;   /* 0/1 */
+    uint64_t repacked_bytes;           /* GPU bytes used by repacked weights */
+} PrismPhase2Status;
+
+typedef struct PrismVarlenSeqDesc {
+    uint32_t struct_size;              /* sizeof(PrismVarlenSeqDesc) */
+    uint32_t seq_id;                   /* logical sequence / slot id [0..PRISM_MAX_PAGED_SEQS) */
+    uint32_t token_offset;             /* start index in PrismVarlenBatchDesc::token_ids */
+    uint32_t token_count;              /* tokens for this sequence (> 0) */
+    uint32_t start_pos;                /* KV cache start position (prior cached tokens) */
+    uint32_t block_table_offset;       /* start index in PrismVarlenBatchDesc::block_tables */
+    uint32_t num_blocks;               /* physical block count for this sequence */
+    uint32_t reserved;                 /* must be 0 */
+} PrismVarlenSeqDesc;
+
+typedef struct PrismVarlenBatchDesc {
+    uint32_t struct_size;                        /* sizeof(PrismVarlenBatchDesc) */
+    uint32_t num_seqs;                           /* 1..=PRISM_MAX_PAGED_SEQS */
+    uint32_t total_tokens;                       /* 1..=PRISM_MAX_VARLEN_TOKENS */
+    uint32_t total_blocks;                       /* length of block_tables */
+    uint32_t num_outputs;                        /* count of non-zero entries in output_mask */
+    uint32_t reserved;                           /* must be 0 */
+    const PrismVarlenSeqDesc* seqs;              /* [num_seqs] */
+    const uint32_t* block_tables;                /* [total_blocks] */
+    const uint32_t* token_ids;                   /* [total_tokens] */
+    const uint32_t* positions;                   /* [total_tokens] */
+    const uint8_t* output_mask;                  /* [total_tokens], 1 = emit output */
+    const float* ple_tok_batch_opt;              /* nullable [total_tokens, num_layers * ple_dim] */
+    const PrismMetalSampleParams* sample_params_opt; /* nullable [num_outputs] */
+} PrismVarlenBatchDesc;
+
 #ifdef __APPLE__
 uint64_t prism_metal_graph_create(
     const PrismMetalModelConfig* cfg,
@@ -454,6 +532,16 @@ int prism_metal_graph_set_external_moe_provider(
     PrismExternalMoeFetchFn fetch_fn,
     PrismExternalMoeReleaseFn release_fn,
     void* user_ctx
+);
+
+/* ABI 210 backward-compatible V2 external MoE provider with optional async prefetch hook. */
+int prism_metal_graph_set_external_moe_provider_v2(
+    uint64_t model_handle,
+    const PrismExternalMoeProviderV2Desc* desc
+);
+int prism_cuda_graph_set_external_moe_provider_v2(
+    uint64_t model_handle,
+    const PrismExternalMoeProviderV2Desc* desc
 );
 
 /* Caps the active hot LRU slot count (clamped to [top_k, allocated_slots]) and resets cache state. */
@@ -643,6 +731,67 @@ int32_t prism_metal_graph_gdn_restore(
 int32_t prism_metal_graph_attach_qsa_layer(
     PrismMetalGraphHandle handle,
     const PrismQsaLayerDesc* desc
+);
+
+/* Wave Opt-2 (ABI 210 optional extension): Multi-slot batched decode (B = 1..=PRISM_MAX_KV_SLOTS)
+ * in a single GPU pass, reading weights once across all active sequences.
+ * Returns 0 on success, -2 if model/features are unsupported for batched decode (caller falls back to B=1). */
+int32_t prism_metal_graph_forward_batch_tokens(
+    PrismMetalGraphHandle handle,
+    const uint32_t* token_ids,
+    const uint32_t* positions,
+    const uint32_t* kv_slots,
+    uint32_t num_tokens,
+    const float* ple_tok_batch_opt,
+    const PrismMetalSampleParams* sample_params_opt,
+    float* out_logits_opt,
+    uint32_t* out_tokens
+);
+
+/* Phase 1 (ABI 210 optional extension): Attaches a GPU-resident side lookup table
+ * (`[num_rows, num_layers * ple_dim]` in raw GGML / F16 / BF16 / F32 bytes) with `embed_scale`,
+ * eliminating per-token CPU dequantization & PCIe H2D copies across B=1, async, prefill, and B>1 batch decode.
+ * Returns 0 on success, -2 if unsupported or VRAM headroom is insufficient (caller keeps host fallback). */
+int32_t prism_metal_graph_attach_ple_table(
+    PrismMetalGraphHandle handle,
+    const uint8_t* table_bytes,
+    size_t table_byte_len,
+    uint32_t num_rows,
+    uint32_t ggml_type,
+    float embed_scale
+);
+
+/* Wave 2C (ABI 210 optional extension): Attaches a GPU-resident raw GGML embedding table
+ * (`[vocab_size, hidden_size]` in F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K), or reuses the
+ * already-uploaded VRAM `lm_head_w` GGML buffer when `reuse_lm_head != 0` (zero extra VRAM).
+ * Returns 0 on success, -2 if unsupported, -1 on invalid arguments or allocation failure. */
+int32_t prism_metal_graph_attach_embed_ggml(
+    PrismMetalGraphHandle handle,
+    const uint8_t* raw_table,
+    size_t raw_bytes,
+    uint32_t ggml_type,
+    uint32_t reuse_lm_head
+);
+
+/* Phase 2 (ABI 210 optional extension): Paged KV, Varlen Batch, and Weight Repack configuration.
+ * Returns 0 on success, -2 if unsupported on this device/model (caller keeps fallback), -1 on error. */
+int32_t prism_metal_graph_configure_phase2(
+    PrismMetalGraphHandle handle,
+    const PrismPhase2Config* cfg,
+    PrismPhase2Status* out_status_opt
+);
+
+int32_t prism_metal_graph_enable_paged_kv(
+    PrismMetalGraphHandle handle,
+    uint32_t block_size,
+    uint32_t num_physical_blocks
+);
+
+int32_t prism_metal_graph_forward_varlen_batch(
+    PrismMetalGraphHandle handle,
+    const PrismVarlenBatchDesc* desc,
+    float* out_logits_opt,
+    uint32_t* out_tokens
 );
 #endif
 

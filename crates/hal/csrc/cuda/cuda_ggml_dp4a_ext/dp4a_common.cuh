@@ -63,9 +63,8 @@ __device__ __forceinline__ uint32_t cg_warp_pick_unaligned_u32(
     uint32_t wi = byte_off >> 2;
     uint32_t sh = (byte_off & 3u) * 8u;
     uint32_t wa = cg_warp_pick_u32(w0, w1, wi);
-    if (sh == 0u) return wa;
-    uint32_t wb = cg_warp_pick_u32(w0, w1, wi + 1u);
-    return (wa >> sh) | (wb << (32u - sh));
+    uint32_t wb = cg_warp_pick_u32(w0, w1, (sh == 0u) ? wi : (wi + 1u));
+    return (sh == 0u) ? wa : ((wa >> sh) | (wb << (32u - sh)));
 }
 
 /* Expand 4 high bits (b3..b0) into bit 4 of each byte (0x10101010) with zero cross-lane carry */

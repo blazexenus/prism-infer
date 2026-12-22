@@ -166,7 +166,7 @@ fn handle_conn(
 
     if path == "/admin/v1/studio/runtime" && method == "GET" {
         let cfg_exists = config_path.is_file();
-        let body = format!(r#"{{"engine_version":"0.1.0-alpha2","format_version":3,"config_present":{cfg_exists}}}"#);
+        let body = format!(r#"{{"engine_version":"0.1.0","format_version":3,"config_present":{cfg_exists}}}"#);
         write_json(&mut stream, "200 OK", &body);
         return;
     }

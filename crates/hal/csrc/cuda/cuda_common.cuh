@@ -361,11 +361,10 @@ __device__ __forceinline__ void cg_pdl_wait(void) {
 
 __device__ __forceinline__ void cg_pdl_launch_dependents(void) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    __syncthreads();
-    __threadfence();
-    if (threadIdx.x == 0u) {
-        asm volatile("griddepcontrol.launch_dependents;");
-    }
+    /* CUDA PDL semantics: griddepcontrol.wait in the dependent kernel blocks until the
+     * primary grid completes and flushes global memory writes, so no per-CTA __threadfence()
+     * or __syncthreads() barrier is needed here. Matches cudaTriggerProgrammaticLaunchCompletion(). */
+    asm volatile("griddepcontrol.launch_dependents;");
 #endif
 }
 

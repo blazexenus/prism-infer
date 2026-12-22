@@ -853,6 +853,10 @@ export interface components {
             healthy_device_count: number;
             local_backends?: components["schemas"]["BackendAvailabilityDto"][];
             nvidia_driver_cuda?: string | null;
+            /** Format: int64 */
+            process_open_fds?: number | null;
+            /** Format: int64 */
+            process_rss_bytes?: number | null;
             quarantined_device_count: number;
             shm_supervisor: components["schemas"]["ShmSupervisorSnapshot"];
             status: components["schemas"]["SupervisorOverallStatus"];
@@ -974,6 +978,12 @@ export interface components {
             moe_pinned_gb?: number | null;
             /** Format: int32 */
             nvme_expert_staging_slots?: number;
+            /**
+             * Format: int64
+             * @description Optional hard host pinned-RAM budget override in MiB for MoE expert staging
+             *     (also read from `PRISM_PINNED_RAM_BUDGET_MB`).
+             */
+            pinned_ram_budget_mb?: number | null;
             prism_cache_dir?: string;
             /** Format: int64 */
             prism_max_disk_gb?: number;
@@ -982,6 +992,12 @@ export interface components {
             /** Format: int64 */
             radix_l3_max_gb?: number;
             radix_l3_nvme_dir?: string;
+            /**
+             * Format: int64
+             * @description Optional hard VRAM budget override in MiB (also read from `PRISM_VRAM_BUDGET_MB`).
+             *     Caps safe VRAM budget for deterministic offload testing or multi-tenant isolation.
+             */
+            vram_budget_mb?: number | null;
             /** Format: double */
             vram_utilization_cap?: number;
             worker_isolation?: components["schemas"]["WorkerIsolation"];

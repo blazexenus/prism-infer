@@ -18,7 +18,7 @@ use super::super::grammar::GrammarController;
 use super::super::multimodal::PreparedMultimodalPrompt;
 use super::super::sampling::DeviceSamplingPlan;
 use super::super::spec_offload::{SpecGenerationOutput, SpecOffloadConfig};
-use super::super::types::{GenerateChatRequest, SamplingExtensions, TokenLogprob};
+use super::super::types::{GenerateChatRequest, LayerAttention, SamplingExtensions, TokenLogprob};
 
 pub(super) struct MetalGraphRunCtx<'a> {
     pub(super) progress: Option<&'a crate::scheduler::DecodeProgress>,
@@ -122,6 +122,11 @@ impl CausalLmModel {
             .max_tokens
             .min(graph.max_seq_len().saturating_sub(prompt_ids.len()));
         let has_gdn = self.gdn_layer_count > 0;
+        let has_qsa = self
+            .layers
+            .iter()
+            .any(|l| matches!(&l.attn, LayerAttention::FullAttn(a) if a.qsa_indexer.is_some()));
+        let has_shadow_state = has_gdn || has_qsa;
         let allow_reuse = ctx.reusable && !envelope.no_disk_cache;
         let mut slot_lease = self.step_coordinator.acquire_slot_lease(SlotLeaseArgs {
             model_id: &self.model_id,
@@ -164,7 +169,7 @@ impl CausalLmModel {
             // Sample `leased_slot_mask()` strictly AFTER acquiring `_prep_permit` so concurrent
             // slot leases cannot be cleared using a stale mask snapshot, and keep slot prep
             // inside `run_res` so any pre-decode error runs `release_metal_on_error`.
-            let slot_prep = {
+            let slot_prep = if step.slot_idx < graph.kv_slot_count() as usize {
                 let _prep_permit = step.acquire(self, true)?;
                 let leased_mask = self.step_coordinator.leased_slot_mask();
                 let mut guard = self.metal_kv_prefix.lock().map_err(|_| {
@@ -191,8 +196,45 @@ impl CausalLmModel {
                         return Err(err);
                     }
                 }
+            } else {
+                super::async_decode::slot_router::MetalSlotPrepareOutcome {
+                    radix_hit_tokens: 0,
+                    disk_write_bytes: 0,
+                }
             };
-            let radix_hit_tokens = slot_prep.radix_hit_tokens;
+            let has_q4_ple = self
+                .qwen4
+                .as_ref()
+                .is_some_and(|q| !q.ple_layers.is_empty());
+            let spec_verify_req = ctx.spec_cfg.enabled
+                && greedy_gpu
+                && self.min_sliding_window().is_none()
+                && !has_mrope
+                && self.gemma4_ple.is_none()
+                && self.arch.num_kv_shared_layers == 0
+                && !has_q4_ple
+                && ctx.spec_cfg.max_draft_tokens > 0
+                && graph.supports_verify_tokens();
+            let use_varlen_decode_base = self.varlen_batch.is_active()
+                && !has_mrope
+                && !spec_verify_req;
+            let use_varlen_req = use_varlen_decode_base
+                && !ctx.prepared.has_media()
+                && !self.has_qsa_layers;
+            let mut _varlen_participant = use_varlen_req
+                .then(|| self.varlen_batch.enter_participant());
+            let paged_varlen_req = self.phase2_status.paged_kv_enabled && use_varlen_req;
+            let radix_hit_tokens = if paged_varlen_req {
+                if has_gdn || self.has_qsa_layers {
+                    slot_lease
+                        .paged_prefix_hit_tokens
+                        .min(slot_prep.radix_hit_tokens)
+                } else {
+                    slot_lease.paged_prefix_hit_tokens
+                }
+            } else {
+                slot_prep.radix_hit_tokens
+            };
             let disk_write_bytes = slot_prep.disk_write_bytes;
             if let Err(err) = self
                 .step_coordinator
@@ -228,15 +270,30 @@ impl CausalLmModel {
                     has_mrope,
                     mrope_sec,
                     gdn_checkpoints: &gdn_checkpoints,
+                    use_varlen: use_varlen_req,
                 },
                 &mut scratch,
             )?;
             let _ = self
                 .step_coordinator
                 .sync_prefilled_tokens(step.req_id, prompt_ids.len());
+            if allow_reuse {
+                let _ = self.step_coordinator.register_cow_prefix_blocks(
+                    step.req_id,
+                    prompt_ids,
+                    envelope.no_disk_cache,
+                );
+            }
             crate::scheduler::telemetry::global_telemetry()
                 .record_prefill_tokens(prompt_ids.len().saturating_sub(radix_hit_tokens) as u64);
             self.poll_step_boundary_yield_at(0);
+            if _varlen_participant.is_none()
+                && use_varlen_decode_base
+                && self.has_qsa_layers
+                && max_gen > 0
+            {
+                _varlen_participant = Some(self.varlen_batch.enter_participant());
+            }
 
             self.run_metal_decode_loop(
                 MetalDecodeCtx {
@@ -250,6 +307,7 @@ impl CausalLmModel {
                     wants_logprobs,
                     allow_reuse,
                     has_gdn,
+                    has_shadow_state,
                     has_mrope,
                     mrope_sec,
                     max_gen,
@@ -293,16 +351,18 @@ impl CausalLmModel {
         capture_gdn_anchor: bool,
     ) {
         let no_disk_cache = run.req.envelope.no_disk_cache;
+        let is_hw_slot = step.slot_idx < run.graph.kv_slot_count() as usize;
         if !allow_reuse {
-            if let Ok(mut guard) = self.metal_kv_prefix.lock() {
+            if is_hw_slot && let Ok(mut guard) = self.metal_kv_prefix.lock() {
                 guard.clear_slot(step.slot_idx);
                 self.sync_metal_prefix_snapshot(&guard);
             }
             let mut deferred_reset = false;
             if no_disk_cache {
                 self.purge_metal_wave4_salt(run.effective_salt);
-                deferred_reset = slot_lease.slot_dirtied;
-                if slot_lease.slot_dirtied
+                deferred_reset = is_hw_slot && slot_lease.slot_dirtied;
+                if is_hw_slot
+                    && slot_lease.slot_dirtied
                     && let Ok(Some(_urgent_permit)) = step.try_urgent_cleanup(self)
                 {
                     deferred_reset = run.graph.reset_kv_slot(step.slot_idx as u32, true).is_err();
@@ -328,12 +388,15 @@ impl CausalLmModel {
             );
         }
         // Keep full-turn resident in-RAM prefix (`prompt_ids + generated_ids`) for same-salt follow-up turns.
-        if let Ok(mut guard) = self.metal_kv_prefix.lock() {
-            guard.touch(step.slot_idx, run.effective_salt.to_owned(), kv_tokens);
+        if is_hw_slot && let Ok(mut guard) = self.metal_kv_prefix.lock() {
+            guard.touch(step.slot_idx, run.effective_salt.to_owned(), kv_tokens.clone());
             self.sync_metal_prefix_snapshot(&guard);
         }
-        self.step_coordinator
-            .release_slot_lease(slot_lease, false, false);
+        self.step_coordinator.release_slot_lease_retained(
+            slot_lease,
+            run.effective_salt.to_owned(),
+            kv_tokens,
+        );
     }
 
     fn release_metal_on_error(
@@ -346,7 +409,8 @@ impl CausalLmModel {
         if is_cancelled {
             self.step_coordinator.record_cancelled();
         }
-        if let Ok(mut guard) = self.metal_kv_prefix.lock() {
+        let is_hw_slot = step.slot_idx < run.graph.kv_slot_count() as usize;
+        if is_hw_slot && let Ok(mut guard) = self.metal_kv_prefix.lock() {
             guard.clear_slot(step.slot_idx);
             self.sync_metal_prefix_snapshot(&guard);
         }
@@ -354,8 +418,8 @@ impl CausalLmModel {
         if no_disk_cache {
             self.purge_metal_wave4_salt(run.effective_salt);
         }
-        let mut deferred_reset = slot_lease.slot_dirtied;
-        if slot_lease.slot_dirtied {
+        let mut deferred_reset = is_hw_slot && slot_lease.slot_dirtied;
+        if is_hw_slot && slot_lease.slot_dirtied {
             if no_disk_cache {
                 if let Ok(Some(_cleanup_permit)) = step.try_urgent_cleanup(self) {
                     let _ = run.graph.cancel_pending_async();

@@ -1678,7 +1678,7 @@ fn benchmark(
         .unwrap_or(0);
     if warm_cached == 0 {
         return Err(format!(
-            "Expected alpha2 default prefix cache reuse on repeat request: first={} second={}",
+            "Expected default prefix cache reuse on repeat request: first={} second={}",
             warm_first["usage"], warm_second["usage"]
         ));
     }

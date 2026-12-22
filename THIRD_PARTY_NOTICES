@@ -49,11 +49,15 @@ GPL or AGPL dependencies.
 ================================================================================
 
 `prism-infer` source code and default CPU, Apple Silicon Metal, and Vulkan
-builds have zero dependency on NVIDIA proprietary libraries.
+(`libprism_hal_vulkan.so` on Linux, `prism_hal_vulkan.dll` on Windows,
+`libprism_hal_vulkan.dylib` on macOS) builds have zero dependency on NVIDIA
+proprietary libraries.
 
-When optional prebuilt CUDA HAL plugins (`libprism_hal_cuda.so` on Linux or
-`prism_hal_cuda.dll` on Windows) are compiled with `nvcc --cudart static` and
-distributed in binary packages or `runtime-cuda` container images, the plugin
-binary links the NVIDIA CUDA Runtime (`cudart_static`). Redistribution of that
-statically linked runtime component is governed by the NVIDIA CUDA Toolkit End
-User License Agreement (EULA), Attachment A ("Redistributable Components").
+When optional prebuilt CUDA HAL plugins (`libprism_hal_cuda13.so`,
+`libprism_hal_cuda12.so`, or legacy `libprism_hal_cuda.so` on Linux;
+`prism_hal_cuda13.dll`, `prism_hal_cuda12.dll`, or legacy `prism_hal_cuda.dll`
+on Windows) are compiled with `nvcc --cudart static` and distributed in binary
+packages or `runtime-cuda` container images, the plugin binary links the NVIDIA
+CUDA Runtime (`cudart_static`). Redistribution of that statically linked runtime
+component is governed by the NVIDIA CUDA Toolkit End User License Agreement
+(EULA), Attachment A ("Redistributable Components").

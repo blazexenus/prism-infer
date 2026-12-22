@@ -25,6 +25,8 @@ use crate::error::InferError;
 
 pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 pub const WINDOWS_OS_HEADROOM_BYTES: u64 = 8 * BYTES_PER_GIB;
+pub const LOW_RAM_CONSERVATIVE_THRESHOLD_BYTES: u64 = 20 * BYTES_PER_GIB;
+pub const LOW_RAM_OS_HEADROOM_BYTES: u64 = 4 * BYTES_PER_GIB;
 pub const HUGE_PAGE_2MB_BYTES: usize = 2 * 1024 * 1024;
 pub const STANDARD_PAGE_4KB_BYTES: usize = 4096;
 pub const DECODE_SINGLE_WINNER_MAX_BATCH: usize = 4;
@@ -35,6 +37,20 @@ pub const DEFAULT_PRESSURE_WARNING_RATIO: f64 = 0.70;
 pub const DEFAULT_PRESSURE_CRITICAL_RATIO: f64 = 0.35;
 pub const DEFAULT_PRESSURE_COOLDOWN_MS: u64 = 5_000;
 pub const DEFAULT_PRESSURE_RECOVERY_STEP: f64 = 0.20;
+
+/// Returns `true` when running inside WSL2 with Windows WDDM GPU paravirtualization (`/dev/dxg`).
+#[must_use]
+pub fn is_wsl2_runtime() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static IS_WSL2: OnceLock<bool> = OnceLock::new();
+        *IS_WSL2.get_or_init(|| std::path::Path::new("/dev/dxg").exists())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
 
 /// Snapshot of physical host system memory used for pinned RAM ceiling calculation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +65,7 @@ impl HostMemorySnapshot {
     #[must_use]
     pub fn probe() -> Self {
         static CPU_PROBE: OnceLock<Option<HalDevice>> = OnceLock::new();
+        let is_windows_or_wsl2 = cfg!(target_os = "windows") || is_wsl2_runtime();
         let cpu_dev = CPU_PROBE.get_or_init(|| HalDevice::initialize(AccelBackend::Cpu, None).ok());
         if let Some(dev) = cpu_dev.as_ref()
             && let Ok(health) = dev.query_device_health()
@@ -58,7 +75,7 @@ impl HostMemorySnapshot {
             return Self {
                 total_ram_bytes: health.vram_total_bytes,
                 free_ram_bytes: free,
-                is_windows: cfg!(target_os = "windows"),
+                is_windows: is_windows_or_wsl2,
             };
         }
         if let Some(dev) = cpu_dev.as_ref() {
@@ -67,14 +84,14 @@ impl HostMemorySnapshot {
                 return Self {
                     total_ram_bytes: info.total_memory_bytes,
                     free_ram_bytes: info.available_memory_bytes,
-                    is_windows: cfg!(target_os = "windows"),
+                    is_windows: is_windows_or_wsl2,
                 };
             }
         }
         Self {
             total_ram_bytes: 0,
             free_ram_bytes: 0,
-            is_windows: cfg!(target_os = "windows"),
+            is_windows: is_windows_or_wsl2,
         }
     }
 }
@@ -983,8 +1000,8 @@ impl GlobalMemoryArbitrator {
         let host_memory = HostMemorySnapshot::probe();
         let configured_pinned = hardware
             .effective_l2_kv_pinned_gb()
-            .saturating_add(hardware.effective_moe_pinned_gb())
-            .saturating_mul(BYTES_PER_GIB);
+            .saturating_mul(BYTES_PER_GIB)
+            .saturating_add(hardware.effective_moe_pinned_bytes());
         Self::from_topologies(&topologies, host_memory, configured_pinned, HugePagePolicy::BestEffort2Mb)
     }
 
@@ -1042,8 +1059,9 @@ impl GlobalMemoryArbitrator {
     }
 
     /// Computes platform-safe pinned host memory ceiling:
-    /// - Windows: `min(configured, free_ram / 2, total_ram.saturating_sub(8 GiB))`
-    /// - non-Windows: `min(configured, free_ram * 75 / 100)`
+    /// - Windows / WSL2: `min(configured, free_ram / 2, total_ram.saturating_sub(8 GiB))`
+    /// - Low-RAM non-Windows (`total_ram <= 20 GiB`): `min(configured, free_ram / 2, total_ram.saturating_sub(4 GiB))`
+    /// - Standard non-Windows (`total_ram > 20 GiB`): `min(configured, free_ram * 75 / 100)`
     #[must_use]
     pub const fn compute_pinned_ceiling_bytes(
         configured_bytes: u64,
@@ -1066,10 +1084,24 @@ impl GlobalMemoryArbitrator {
             }
         } else {
             let pct_cap = ((free_ram_bytes as u128).saturating_mul(75) / 100) as u64;
-            if configured_bytes < pct_cap {
-                configured_bytes
+            let cap = if total_ram_bytes > 0
+                && total_ram_bytes <= LOW_RAM_CONSERVATIVE_THRESHOLD_BYTES
+            {
+                let half_free = free_ram_bytes / 2;
+                let os_reserve = total_ram_bytes.saturating_sub(LOW_RAM_OS_HEADROOM_BYTES);
+                let tight = if half_free < os_reserve {
+                    half_free
+                } else {
+                    os_reserve
+                };
+                if pct_cap < tight { pct_cap } else { tight }
             } else {
                 pct_cap
+            };
+            if configured_bytes < cap {
+                configured_bytes
+            } else {
+                cap
             }
         }
     }
@@ -1792,6 +1824,25 @@ mod tests {
                 false,
             ),
             15 * BYTES_PER_GIB
+        );
+        // Low-RAM non-Windows (<=20 GiB, e.g. 16 GiB Linux/WSL2 VM): deducts 4 GiB OS headroom & free/2
+        assert_eq!(
+            GlobalMemoryArbitrator::compute_pinned_ceiling_bytes(
+                16 * BYTES_PER_GIB,
+                14 * BYTES_PER_GIB,
+                16 * BYTES_PER_GIB,
+                false,
+            ),
+            7 * BYTES_PER_GIB
+        );
+        assert_eq!(
+            GlobalMemoryArbitrator::compute_pinned_ceiling_bytes(
+                16 * BYTES_PER_GIB,
+                12 * BYTES_PER_GIB,
+                10 * BYTES_PER_GIB,
+                false,
+            ),
+            6 * BYTES_PER_GIB
         );
 
         let no_priv = HugePageAllocationPlan::probe_with_flags(HugePagePolicy::BestEffort2Mb, true, false);

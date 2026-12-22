@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use prism_hal::{GgmlQuantKind, ReadOnlyMmap};
+use rayon::prelude::*;
 
 use crate::error::InferError;
 
@@ -140,6 +141,7 @@ pub enum GgufValue {
     Bool(bool),
     String(String),
     U32Array(Vec<u32>),
+    I64Array(Vec<i64>),
     BoolArray(Vec<bool>),
     ArrayLen(usize),
 }
@@ -161,6 +163,15 @@ impl GgufValue {
     pub fn as_u32_slice(&self) -> Option<&[u32]> {
         match self {
             Self::U32Array(arr) => Some(arr.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_i64_vec(&self) -> Option<Vec<i64>> {
+        match self {
+            Self::I64Array(arr) => Some(arr.clone()),
+            Self::U32Array(arr) => Some(arr.iter().map(|&v| i64::from(v)).collect()),
             _ => None,
         }
     }
@@ -236,7 +247,35 @@ pub struct GgmlRawView {
 impl GgmlRawView {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.mmap.as_slice()[self.byte_offset..self.byte_offset + self.byte_len]
+            &self.mmap.as_slice()[self.byte_offset..self.byte_offset + self.byte_len]
+        }
+    
+        /// Advises the OS kernel (`MADV_DONTNEED`) to release mapped pages backing this view.
+        pub fn advise_dontneed(&self) {
+            self.mmap.advise_dontneed(self.byte_offset, self.byte_len);
+        }
+
+    /// Returns a zero-copy row-range subview `[start_row..start_row + num_rows)` of this 2D tensor.
+    #[must_use]
+    pub fn slice_rows(&self, start_row: usize, num_rows: usize) -> Option<Self> {
+        let end_row = start_row.checked_add(num_rows)?;
+        if end_row > self.out_dim || num_rows == 0 {
+            return None;
+        }
+        let row_bytes = self.kind.row_bytes(self.in_dim).ok()?;
+        let rel_off = start_row.checked_mul(row_bytes)?;
+        let byte_len = num_rows.checked_mul(row_bytes)?;
+        if rel_off.checked_add(byte_len)? > self.byte_len {
+            return None;
+        }
+        Some(Self {
+            kind: self.kind,
+            out_dim: num_rows,
+            in_dim: self.in_dim,
+            mmap: Arc::clone(&self.mmap),
+            byte_offset: self.byte_offset.checked_add(rel_off)?,
+            byte_len,
+        })
     }
 }
 
@@ -495,13 +534,25 @@ impl<'a> Cursor<'a> {
                 let elem_type = self.u32()?;
                 let count = usize::try_from(self.u64()?)
                     .map_err(|_| InferError::InvalidArtifact("GGUF array len overflow".to_owned()))?;
-                if count <= 256 && matches!(elem_type, 4 | 5 | 7) {
+                if count <= 256 && matches!(elem_type, 4 | 5 | 7 | 10 | 11) {
                     if elem_type == 7 {
                         let mut arr = Vec::with_capacity(count);
                         for _ in 0..count {
                             arr.push(self.u8()? != 0);
                         }
                         return Ok(GgufValue::BoolArray(arr));
+                    }
+                    if matches!(elem_type, 10 | 11) {
+                        let mut arr = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            let v = if elem_type == 11 {
+                                self.i64()?
+                            } else {
+                                i64::try_from(self.u64()?).unwrap_or(i64::MAX)
+                            };
+                            arr.push(v);
+                        }
+                        return Ok(GgufValue::I64Array(arr));
                     }
                     let mut arr = Vec::with_capacity(count);
                     for _ in 0..count {
@@ -735,46 +786,63 @@ impl GgufStore {
 
     /// Reads and dequantizes tensor `name` into `Vec<f32>` (preserving raw GGUF dims order).
     pub fn read_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>), InferError> {
-        let resolved = self
-            .resolve_name(name)
-            .ok_or_else(|| InferError::InvalidArtifact(format!("missing GGUF tensor '{name}'")))?;
-        let meta = &self.tensors[resolved];
-        let (blk_elems, blk_bytes) = meta.ggml_type.block_layout().ok_or_else(|| {
-            InferError::UnsupportedArchitecture(format!(
-                "unsupported GGML tensor type {:?} for '{resolved}'",
-                meta.ggml_type
-            ))
-        })?;
-        let n_elems = meta.num_elements();
-        if !n_elems.is_multiple_of(blk_elems) {
-            return Err(InferError::InvalidArtifact(format!(
-                "GGUF tensor '{resolved}' element count {n_elems} not divisible by block size {blk_elems}"
-            )));
+            let resolved = self
+                .resolve_name(name)
+                .ok_or_else(|| InferError::InvalidArtifact(format!("missing GGUF tensor '{name}'")))?;
+            let meta = &self.tensors[resolved];
+            let (blk_elems, blk_bytes) = meta.ggml_type.block_layout().ok_or_else(|| {
+                InferError::UnsupportedArchitecture(format!(
+                    "unsupported GGML tensor type {:?} for '{resolved}'",
+                    meta.ggml_type
+                ))
+            })?;
+            let n_elems = meta.num_elements();
+            if !n_elems.is_multiple_of(blk_elems) {
+                return Err(InferError::InvalidArtifact(format!(
+                    "GGUF tensor '{resolved}' element count {n_elems} not divisible by block size {blk_elems}"
+                )));
+            }
+            let n_blocks = n_elems / blk_elems;
+            let byte_len = n_blocks * blk_bytes;
+            let shard = &self.shards[meta.shard_idx];
+            let start = shard
+                .data_start
+                .checked_add(usize::try_from(meta.rel_offset).map_err(|_| {
+                    InferError::InvalidArtifact(format!("GGUF offset overflow for '{resolved}'"))
+                })?)
+                .ok_or_else(|| InferError::InvalidArtifact(format!("GGUF start overflow for '{resolved}'")))?;
+            let end = start
+                .checked_add(byte_len)
+                .ok_or_else(|| InferError::InvalidArtifact(format!("GGUF end overflow for '{resolved}'")))?;
+            let slice = shard.mmap.as_slice();
+            if end > slice.len() {
+                return Err(InferError::InvalidArtifact(format!(
+                    "GGUF tensor '{resolved}' range {start}..{end} exceeds file len {}",
+                    slice.len()
+                )));
+            }
+            let raw = &slice[start..end];
+            let mut out = vec![0.0f32; n_elems];
+            let cols = meta.dims.first().copied().unwrap_or(0);
+            let rows = if meta.dims.len() >= 2 && cols > 0 {
+                n_elems / cols
+            } else {
+                1
+            };
+            if rows >= 256 && cols > 0 && cols.is_multiple_of(blk_elems) {
+                let row_bytes = (cols / blk_elems) * blk_bytes;
+                let ggml_type = meta.ggml_type;
+                out.par_chunks_mut(cols)
+                    .enumerate()
+                    .try_for_each(|(r, dst_row)| {
+                        let row_raw = &raw[r * row_bytes..(r + 1) * row_bytes];
+                        dequant::dequantize_blocks(ggml_type, row_raw, dst_row)
+                    })?;
+            } else {
+                dequant::dequantize_blocks(meta.ggml_type, raw, &mut out)?;
+            }
+            Ok((meta.dims.clone(), out))
         }
-        let n_blocks = n_elems / blk_elems;
-        let byte_len = n_blocks * blk_bytes;
-        let shard = &self.shards[meta.shard_idx];
-        let start = shard
-            .data_start
-            .checked_add(usize::try_from(meta.rel_offset).map_err(|_| {
-                InferError::InvalidArtifact(format!("GGUF offset overflow for '{resolved}'"))
-            })?)
-            .ok_or_else(|| InferError::InvalidArtifact(format!("GGUF start overflow for '{resolved}'")))?;
-        let end = start
-            .checked_add(byte_len)
-            .ok_or_else(|| InferError::InvalidArtifact(format!("GGUF end overflow for '{resolved}'")))?;
-        let slice = shard.mmap.as_slice();
-        if end > slice.len() {
-            return Err(InferError::InvalidArtifact(format!(
-                "GGUF tensor '{resolved}' range {start}..{end} exceeds file len {}",
-                slice.len()
-            )));
-        }
-        let raw = &slice[start..end];
-        let mut out = vec![0.0f32; n_elems];
-        dequant::dequantize_blocks(meta.ggml_type, raw, &mut out)?;
-        Ok((meta.dims.clone(), out))
-    }
 
     /// Reads and dequantizes a contiguous element slice `[elem_offset .. elem_offset + elem_count]`
     /// directly from the mmap'd GGUF block range (zero redundant dequantization for 3D MoE experts).
@@ -873,6 +941,43 @@ impl GgufStore {
             byte_offset,
             byte_len,
         })
+    }
+
+    /// Returns a zero-copy raw byte slice and raw GGML type ID for a 2D tensor `[in_dim, out_dim]`
+    /// (e.g. for attaching a GPU-resident side lookup table without host dequantization).
+    #[must_use]
+    pub fn raw_2d_bytes(&self, name: &str) -> Option<(&[u8], u32)> {
+        let resolved = self.resolve_name(name)?;
+        let meta = self.tensors.get(resolved)?;
+        if meta.dims.len() != 2 {
+            return None;
+        }
+        let kind = meta.ggml_type.to_hal_quant_kind()?;
+        let (blk_elems, blk_bytes) = (kind.block_elems(), kind.block_bytes());
+        let in_dim = meta.dims[0];
+        let out_dim = meta.dims[1];
+        if in_dim == 0 || out_dim == 0 || !in_dim.is_multiple_of(blk_elems) {
+            return None;
+        }
+        let row_bytes = (in_dim / blk_elems).checked_mul(blk_bytes)?;
+        let byte_len = out_dim.checked_mul(row_bytes)?;
+        let shard = self.shards.get(meta.shard_idx)?;
+        let byte_offset = shard
+            .data_start
+            .checked_add(usize::try_from(meta.rel_offset).ok()?)?;
+        let end = byte_offset.checked_add(byte_len)?;
+        let slice = shard.mmap.as_slice();
+        if end > slice.len() {
+            return None;
+        }
+        Some((&slice[byte_offset..end], kind.ggml_type_id()))
+    }
+
+    /// Advises the OS kernel (`MADV_DONTNEED`) to release mapped pages for all GGUF shards.
+    pub fn advise_dontneed_all(&self) {
+        for shard in &self.shards {
+            shard.mmap.advise_dontneed_all();
+        }
     }
 
     /// Advises the OS kernel (`MADV_DONTNEED`) to release mapped pages for tensor `name`.
@@ -1095,6 +1200,10 @@ pub(crate) fn is_gguf_sidecar_filename(name: &str) -> bool {
         || fname.contains("_mmproj")
         || fname.starts_with("mtp-")
         || fname.starts_with("mtp_")
+        || fname.contains("-mtp-")
+        || fname.contains("_mtp_")
+        || fname.ends_with("-mtp.gguf")
+        || fname.ends_with("_mtp.gguf")
         || fname.starts_with("eagle")
         || fname.contains("-eagle")
         || fname.contains("_eagle")
@@ -1581,57 +1690,107 @@ mod tests {
 
     #[test]
     fn suffix_mmproj_gemma4_and_ministral3_discovered_and_excluded_from_primary_shards()
-    -> Result<(), Box<dyn std::error::Error>> {
-        assert!(is_gguf_sidecar_filename("gemma-4-E2B-it-mmproj.gguf"));
-        assert!(is_gguf_sidecar_filename("gemma-4-26B-it-mmproj.gguf"));
-        assert!(is_gguf_sidecar_filename("Ministral-3-8B-Instruct-2512-BF16-mmproj.gguf"));
-        assert!(is_gguf_sidecar_filename("model_mmproj.gguf"));
-        assert!(is_gguf_sidecar_filename("mmproj-Qwen3-VL-4B-F16.gguf"));
-        assert!(is_gguf_sidecar_filename("mtp-Qwen4-35B-A3B-Q4_0.gguf"));
-        assert!(is_gguf_sidecar_filename("eagle3-gpt-oss-120b-Q8_0.gguf"));
-        assert!(is_gguf_sidecar_filename("Qwen3-8B-dflash.gguf"));
-        assert!(!is_gguf_sidecar_filename("gemma-4-E2B_q4_0-it.gguf"));
-        assert!(!is_gguf_sidecar_filename("Ministral-3-8B-Instruct-2512-Q4_K_M.gguf"));
-
-        // 1. Google Gemma-4 official suffix `-mmproj.gguf`
-        let tmp_gemma = tempfile::tempdir()?;
-        let gemma_main = tmp_gemma.path().join("gemma-4-E2B_q4_0-it.gguf");
-        let gemma_mmproj = tmp_gemma.path().join("gemma-4-E2B-it-mmproj.gguf");
-        write_minimal_gguf(&gemma_main, "token_embd.weight", 1.5)?;
-        write_minimal_gguf(&gemma_mmproj, "v.post_ln.weight", 2.5)?;
-        std::fs::write(tmp_gemma.path().join("dflash-draft.gguf"), b"GGUF")?;
-        // macOS SMB/exFAT AppleDouble metadata dotfiles must never break shard or mmproj discovery.
-        std::fs::write(tmp_gemma.path().join("._gemma-4-E2B_q4_0-it.gguf"), b"appledouble")?;
-        std::fs::write(tmp_gemma.path().join("._gemma-4-E2B-it-mmproj.gguf"), b"appledouble")?;
-
-        let primary_gemma = collect_primary_gguf_shards(tmp_gemma.path())?;
-        assert_eq!(primary_gemma, vec![gemma_main.clone()]);
-        let mmproj_gemma = collect_mmproj_gguf_files(tmp_gemma.path())?;
-        assert_eq!(mmproj_gemma, vec![gemma_mmproj.clone()]);
-
-        let gemma_store = GgufStore::open_dir_or_file(tmp_gemma.path())?;
-        assert!(gemma_store.tensors.contains_key("token_embd.weight"));
-        assert!(gemma_store.tensors.contains_key("v.post_ln.weight"));
-
-        // 2. Mistral official suffix `-mmproj.gguf`
-        let tmp_mistral = tempfile::tempdir()?;
-        let mistral_main = tmp_mistral
-            .path()
-            .join("Ministral-3-8B-Instruct-2512-Q4_K_M.gguf");
-        let mistral_mmproj = tmp_mistral
-            .path()
-            .join("Ministral-3-8B-Instruct-2512-BF16-mmproj.gguf");
-        write_minimal_gguf(&mistral_main, "token_embd.weight", 3.5)?;
-        write_minimal_gguf(&mistral_mmproj, "v.patch_embd.weight", 4.5)?;
-
-        let primary_mistral = collect_primary_gguf_shards(tmp_mistral.path())?;
-        assert_eq!(primary_mistral, vec![mistral_main]);
-        let mmproj_mistral = collect_mmproj_gguf_files(tmp_mistral.path())?;
-        assert_eq!(mmproj_mistral, vec![mistral_mmproj]);
-
-        let mistral_store = GgufStore::open_dir_or_file(tmp_mistral.path())?;
-        assert!(mistral_store.tensors.contains_key("token_embd.weight"));
-        assert!(mistral_store.tensors.contains_key("v.patch_embd.weight"));
-        Ok(())
-    }
+        -> Result<(), Box<dyn std::error::Error>> {
+            assert!(is_gguf_sidecar_filename("gemma-4-E2B-it-mmproj.gguf"));
+            assert!(is_gguf_sidecar_filename("gemma-4-26B-it-mmproj.gguf"));
+            assert!(is_gguf_sidecar_filename("Ministral-3-8B-Instruct-2512-BF16-mmproj.gguf"));
+            assert!(is_gguf_sidecar_filename("model_mmproj.gguf"));
+            assert!(is_gguf_sidecar_filename("mmproj-Qwen3-VL-4B-F16.gguf"));
+            assert!(is_gguf_sidecar_filename("mtp-Qwen4-35B-A3B-Q4_0.gguf"));
+            assert!(is_gguf_sidecar_filename("eagle3-gpt-oss-120b-Q8_0.gguf"));
+            assert!(is_gguf_sidecar_filename("Qwen3-8B-dflash.gguf"));
+            assert!(!is_gguf_sidecar_filename("gemma-4-E2B_q4_0-it.gguf"));
+            assert!(!is_gguf_sidecar_filename("Ministral-3-8B-Instruct-2512-Q4_K_M.gguf"));
+    
+            // 1. Google Gemma-4 official suffix `-mmproj.gguf`
+            let tmp_gemma = tempfile::tempdir()?;
+            let gemma_main = tmp_gemma.path().join("gemma-4-E2B_q4_0-it.gguf");
+            let gemma_mmproj = tmp_gemma.path().join("gemma-4-E2B-it-mmproj.gguf");
+            write_minimal_gguf(&gemma_main, "token_embd.weight", 1.5)?;
+            write_minimal_gguf(&gemma_mmproj, "v.post_ln.weight", 2.5)?;
+            std::fs::write(tmp_gemma.path().join("dflash-draft.gguf"), b"GGUF")?;
+            // macOS SMB/exFAT AppleDouble metadata dotfiles must never break shard or mmproj discovery.
+            std::fs::write(tmp_gemma.path().join("._gemma-4-E2B_q4_0-it.gguf"), b"appledouble")?;
+            std::fs::write(tmp_gemma.path().join("._gemma-4-E2B-it-mmproj.gguf"), b"appledouble")?;
+    
+            let primary_gemma = collect_primary_gguf_shards(tmp_gemma.path())?;
+            assert_eq!(primary_gemma, vec![gemma_main.clone()]);
+            let mmproj_gemma = collect_mmproj_gguf_files(tmp_gemma.path())?;
+            assert_eq!(mmproj_gemma, vec![gemma_mmproj.clone()]);
+    
+            let gemma_store = GgufStore::open_dir_or_file(tmp_gemma.path())?;
+            assert!(gemma_store.tensors.contains_key("token_embd.weight"));
+            assert!(gemma_store.tensors.contains_key("v.post_ln.weight"));
+    
+            // 2. Mistral official suffix `-mmproj.gguf`
+            let tmp_mistral = tempfile::tempdir()?;
+            let mistral_main = tmp_mistral
+                .path()
+                .join("Ministral-3-8B-Instruct-2512-Q4_K_M.gguf");
+            let mistral_mmproj = tmp_mistral
+                .path()
+                .join("Ministral-3-8B-Instruct-2512-BF16-mmproj.gguf");
+            write_minimal_gguf(&mistral_main, "token_embd.weight", 3.5)?;
+            write_minimal_gguf(&mistral_mmproj, "v.patch_embd.weight", 4.5)?;
+    
+            let primary_mistral = collect_primary_gguf_shards(tmp_mistral.path())?;
+            assert_eq!(primary_mistral, vec![mistral_main]);
+            let mmproj_mistral = collect_mmproj_gguf_files(tmp_mistral.path())?;
+            assert_eq!(mmproj_mistral, vec![mistral_mmproj]);
+    
+            let mistral_store = GgufStore::open_dir_or_file(tmp_mistral.path())?;
+            assert!(mistral_store.tensors.contains_key("token_embd.weight"));
+            assert!(mistral_store.tensors.contains_key("v.patch_embd.weight"));
+            Ok(())
+        }
+    
+        #[test]
+        fn read_f32_parallel_rows_matches_single_thread_bit_exact()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("parallel_embd.gguf");
+            let cols = 256usize;
+            let rows = 300usize;
+            let row_bytes = 144usize; // Q4_K: 256 elems = 144 bytes
+            let mut raw_q4k = Vec::with_capacity(rows * row_bytes);
+            for r in 0..rows {
+                let d = half::f16::from_f32(0.01 * ((r % 17) as f32 + 1.0));
+                let dmin = half::f16::from_f32(0.002 * ((r % 7) as f32));
+                raw_q4k.extend_from_slice(&d.to_le_bytes());
+                raw_q4k.extend_from_slice(&dmin.to_le_bytes());
+                for j in 0..12u8 {
+                    raw_q4k.push(((r as u8).wrapping_mul(3).wrapping_add(j)) & 0x3F);
+                }
+                for j in 0..128u8 {
+                    raw_q4k.push((r as u8).wrapping_add(j.wrapping_mul(5)));
+                }
+            }
+    
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            push_str(&mut buf, "token_embd.weight");
+            buf.extend_from_slice(&2u32.to_le_bytes());
+            buf.extend_from_slice(&(cols as u64).to_le_bytes());
+            buf.extend_from_slice(&(rows as u64).to_le_bytes());
+            buf.extend_from_slice(&12u32.to_le_bytes()); // Q4_K
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            while buf.len() % 32 != 0 {
+                buf.push(0);
+            }
+            buf.extend_from_slice(&raw_q4k);
+            std::fs::write(&path, &buf)?;
+    
+            let store = GgufStore::open(&path)?;
+            let (dims, par_f32) = store.read_f32("token_embd.weight")?;
+            assert_eq!(dims, vec![cols, rows]);
+            let mut seq_f32 = vec![0.0f32; cols * rows];
+            dequant::dequantize_blocks(GgmlType::Q4K, &raw_q4k, &mut seq_f32)?;
+            let par_bits: Vec<u32> = par_f32.iter().map(|v| v.to_bits()).collect();
+            let seq_bits: Vec<u32> = seq_f32.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(par_bits, seq_bits);
+            Ok(())
+        }
 }

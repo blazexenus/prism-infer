@@ -665,9 +665,16 @@ static int win_probe_storage_tier(const char* path_utf8, PrismStorageProbeInfo* 
         }
     }
 
-    if (wpath[0] == L'\\' && wpath[1] == L'\\' &&
-        !(wpath[2] == L'?' && wpath[3] == L'\\') &&
-        !(wpath[2] == L'.' && wpath[3] == L'\\')) {
+    int is_verbatim_unc =
+        (wpath[0] == L'\\' && wpath[1] == L'\\' && wpath[2] == L'?' && wpath[3] == L'\\' &&
+         (wpath[4] == L'U' || wpath[4] == L'u') &&
+         (wpath[5] == L'N' || wpath[5] == L'n') &&
+         (wpath[6] == L'C' || wpath[6] == L'c') &&
+         wpath[7] == L'\\');
+    if (is_verbatim_unc ||
+        (wpath[0] == L'\\' && wpath[1] == L'\\' &&
+         !(wpath[2] == L'?' && wpath[3] == L'\\') &&
+         !(wpath[2] == L'.' && wpath[3] == L'\\'))) {
         free(wpath);
         out_info->is_network_mount = 1;
         out_info->tier_kind = PRISM_STORAGE_TIER_NETWORK_SHARE;
@@ -677,13 +684,19 @@ static int win_probe_storage_tier(const char* path_utf8, PrismStorageProbeInfo* 
         return PRISM_STORAGE_OK;
     }
 
+    WCHAR* probe_wpath = wpath;
+    if (wpath[0] == L'\\' && wpath[1] == L'\\' && wpath[2] == L'?' && wpath[3] == L'\\' &&
+        wpath[4] != L'\0' && wpath[5] == L':') {
+        probe_wpath = wpath + 4;
+    }
+
     WCHAR vol_root[MAX_PATH];
     vol_root[0] = L'\0';
-    if (!GetVolumePathNameW(wpath, vol_root, MAX_PATH)) {
-        WCHAR* slash = wcsrchr(wpath, L'\\');
+    if (!GetVolumePathNameW(probe_wpath, vol_root, MAX_PATH)) {
+        WCHAR* slash = wcsrchr(probe_wpath, L'\\');
         if (slash != NULL) {
             *slash = L'\0';
-            GetVolumePathNameW(wpath, vol_root, MAX_PATH);
+            GetVolumePathNameW(probe_wpath, vol_root, MAX_PATH);
         }
     }
     free(wpath);

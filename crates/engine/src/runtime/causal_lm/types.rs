@@ -9,7 +9,7 @@ use prism_protocol::{EngineSubmitEnvelope, QuantizationMode};
 
 use crate::error::InferError;
 use crate::placement::config::ModelArchConfig;
-use crate::loader::gguf::GgufStore;
+use crate::loader::gguf::{GgmlRawView, GgufStore};
 use crate::loader::safetensors::SafeTensorRowReader;
 use crate::scheduler::expert_cache::ExpertKey;
 use crate::scheduler::expert_cache::tiered::{CachedGgufExpert, GgufExpertDiskEntry, TieredExpertPool};
@@ -275,6 +275,13 @@ pub(super) struct Gemma4PleModel {
     pub(super) ple_dim: usize,
 }
 
+impl Gemma4PleModel {
+    #[inline]
+    pub(super) fn embed_scale(&self) -> f32 {
+        (self.ple_dim as f32).sqrt()
+    }
+}
+
 pub(super) struct Gemma4PleLayer {
     pub(super) per_layer_input_gate: LinearLayer,
     pub(super) per_layer_projection: LinearLayer,
@@ -363,6 +370,164 @@ pub(super) struct CausalLayer {
     pub(super) layer_scalar: f32,
     pub(super) skip_mlp: bool,
     pub(super) mlp: MlpBlock,
+}
+
+impl CausalLayer {
+    pub(super) fn for_each_linear(&self, mut f: impl FnMut(&LinearLayer)) {
+        match &self.attn {
+            LayerAttention::FullAttn(a) => {
+                f(&a.q_proj);
+                if let Some(k) = a.k_proj.as_ref() {
+                    f(k);
+                }
+                if let Some(v) = a.v_proj.as_ref() {
+                    f(v);
+                }
+                f(&a.o_proj);
+                if let Some(qsa) = a.qsa_indexer.as_deref() {
+                    qsa.for_each_linear(&mut f);
+                }
+            }
+            LayerAttention::LinearGdn(g) => {
+                f(&g.in_proj_qkv);
+                f(&g.in_proj_z);
+                f(&g.in_proj_a);
+                f(&g.in_proj_b);
+                f(&g.out_proj);
+            }
+            LayerAttention::Mla(_) | LayerAttention::Mamba2(_) => {}
+        }
+        match &self.mlp {
+            MlpBlock::Dense(d) => {
+                f(&d.gate_proj);
+                f(&d.up_proj);
+                f(&d.down_proj);
+            }
+            MlpBlock::Gemma4ParallelMoe(moe) => {
+                f(&moe.dense.gate_proj);
+                f(&moe.dense.up_proj);
+                f(&moe.dense.down_proj);
+                f(&moe.router_proj);
+                for exp in &moe.experts {
+                    f(&exp.gate_up_proj);
+                    f(&exp.down_proj);
+                }
+            }
+            MlpBlock::FusedSparseMoe(moe) => {
+                f(&moe.router);
+                if let Some(sh) = moe.shared_expert.as_ref() {
+                    f(&sh.gate_proj);
+                    f(&sh.up_proj);
+                    f(&sh.down_proj);
+                }
+                if let Some(sg) = moe.shared_expert_gate.as_ref() {
+                    f(sg);
+                }
+                for exp in &moe.experts {
+                    f(&exp.gate_up_proj);
+                    f(&exp.down_proj);
+                }
+            }
+            MlpBlock::SparseMoe(moe) => {
+                f(&moe.router);
+                if let Some(sh) = moe.shared_expert.as_ref() {
+                    f(&sh.gate_proj);
+                    f(&sh.up_proj);
+                    f(&sh.down_proj);
+                }
+                if let Some(sg) = moe.shared_expert_gate.as_ref() {
+                    f(sg);
+                }
+                for exp in &moe.experts {
+                    f(&exp.gate_proj);
+                    f(&exp.up_proj);
+                    f(&exp.down_proj);
+                }
+            }
+        }
+        if let Some(ple) = self.gemma4_ple.as_ref() {
+            f(&ple.per_layer_input_gate);
+            f(&ple.per_layer_projection);
+        }
+    }
+
+    pub(super) fn for_each_linear_mut(&mut self, mut f: impl FnMut(&mut LinearLayer)) {
+        match &mut self.attn {
+            LayerAttention::FullAttn(a) => {
+                f(&mut a.q_proj);
+                if let Some(k) = a.k_proj.as_mut() {
+                    f(k);
+                }
+                if let Some(v) = a.v_proj.as_mut() {
+                    f(v);
+                }
+                f(&mut a.o_proj);
+                if let Some(qsa) = a.qsa_indexer.as_deref_mut() {
+                    qsa.for_each_linear_mut(&mut f);
+                }
+            }
+            LayerAttention::LinearGdn(g) => {
+                f(&mut g.in_proj_qkv);
+                f(&mut g.in_proj_z);
+                f(&mut g.in_proj_a);
+                f(&mut g.in_proj_b);
+                f(&mut g.out_proj);
+            }
+            LayerAttention::Mla(_) | LayerAttention::Mamba2(_) => {}
+        }
+        match &mut self.mlp {
+            MlpBlock::Dense(d) => {
+                f(&mut d.gate_proj);
+                f(&mut d.up_proj);
+                f(&mut d.down_proj);
+            }
+            MlpBlock::Gemma4ParallelMoe(moe) => {
+                f(&mut moe.dense.gate_proj);
+                f(&mut moe.dense.up_proj);
+                f(&mut moe.dense.down_proj);
+                f(&mut moe.router_proj);
+                for exp in &mut moe.experts {
+                    f(&mut exp.gate_up_proj);
+                    f(&mut exp.down_proj);
+                }
+            }
+            MlpBlock::FusedSparseMoe(moe) => {
+                f(&mut moe.router);
+                if let Some(sh) = moe.shared_expert.as_mut() {
+                    f(&mut sh.gate_proj);
+                    f(&mut sh.up_proj);
+                    f(&mut sh.down_proj);
+                }
+                if let Some(sg) = moe.shared_expert_gate.as_mut() {
+                    f(sg);
+                }
+                for exp in &mut moe.experts {
+                    f(&mut exp.gate_up_proj);
+                    f(&mut exp.down_proj);
+                }
+            }
+            MlpBlock::SparseMoe(moe) => {
+                f(&mut moe.router);
+                if let Some(sh) = moe.shared_expert.as_mut() {
+                    f(&mut sh.gate_proj);
+                    f(&mut sh.up_proj);
+                    f(&mut sh.down_proj);
+                }
+                if let Some(sg) = moe.shared_expert_gate.as_mut() {
+                    f(sg);
+                }
+                for exp in &mut moe.experts {
+                    f(&mut exp.gate_proj);
+                    f(&mut exp.up_proj);
+                    f(&mut exp.down_proj);
+                }
+            }
+        }
+        if let Some(ple) = self.gemma4_ple.as_mut() {
+            f(&mut ple.per_layer_input_gate);
+            f(&mut ple.per_layer_projection);
+        }
+    }
 }
 
 /// Pre-allocated per-request decode scratchpad (zero runtime heap allocation in hot loop).
@@ -594,6 +759,7 @@ pub(super) struct ModelInitParts {
     pub(super) tokenizer: HfTokenizer,
     pub(super) tok_env: TokEnv,
     pub(super) embed_tokens: Vec<f32>,
+    pub(super) embed_ggml_view: Option<GgmlRawView>,
     pub(super) layers: Vec<CausalLayer>,
     pub(super) gdn_layer_count: usize,
     pub(super) final_norm: Vec<f32>,

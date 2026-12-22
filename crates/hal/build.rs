@@ -16,6 +16,8 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/vulkan/vulkan_graph_runtime.h");
     println!("cargo:rerun-if-changed=csrc/vulkan/prism_hal_vulkan.c");
     println!("cargo:rerun-if-changed=csrc/prism_hal_metal_graph.h");
+    println!("cargo:rerun-if-changed=csrc/prism_hal_encoder_graph.h");
+    println!("cargo:rerun-if-changed=csrc/metal/metal_encoder_graph.m");
     println!("cargo:rerun-if-changed=csrc/prism_hal_cpu.c");
     println!("cargo:rerun-if-changed=csrc/prism_hal_cpu_simd_unit.c");
     println!("cargo:rerun-if-changed=csrc/prism_exec_runtime.c");
@@ -41,8 +43,16 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/metal/metal_runtime_moe_gather.h");
     println!("cargo:rerun-if-changed=csrc/metal/metal_runtime_sampling.h");
     println!("cargo:rerun-if-changed=csrc/metal/metal_runtime_async_kv.h");
+    println!("cargo:rerun-if-changed=csrc/metal/metal_msl_paged_varlen.h");
+    println!("cargo:rerun-if-changed=csrc/metal/metal_msl_repack.h");
+    println!("cargo:rerun-if-changed=csrc/metal/metal_repack.h");
+    println!("cargo:rerun-if-changed=csrc/metal/metal_runtime_paged_varlen.h");
+    println!("cargo:rerun-if-changed=csrc/metal/metal_msl_varlen_ops.h");
+    println!("cargo:rerun-if-changed=csrc/metal/metal_runtime_varlen_special.h");
     println!("cargo:rerun-if-changed=csrc/metal/metal_loader.m");
     println!("cargo:rerun-if-changed=csrc/metal/metal_runtime.m");
+    println!("cargo:rerun-if-changed=csrc/metal/metal_decode_floor.m");
+    println!("cargo:rerun-if-changed=csrc/metal/metal_phase2.m");
 
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
 
@@ -122,9 +132,13 @@ fn main() {
         metal_build
             .file("csrc/prism_hal_metal.m")
             .file("csrc/metal/metal_loader.m")
-            .file("csrc/metal/metal_runtime.m");
+            .file("csrc/metal/metal_runtime.m")
+            .file("csrc/metal/metal_decode_floor.m")
+            .file("csrc/metal/metal_phase2.m")
+            .file("csrc/metal/metal_encoder_graph.m");
         metal_build.compile("prism_hal_metal");
         println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=MetalPerformanceShaders");
         println!("cargo:rustc-link-lib=framework=Foundation");
 
         let mut mac_io_build = new_objc_build(macos_min_flag);

@@ -10,7 +10,7 @@ members = [
 exclude = ["xtask", "crates/hal/tools/spirv-gen"]
 
 [workspace.package]
-version = "0.1.0-alpha2"
+version = "0.1.0"
 license = "MIT"
 edition = "2024"
 rust-version = "1.94.1"

@@ -129,7 +129,7 @@ pub(crate) enum Commands {
     Info(InfoArgs),
     /// Probe local hardware backends, config, disk space, and port availability.
     Doctor(DoctorArgs),
-    /// Benchmark TTFT, TPOT, QPS, and latency against a local artifact or daemon.
+    /// Benchmark TTFT, TPOT, QPS, latency, Anthropic `/v1/messages`, or L3 decode-floor bandwidth.
     Bench(BenchArgs),
     /// Generate dense embeddings via a local artifact or running `prism` daemon.
     Embed(EmbedArgs),

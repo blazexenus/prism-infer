@@ -159,8 +159,28 @@ impl ModelArchConfig {
             .get(&format!("{arch}.attention.sliding_window"))
             .and_then(GgufValue::as_usize)
             .is_some_and(|v| v > 0);
+        let nextn_layers = store
+            .metadata
+            .get(&format!("{arch}.nextn_predict_layers"))
+            .and_then(GgufValue::as_usize)
+            .unwrap_or(0);
+        // llama.cpp appends trailing MTP (`blk.{i}.nextn.*`) layers into `block_count` for `qwen4exp`.
+        // Exclude trailing MTP layers from the main transformer block count so forward passes do not
+        // execute MTP blocks as extra main layers.
+        let mut num_layers = summary.num_layers;
+        if nextn_layers > 0 && nextn_layers < num_layers {
+            let candidate_main = num_layers - nextn_layers;
+            let all_trailing_nextn = (candidate_main..num_layers).all(|idx| {
+                store.tensors.contains_key(&format!("blk.{idx}.nextn.eh_proj.weight"))
+                    || store.tensors.contains_key(&format!("blk.{idx}.nextn.enorm.weight"))
+                    || store.tensors.contains_key(&format!("blk.{idx}.nextn.hnorm.weight"))
+            });
+            if all_trailing_nextn {
+                num_layers = candidate_main;
+            }
+        }
         let mut layer_types: Vec<String> = if let Some(pat) = swa_pattern
-            && pat.len() == summary.num_layers
+            && pat.len() == num_layers
         {
             pat.iter()
                 .map(|&is_swa| {
@@ -173,7 +193,7 @@ impl ModelArchConfig {
                 .collect()
         } else if is_gpt_oss && has_swa_meta {
             // OpenAI gpt-oss interleaves sliding-window (even layers) and full attention (odd layers).
-            (0..summary.num_layers)
+            (0..num_layers)
                 .map(|idx| {
                     if idx.is_multiple_of(2) {
                         "sliding_attention".to_owned()
@@ -183,7 +203,7 @@ impl ModelArchConfig {
                 })
                 .collect()
         } else {
-            vec!["full_attention".to_owned(); summary.num_layers]
+            vec!["full_attention".to_owned(); num_layers]
         };
         let is_mamba2_arch = !is_qwen35
             && !is_qwen4
@@ -240,7 +260,7 @@ impl ModelArchConfig {
         let moe = moe::parse_gguf_moe_config(
             store,
             arch,
-            summary.num_layers,
+            num_layers,
             summary.num_experts,
             intermediate_size,
         );
@@ -322,7 +342,7 @@ impl ModelArchConfig {
             frontier::FrontierParseContext {
                 arch,
                 lower: &lower,
-                num_layers: summary.num_layers,
+                num_layers,
                 hidden_size: summary.hidden_size,
                 key_len,
                 is_qwen35,
@@ -343,9 +363,9 @@ impl ModelArchConfig {
             summary.rms_norm_eps
         });
         // llama.cpp `convert_hf_to_gguf.py` pre-folds `+ 1.0` into all Qwen3.5 (`qwen35`/`qwen35moe`)
-        // RMSNorm weights (`attn_norm`, `post_attention_norm`, `output_norm`, `attn_q/k_norm`),
-        // whereas HF Safetensors stores zero-centered weights.
-        let unit_offset_rmsnorm = uses_unit_offset_rmsnorm(family, false, is_qwen4, is_gemma4);
+        // and Qwen4 (`qwen4*`) RMSNorm weights (`attn_norm`, `post_attention_norm`, `output_norm`,
+        // `attn_q/k_norm`, `hc_*_norm`, `ple_norm_*`), whereas HF Safetensors stores zero-centered weights.
+        let unit_offset_rmsnorm = uses_unit_offset_rmsnorm(family, false, false, is_gemma4);
         let bos_token_id = get_tok_u32(&["tokenizer.ggml.bos_token_id"]);
         let eos_token_ids = get_tok_u32(&["tokenizer.ggml.eos_token_id"])
             .into_iter()
@@ -363,7 +383,7 @@ impl ModelArchConfig {
             vocab_size,
             hidden_size: summary.hidden_size,
             intermediate_size,
-            num_hidden_layers: summary.num_layers,
+            num_hidden_layers: num_layers,
             num_attention_heads: summary.num_heads,
             num_key_value_heads,
             num_global_key_value_heads,
@@ -387,8 +407,8 @@ impl ModelArchConfig {
             is_gemma4,
             unit_offset_rmsnorm,
             attn_output_gate: is_qwen4 || is_qwen35,
-            gdn_output_gate_sigmoid: false,
-            gdn_v_heads_tiled: is_qwen35,
+            gdn_output_gate_sigmoid: resolve_gguf_gdn_output_gate_sigmoid(store, arch),
+            gdn_v_heads_tiled: is_qwen35 || is_qwen4,
             is_gpt_oss,
             partial_rotary_factor: rope.partial_rotary_factor,
             rope_interleaved: rope.rope_interleaved,
@@ -694,6 +714,28 @@ fn resolve_gguf_hidden_act(
     )))
 }
 
+fn resolve_gguf_gdn_output_gate_sigmoid(store: &GgufStore, arch: &str) -> bool {
+    if let Some(GgufValue::Bool(flag)) = store
+        .metadata
+        .get(&format!("{arch}.gdn_output_gate_sigmoid"))
+    {
+        return *flag;
+    }
+    for suffix in ["output_gate_type", "linear_attn.output_gate_type"] {
+        if let Some(gate_type) = store
+            .metadata
+            .get(&format!("{arch}.{suffix}"))
+            .and_then(GgufValue::as_str)
+        {
+            return gate_type.eq_ignore_ascii_case("sigmoid");
+        }
+    }
+    if arch.eq_ignore_ascii_case("qwen4exp") {
+        return true;
+    }
+    false
+}
+
 pub(super) fn meta_f32(store: &GgufStore, arch: &str, suffixes: &[&str]) -> Option<f32> {
     suffixes.iter().find_map(|suffix| {
         store
@@ -940,6 +982,68 @@ mod bge_and_ple_tests {
         assert!(!q4_cfg.is_gemma4);
         assert_eq!(q4_cfg.hidden_size_per_layer_input, 0);
         assert_eq!(q4_cfg.vocab_size_per_layer_input, 0);
+        assert!(!q4_cfg.gdn_output_gate_sigmoid);
+        Ok(())
+    }
+
+    fn push_kv_bool(buf: &mut Vec<u8>, k: &str, v: bool) {
+        buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        buf.extend_from_slice(k.as_bytes());
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.push(u8::from(v));
+    }
+
+    fn write_qwen4_gguf_with_kv(
+        path: &std::path::Path,
+        extra_kv_count: u64,
+        append_extra: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<ModelArchConfig, Box<dyn std::error::Error>> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&(4u64 + extra_kv_count).to_le_bytes());
+        push_kv_str(&mut buf, "general.architecture", "qwen4moe");
+        push_kv_u32(&mut buf, "qwen4moe.block_count", 2);
+        push_kv_u32(&mut buf, "qwen4moe.embedding_length", 128);
+        push_kv_u32(&mut buf, "qwen4moe.attention.head_count", 4);
+        append_extra(&mut buf);
+        std::fs::write(path, &buf)?;
+        Ok(ModelArchConfig::from_gguf(&GgufStore::open(path)?)?)
+    }
+
+    #[test]
+    fn gguf_gdn_output_gate_sigmoid_metadata_parsing() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let default_cfg = write_qwen4_gguf_with_kv(&tmp.path().join("default.gguf"), 0, |_| {})?;
+        assert!(!default_cfg.gdn_output_gate_sigmoid);
+
+        let bool_true = write_qwen4_gguf_with_kv(&tmp.path().join("bool_true.gguf"), 1, |b| {
+            push_kv_bool(b, "qwen4moe.gdn_output_gate_sigmoid", true);
+        })?;
+        assert!(bool_true.gdn_output_gate_sigmoid);
+
+        // Explicit bool takes precedence over string output_gate_type.
+        let bool_false = write_qwen4_gguf_with_kv(&tmp.path().join("bool_false.gguf"), 2, |b| {
+            push_kv_bool(b, "qwen4moe.gdn_output_gate_sigmoid", false);
+            push_kv_str(b, "qwen4moe.output_gate_type", "sigmoid");
+        })?;
+        assert!(!bool_false.gdn_output_gate_sigmoid);
+
+        let str_top = write_qwen4_gguf_with_kv(&tmp.path().join("str_top.gguf"), 1, |b| {
+            push_kv_str(b, "qwen4moe.output_gate_type", "Sigmoid");
+        })?;
+        assert!(str_top.gdn_output_gate_sigmoid);
+
+        let str_lin = write_qwen4_gguf_with_kv(&tmp.path().join("str_lin.gguf"), 1, |b| {
+            push_kv_str(b, "qwen4moe.linear_attn.output_gate_type", "sigmoid");
+        })?;
+        assert!(str_lin.gdn_output_gate_sigmoid);
+
+        let str_silu = write_qwen4_gguf_with_kv(&tmp.path().join("str_silu.gguf"), 1, |b| {
+            push_kv_str(b, "qwen4moe.linear_attn.output_gate_type", "silu");
+        })?;
+        assert!(!str_silu.gdn_output_gate_sigmoid);
         Ok(())
     }
 }

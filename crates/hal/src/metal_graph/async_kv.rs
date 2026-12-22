@@ -59,18 +59,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-fn validate_sample_submit_args(
-    max_seq_len: usize,
-    vocab_size: usize,
-    token_id: u32,
-    pos: usize,
-    params: &MetalSampleParams<'_>,
-) -> Result<(u32, u32), HalError> {
-    if pos >= max_seq_len || (token_id as usize) >= vocab_size {
-        return Err(HalError::InvalidArgument(
-            "metal graph token_id or pos out of range".to_owned(),
-        ));
-    }
+pub(super) fn validate_sample_params(params: &MetalSampleParams<'_>) -> Result<u32, HalError> {
     if !params.temperature.is_finite()
         || params.temperature < 0.0
         || !params.top_p.is_finite()
@@ -87,15 +76,30 @@ fn validate_sample_submit_args(
             "metal graph vocab_bitmask must be non-empty when provided".to_owned(),
         ));
     }
-    let history_len = u32::try_from(params.history_tokens.len()).map_err(|_| {
+    u32::try_from(params.history_tokens.len()).map_err(|_| {
         HalError::InvalidArgument("metal graph history_tokens exceeds u32::MAX".to_owned())
-    })?;
+    })
+}
+
+fn validate_sample_submit_args(
+    max_seq_len: usize,
+    vocab_size: usize,
+    token_id: u32,
+    pos: usize,
+    params: &MetalSampleParams<'_>,
+) -> Result<(u32, u32), HalError> {
+    if pos >= max_seq_len || (token_id as usize) >= vocab_size {
+        return Err(HalError::InvalidArgument(
+            "metal graph token_id or pos out of range".to_owned(),
+        ));
+    }
+    let history_len = validate_sample_params(params)?;
     let pos_u32 = u32::try_from(pos)
         .map_err(|_| HalError::InvalidArgument("metal graph pos exceeds u32::MAX".to_owned()))?;
     Ok((pos_u32, history_len))
 }
 
-fn build_raw_sample_params(
+pub(super) fn build_raw_sample_params(
     vocab_size: usize,
     history_len: u32,
     params: &MetalSampleParams<'_>,
@@ -169,16 +173,14 @@ impl MetalCausalGraph {
     /// Returns `true` when 1-step double-buffered async device sampling (`submit_token_sampled` / `await_token_sampled`) is supported.
     #[must_use]
     pub fn supports_async_device_sampling(&self) -> bool {
-        cfg!(target_os = "macos") && self.plugin.is_none()
-    }
-
-    fn check_native_metal(&self, feature: &str) -> Result<(), HalError> {
-        if self.plugin.is_some() {
-            return Err(HalError::Unavailable(format!(
-                "{feature} not available on plugin backend"
-            )));
+        if let Some((lib_opt, _)) = self.plugin.as_ref() {
+            return lib_opt.as_ref().is_some_and(|lib| {
+                lib.graph_submit_token_sampled_fn.is_some()
+                    && lib.graph_await_token_sampled_fn.is_some()
+                    && lib.graph_cancel_pending_async_fn.is_some()
+            });
         }
-        Ok(())
+        cfg!(target_os = "macos")
     }
 
     fn validate_kv_transfer(
@@ -228,7 +230,26 @@ impl MetalCausalGraph {
     ) -> Result<(), HalError> {
         let (pos_u32, history_len) =
             validate_sample_submit_args(self.max_seq_len, self.vocab_size, token_id, pos, params)?;
-        self.check_native_metal("async device sampling")?;
+        if let Some((lib_opt, _)) = self.plugin.as_ref() {
+            let Some(f) = lib_opt
+                .as_ref()
+                .and_then(|lib| lib.graph_submit_token_sampled_fn)
+            else {
+                return Err(HalError::Unavailable(
+                    "async device sampling symbol missing in plugin".to_owned(),
+                ));
+            };
+            let raw = build_raw_sample_params(self.vocab_size, history_len, params);
+            // SAFETY: Valid plugin graph handle, stack-allocated `PrismSampleParamsRaw`, and slice
+            // pointers bounded by validated `history_len` and `vocab_bitmask_words`.
+            let rc = unsafe { f(self.handle, token_id, pos_u32, &raw) };
+            if rc != 0 {
+                return Err(HalError::KernelFailed(format!(
+                    "plugin graph_submit_token_sampled returned {rc}"
+                )));
+            }
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         {
             let raw = build_raw_sample_params(self.vocab_size, history_len, params);
@@ -253,7 +274,29 @@ impl MetalCausalGraph {
 
     /// Awaits completion of the pending async sampled token submitted via [`Self::submit_token_sampled`].
     pub fn await_token_sampled(&self) -> Result<SampledToken, HalError> {
-        self.check_native_metal("async device sampling")?;
+        if let Some((lib_opt, _)) = self.plugin.as_ref() {
+            let Some(f) = lib_opt
+                .as_ref()
+                .and_then(|lib| lib.graph_await_token_sampled_fn)
+            else {
+                return Err(HalError::Unavailable(
+                    "async device sampling symbol missing in plugin".to_owned(),
+                ));
+            };
+            let mut out_token = 0u32;
+            let mut nan_flag = 0u8;
+            // SAFETY: Valid plugin graph handle and stack-allocated writable output pointers.
+            let rc = unsafe { f(self.handle, &raw mut out_token, &raw mut nan_flag) };
+            if rc != 0 {
+                return Err(HalError::KernelFailed(format!(
+                    "plugin graph_await_token_sampled returned {rc}"
+                )));
+            }
+            return Ok(SampledToken {
+                token_id: out_token,
+                nan_detected: nan_flag != 0,
+            });
+        }
         #[cfg(target_os = "macos")]
         {
             let mut out_token = 0u32;
@@ -284,7 +327,24 @@ impl MetalCausalGraph {
 
     /// Drains and clears any pending asynchronous sampled command buffer without reading outputs.
     pub fn cancel_pending_async(&self) -> Result<(), HalError> {
-        self.check_native_metal("async device sampling")?;
+        if let Some((lib_opt, _)) = self.plugin.as_ref() {
+            let Some(f) = lib_opt
+                .as_ref()
+                .and_then(|lib| lib.graph_cancel_pending_async_fn)
+            else {
+                return Err(HalError::Unavailable(
+                    "async device sampling symbol missing in plugin".to_owned(),
+                ));
+            };
+            // SAFETY: Valid plugin graph handle.
+            let rc = unsafe { f(self.handle) };
+            if rc != 0 {
+                return Err(HalError::KernelFailed(format!(
+                    "plugin graph_cancel_pending_async returned {rc}"
+                )));
+            }
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         {
             // SAFETY: Valid Metal graph handle.
@@ -309,7 +369,27 @@ impl MetalCausalGraph {
                 "metal graph kv block_tokens must be > 0".to_owned(),
             ));
         }
-        self.check_native_metal("kv block paging")?;
+        if let Some((lib_opt, _)) = self.plugin.as_ref() {
+            let Some(f) = lib_opt
+                .as_ref()
+                .and_then(|lib| lib.graph_kv_block_bytes_fn)
+            else {
+                return Err(HalError::Unavailable(
+                    "kv block paging symbol missing in plugin".to_owned(),
+                ));
+            };
+            let mut bytes = 0u64;
+            // SAFETY: Valid plugin graph handle and non-null stack output pointer.
+            let rc = unsafe { f(self.handle, block_tokens, &raw mut bytes) };
+            if rc != 0 {
+                return Err(HalError::KernelFailed(format!(
+                    "plugin graph_kv_block_bytes returned {rc}"
+                )));
+            }
+            return usize::try_from(bytes).map_err(|_| {
+                HalError::InvalidArgument("kv_block_bytes exceeds host usize".to_owned())
+            });
+        }
         #[cfg(target_os = "macos")]
         {
             let mut bytes = 0u64;
@@ -341,31 +421,58 @@ impl MetalCausalGraph {
         out_buf: &mut [u8],
     ) -> Result<(), HalError> {
         let num_blocks = self.validate_kv_transfer(slot_idx, block_tokens, block_indices)?;
-        self.check_native_metal("kv block paging")?;
+        if num_blocks > 0 {
+            let blk_bytes = self.kv_block_bytes(block_tokens)?;
+            let need = blk_bytes.checked_mul(block_indices.len()).ok_or_else(|| {
+                HalError::InvalidArgument("export_kv_blocks size overflow".to_owned())
+            })?;
+            if out_buf.len() < need {
+                return Err(HalError::InvalidArgument(format!(
+                    "export_kv_blocks buffer too small: {} < {need}",
+                    out_buf.len()
+                )));
+            }
+        }
+        let idx_ptr = if num_blocks > 0 {
+            block_indices.as_ptr()
+        } else {
+            ptr::null()
+        };
+        let buf_ptr = if out_buf.is_empty() {
+            ptr::null_mut()
+        } else {
+            out_buf.as_mut_ptr()
+        };
+        if let Some((lib_opt, _)) = self.plugin.as_ref() {
+            let Some(f) = lib_opt
+                .as_ref()
+                .and_then(|lib| lib.graph_kv_export_blocks_fn)
+            else {
+                return Err(HalError::Unavailable(
+                    "kv block paging symbol missing in plugin".to_owned(),
+                ));
+            };
+            // SAFETY: Valid plugin handle, validated `num_blocks`, and `out_buf` sized >= `need`.
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    slot_idx,
+                    block_tokens,
+                    idx_ptr,
+                    num_blocks,
+                    buf_ptr,
+                    out_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(HalError::KernelFailed(format!(
+                    "plugin graph_kv_export_blocks returned {rc}"
+                )));
+            }
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         {
-            if num_blocks > 0 {
-                let blk_bytes = self.kv_block_bytes(block_tokens)?;
-                let need = blk_bytes.checked_mul(block_indices.len()).ok_or_else(|| {
-                    HalError::InvalidArgument("export_kv_blocks size overflow".to_owned())
-                })?;
-                if out_buf.len() < need {
-                    return Err(HalError::InvalidArgument(format!(
-                        "export_kv_blocks buffer too small: {} < {need}",
-                        out_buf.len()
-                    )));
-                }
-            }
-            let idx_ptr = if num_blocks > 0 {
-                block_indices.as_ptr()
-            } else {
-                ptr::null()
-            };
-            let buf_ptr = if out_buf.is_empty() {
-                ptr::null_mut()
-            } else {
-                out_buf.as_mut_ptr()
-            };
             // SAFETY: Valid Metal handle, validated `num_blocks`, and `out_buf` sized >= `need`.
             let rc = unsafe {
                 prism_metal_graph_kv_export_blocks(
@@ -387,7 +494,7 @@ impl MetalCausalGraph {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (num_blocks, out_buf);
+            let _ = (idx_ptr, buf_ptr);
             Err(HalError::Unavailable("not macOS".to_owned()))
         }
     }
@@ -401,31 +508,58 @@ impl MetalCausalGraph {
         in_buf: &[u8],
     ) -> Result<(), HalError> {
         let num_blocks = self.validate_kv_transfer(slot_idx, block_tokens, block_indices)?;
-        self.check_native_metal("kv block paging")?;
+        if num_blocks > 0 {
+            let blk_bytes = self.kv_block_bytes(block_tokens)?;
+            let need = blk_bytes.checked_mul(block_indices.len()).ok_or_else(|| {
+                HalError::InvalidArgument("import_kv_blocks size overflow".to_owned())
+            })?;
+            if in_buf.len() < need {
+                return Err(HalError::InvalidArgument(format!(
+                    "import_kv_blocks buffer too small: {} < {need}",
+                    in_buf.len()
+                )));
+            }
+        }
+        let idx_ptr = if num_blocks > 0 {
+            block_indices.as_ptr()
+        } else {
+            ptr::null()
+        };
+        let buf_ptr = if in_buf.is_empty() {
+            ptr::null()
+        } else {
+            in_buf.as_ptr()
+        };
+        if let Some((lib_opt, _)) = self.plugin.as_ref() {
+            let Some(f) = lib_opt
+                .as_ref()
+                .and_then(|lib| lib.graph_kv_import_blocks_fn)
+            else {
+                return Err(HalError::Unavailable(
+                    "kv block paging symbol missing in plugin".to_owned(),
+                ));
+            };
+            // SAFETY: Valid plugin handle, validated `num_blocks`, and `in_buf` sized >= `need`.
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    slot_idx,
+                    block_tokens,
+                    idx_ptr,
+                    num_blocks,
+                    buf_ptr,
+                    in_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(HalError::KernelFailed(format!(
+                    "plugin graph_kv_import_blocks returned {rc}"
+                )));
+            }
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         {
-            if num_blocks > 0 {
-                let blk_bytes = self.kv_block_bytes(block_tokens)?;
-                let need = blk_bytes.checked_mul(block_indices.len()).ok_or_else(|| {
-                    HalError::InvalidArgument("import_kv_blocks size overflow".to_owned())
-                })?;
-                if in_buf.len() < need {
-                    return Err(HalError::InvalidArgument(format!(
-                        "import_kv_blocks buffer too small: {} < {need}",
-                        in_buf.len()
-                    )));
-                }
-            }
-            let idx_ptr = if num_blocks > 0 {
-                block_indices.as_ptr()
-            } else {
-                ptr::null()
-            };
-            let buf_ptr = if in_buf.is_empty() {
-                ptr::null()
-            } else {
-                in_buf.as_ptr()
-            };
             // SAFETY: Valid Metal handle, validated `num_blocks`, and `in_buf` sized >= `need`.
             let rc = unsafe {
                 prism_metal_graph_kv_import_blocks(
@@ -447,14 +581,34 @@ impl MetalCausalGraph {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (num_blocks, in_buf);
+            let _ = (idx_ptr, buf_ptr);
             Err(HalError::Unavailable("not macOS".to_owned()))
         }
     }
 
     /// Returns the total byte size required to snapshot/restore all GDN recurrent state buffers.
     pub fn gdn_state_bytes(&self) -> Result<usize, HalError> {
-        self.check_native_metal("gdn state snapshot")?;
+        if let Some((lib_opt, _)) = self.plugin.as_ref() {
+            let Some(f) = lib_opt
+                .as_ref()
+                .and_then(|lib| lib.graph_gdn_state_bytes_fn)
+            else {
+                return Err(HalError::Unavailable(
+                    "gdn state snapshot symbol missing in plugin".to_owned(),
+                ));
+            };
+            let mut bytes = 0u64;
+            // SAFETY: Valid plugin graph handle and non-null stack output pointer.
+            let rc = unsafe { f(self.handle, &raw mut bytes) };
+            if rc != 0 {
+                return Err(HalError::KernelFailed(format!(
+                    "plugin graph_gdn_state_bytes returned {rc}"
+                )));
+            }
+            return usize::try_from(bytes).map_err(|_| {
+                HalError::InvalidArgument("gdn_state_bytes exceeds host usize".to_owned())
+            });
+        }
         #[cfg(target_os = "macos")]
         {
             let mut bytes = 0u64;
@@ -477,21 +631,35 @@ impl MetalCausalGraph {
 
     /// Snapshots all GDN recurrent state (`convState` + `ssmState`) into `out_buf`.
     pub fn gdn_snapshot(&self, out_buf: &mut [u8]) -> Result<(), HalError> {
-        self.check_native_metal("gdn state snapshot")?;
-        #[cfg(target_os = "macos")]
-        {
-            let need = self.gdn_state_bytes()?;
-            if out_buf.len() < need {
-                return Err(HalError::InvalidArgument(format!(
-                    "gdn_snapshot buffer too small: {} < {need}",
-                    out_buf.len()
+        let need = self.gdn_state_bytes()?;
+        if out_buf.len() < need {
+            return Err(HalError::InvalidArgument(format!(
+                "gdn_snapshot buffer too small: {} < {need}",
+                out_buf.len()
+            )));
+        }
+        let buf_ptr = if out_buf.is_empty() {
+            ptr::null_mut()
+        } else {
+            out_buf.as_mut_ptr()
+        };
+        if let Some((lib_opt, _)) = self.plugin.as_ref() {
+            let Some(f) = lib_opt.as_ref().and_then(|lib| lib.graph_gdn_snapshot_fn) else {
+                return Err(HalError::Unavailable(
+                    "gdn state snapshot symbol missing in plugin".to_owned(),
+                ));
+            };
+            // SAFETY: Valid plugin handle and `out_buf` verified to have length >= `need`.
+            let rc = unsafe { f(self.handle, buf_ptr, out_buf.len()) };
+            if rc != 0 {
+                return Err(HalError::KernelFailed(format!(
+                    "plugin graph_gdn_snapshot returned {rc}"
                 )));
             }
-            let buf_ptr = if out_buf.is_empty() {
-                ptr::null_mut()
-            } else {
-                out_buf.as_mut_ptr()
-            };
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
             // SAFETY: Valid Metal handle and `out_buf` verified to have length >= `need`.
             let rc = unsafe { prism_metal_graph_gdn_snapshot(self.handle, buf_ptr, out_buf.len()) };
             if rc != 0 {
@@ -503,28 +671,42 @@ impl MetalCausalGraph {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = out_buf;
+            let _ = (buf_ptr, out_buf);
             Err(HalError::Unavailable("not macOS".to_owned()))
         }
     }
 
     /// Restores all GDN recurrent state (`convState` + `ssmState`) from `in_buf`.
     pub fn gdn_restore(&self, in_buf: &[u8]) -> Result<(), HalError> {
-        self.check_native_metal("gdn state restore")?;
-        #[cfg(target_os = "macos")]
-        {
-            let need = self.gdn_state_bytes()?;
-            if in_buf.len() < need {
-                return Err(HalError::InvalidArgument(format!(
-                    "gdn_restore buffer too small: {} < {need}",
-                    in_buf.len()
+        let need = self.gdn_state_bytes()?;
+        if in_buf.len() < need {
+            return Err(HalError::InvalidArgument(format!(
+                "gdn_restore buffer too small: {} < {need}",
+                in_buf.len()
+            )));
+        }
+        let buf_ptr = if in_buf.is_empty() {
+            ptr::null()
+        } else {
+            in_buf.as_ptr()
+        };
+        if let Some((lib_opt, _)) = self.plugin.as_ref() {
+            let Some(f) = lib_opt.as_ref().and_then(|lib| lib.graph_gdn_restore_fn) else {
+                return Err(HalError::Unavailable(
+                    "gdn state restore symbol missing in plugin".to_owned(),
+                ));
+            };
+            // SAFETY: Valid plugin handle and `in_buf` verified to have length >= `need`.
+            let rc = unsafe { f(self.handle, buf_ptr, in_buf.len()) };
+            if rc != 0 {
+                return Err(HalError::KernelFailed(format!(
+                    "plugin graph_gdn_restore returned {rc}"
                 )));
             }
-            let buf_ptr = if in_buf.is_empty() {
-                ptr::null()
-            } else {
-                in_buf.as_ptr()
-            };
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
             // SAFETY: Valid Metal handle and `in_buf` verified to have length >= `need`.
             let rc = unsafe { prism_metal_graph_gdn_restore(self.handle, buf_ptr, in_buf.len()) };
             if rc != 0 {
@@ -536,7 +718,7 @@ impl MetalCausalGraph {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = in_buf;
+            let _ = (buf_ptr, in_buf);
             Err(HalError::Unavailable("not macOS".to_owned()))
         }
     }

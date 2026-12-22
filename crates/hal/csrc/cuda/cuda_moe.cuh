@@ -78,6 +78,105 @@ __global__ __launch_bounds__(256, 2) void ck_act_mul_wht128_q8(
     cg_store_wht128_q8(r, lane, Xq, Xs, blk);
 }
 
+/* Fused GeGLU/SwiGLU + block-32 Q8_1 quantization directly into buf_xq/buf_q8_1_ds (zero buf_act traffic) */
+__global__ __launch_bounds__(128, 8) void ck_act_mul_q8_1(
+    const float* __restrict__ G,
+    const float* __restrict__ U,
+    int8_t* __restrict__ Xq,
+    float2* __restrict__ Xds,
+    uint32_t n,
+    uint32_t act_kind,
+    float swiglu_limit
+) {
+    uint32_t blk = blockIdx.x * 4u + (threadIdx.x >> 5);
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t base = blk << 5;
+    cg_pdl_wait();
+    if (base < n) {
+        float gv = __ldg(&G[base + lane]);
+        float uv = __ldg(&U[base + lane]);
+        float xv = cg_moe_act_mul(gv, uv, act_kind, swiglu_limit);
+        float amax = cg_warp_all_max(fabsf(xv));
+        float d = (amax > 1e-30f) ? (amax / 127.0f) : 0.0f;
+        float inv = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+        int q = max(-127, min(127, __float2int_rn(xv * inv)));
+        Xq[base + lane] = (int8_t)q;
+        int qsum = q;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
+        }
+        if (lane == 0u) {
+            Xds[blk] = make_float2(d, d * (float)qsum);
+        }
+    }
+    cg_pdl_launch_dependents();
+}
+
+/* Fused PLE act(G) * U + F32 2-rows/warp GEMV for small ple_dim (<= 256, e.g. Gemma-4-E4B ple_proj 2560x256):
+ * eliminates 42 ck_act_mul_wht launches + buf_ple_act round-trips per token. */
+__global__ __launch_bounds__(128, 6) void ck_ple_act_mul_gemv_f32_2r(
+    const float* __restrict__ G,
+    const float* __restrict__ U,
+    const uint8_t* __restrict__ W,
+    float* __restrict__ Y,
+    uint32_t out_dim,
+    uint32_t in_dim,
+    size_t row_bytes,
+    uint32_t act_kind
+) {
+    __shared__ float s_act[256];
+    uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5;
+    uint32_t lane = tid & 31u;
+    uint32_t row0 = blockIdx.x * 8u + warp * 2u;
+
+    cg_pdl_wait();
+
+    for (uint32_t i = tid; i < in_dim; i += 128u) {
+        s_act[i] = cg_moe_act_mul(__ldg(&G[i]), __ldg(&U[i]), act_kind, 0.0f);
+    }
+    __syncthreads();
+
+    if (row0 < out_dim) {
+        uint32_t row1 = row0 + 1u;
+        bool has1 = (row1 < out_dim);
+        const uint8_t* W0 = W + (size_t)row0 * row_bytes;
+        const uint8_t* W1 = has1 ? (W + (size_t)row1 * row_bytes) : W0;
+        float acc0 = 0.0f, acc1 = 0.0f;
+
+        if ((in_dim & 3u) == 0u && (((uintptr_t)W0) & 15u) == 0u && (((uintptr_t)W1) & 15u) == 0u) {
+            const float4* X4 = reinterpret_cast<const float4*>(s_act);
+            const float4* W0_4 = reinterpret_cast<const float4*>(W0);
+            const float4* W1_4 = reinterpret_cast<const float4*>(W1);
+            uint32_t in4 = in_dim >> 2;
+            for (uint32_t i = lane; i < in4; i += 32u) {
+                float4 xv = X4[i];
+                float4 w0 = __ldg(&W0_4[i]);
+                acc0 += w0.x * xv.x + w0.y * xv.y + w0.z * xv.z + w0.w * xv.w;
+                if (has1) {
+                    float4 w1 = __ldg(&W1_4[i]);
+                    acc1 += w1.x * xv.x + w1.y * xv.y + w1.z * xv.z + w1.w * xv.w;
+                }
+            }
+        } else {
+            for (uint32_t i = lane; i < in_dim; i += 32u) {
+                float xv = s_act[i];
+                acc0 = fmaf(cg_ggml_f32_le(W0 + (size_t)i * 4u), xv, acc0);
+                if (has1) acc1 = fmaf(cg_ggml_f32_le(W1 + (size_t)i * 4u), xv, acc1);
+            }
+        }
+
+        acc0 = cg_warp_sum(acc0);
+        if (has1) acc1 = cg_warp_sum(acc1);
+        if (lane == 0u) {
+            Y[row0] = acc0;
+            if (has1) Y[row1] = acc1;
+        }
+    }
+    cg_pdl_launch_dependents();
+}
+
 __global__ __launch_bounds__(256, 2) void ck_wht_inplace(float* __restrict__ D, uint32_t n, uint32_t blk_sz) {
     uint32_t off = blockIdx.x * blk_sz;
     if (off + blk_sz > n || blk_sz > 256u) return;
@@ -344,6 +443,87 @@ __global__ __launch_bounds__(256, 2) void ck_moe_cache_resolve(
         }
     }
     lru_state[0] = tick;
+}
+
+/* SM-parallel alignment-safe generic byte-level fill from Pinned-RAM host expert into VRAM cache slot (no-op on hit).
+ * Works uniformly for W4, W8, FP8, NVFP4, and scale-less GGML (Q4_K/Q6_K/Q8_0/IQ4_XS/MXFP4/etc.). */
+__global__ __launch_bounds__(256, 2) void ck_moe_cache_fill_bytes(
+    const uint32_t* __restrict__ top_idx,
+    const int32_t* __restrict__ slot_map,
+    const uint32_t* __restrict__ need_fill,
+    const uint8_t* __restrict__ host_gu_w,
+    const uint8_t* __restrict__ host_gu_s,
+    const uint8_t* __restrict__ host_dn_w,
+    const uint8_t* __restrict__ host_dn_s,
+    uint8_t* __restrict__ vram_gu_w,
+    uint8_t* __restrict__ vram_gu_s,
+    uint8_t* __restrict__ vram_dn_w,
+    uint8_t* __restrict__ vram_dn_s,
+    size_t gu_w_bytes,
+    size_t gu_s_bytes,
+    size_t dn_w_bytes,
+    size_t dn_s_bytes
+) {
+    uint32_t k = blockIdx.y;
+    if (!need_fill[k]) return;
+    int32_t slot = slot_map[k];
+    if (slot < 0) return;
+    uint32_t eid = top_idx[k];
+
+    size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+
+    const uint8_t* s_gu_b = host_gu_w + (size_t)eid * gu_w_bytes;
+    uint8_t* d_gu_b = vram_gu_w + (size_t)slot * gu_w_bytes;
+    if ((((uintptr_t)s_gu_b | (uintptr_t)d_gu_b) & 15u) == 0u) {
+        const uint4* src_gu = reinterpret_cast<const uint4*>(s_gu_b);
+        uint4* dst_gu = reinterpret_cast<uint4*>(d_gu_b);
+        size_t gu_n4 = gu_w_bytes >> 4;
+        for (size_t i = tid; i < gu_n4; i += stride) dst_gu[i] = __ldg(&src_gu[i]);
+        for (size_t i = (gu_n4 << 4) + tid; i < gu_w_bytes; i += stride) d_gu_b[i] = __ldg(&s_gu_b[i]);
+    } else {
+        for (size_t i = tid; i < gu_w_bytes; i += stride) d_gu_b[i] = __ldg(&s_gu_b[i]);
+    }
+
+    const uint8_t* s_dn_b = host_dn_w + (size_t)eid * dn_w_bytes;
+    uint8_t* d_dn_b = vram_dn_w + (size_t)slot * dn_w_bytes;
+    if ((((uintptr_t)s_dn_b | (uintptr_t)d_dn_b) & 15u) == 0u) {
+        const uint4* src_dn = reinterpret_cast<const uint4*>(s_dn_b);
+        uint4* dst_dn = reinterpret_cast<uint4*>(d_dn_b);
+        size_t dn_n4 = dn_w_bytes >> 4;
+        for (size_t i = tid; i < dn_n4; i += stride) dst_dn[i] = __ldg(&src_dn[i]);
+        for (size_t i = (dn_n4 << 4) + tid; i < dn_w_bytes; i += stride) d_dn_b[i] = __ldg(&s_dn_b[i]);
+    } else {
+        for (size_t i = tid; i < dn_w_bytes; i += stride) d_dn_b[i] = __ldg(&s_dn_b[i]);
+    }
+
+    if (gu_s_bytes > 0u && host_gu_s && vram_gu_s) {
+        const uint8_t* s_gs = host_gu_s + (size_t)eid * gu_s_bytes;
+        uint8_t* d_gs = vram_gu_s + (size_t)slot * gu_s_bytes;
+        if ((((uintptr_t)s_gs | (uintptr_t)d_gs) & 15u) == 0u) {
+            const uint4* src_gs4 = reinterpret_cast<const uint4*>(s_gs);
+            uint4* dst_gs4 = reinterpret_cast<uint4*>(d_gs);
+            size_t gs_n4 = gu_s_bytes >> 4;
+            for (size_t i = tid; i < gs_n4; i += stride) dst_gs4[i] = __ldg(&src_gs4[i]);
+            for (size_t i = (gs_n4 << 4) + tid; i < gu_s_bytes; i += stride) d_gs[i] = __ldg(&s_gs[i]);
+        } else {
+            for (size_t i = tid; i < gu_s_bytes; i += stride) d_gs[i] = __ldg(&s_gs[i]);
+        }
+    }
+
+    if (dn_s_bytes > 0u && host_dn_s && vram_dn_s) {
+        const uint8_t* s_ds = host_dn_s + (size_t)eid * dn_s_bytes;
+        uint8_t* d_ds = vram_dn_s + (size_t)slot * dn_s_bytes;
+        if ((((uintptr_t)s_ds | (uintptr_t)d_ds) & 15u) == 0u) {
+            const uint4* src_ds4 = reinterpret_cast<const uint4*>(s_ds);
+            uint4* dst_ds4 = reinterpret_cast<uint4*>(d_ds);
+            size_t ds_n4 = dn_s_bytes >> 4;
+            for (size_t i = tid; i < ds_n4; i += stride) dst_ds4[i] = __ldg(&src_ds4[i]);
+            for (size_t i = (ds_n4 << 4) + tid; i < dn_s_bytes; i += stride) d_ds[i] = __ldg(&s_ds[i]);
+        } else {
+            for (size_t i = tid; i < dn_s_bytes; i += stride) d_ds[i] = __ldg(&s_ds[i]);
+        }
+    }
 }
 
 /* SM-parallel alignment-safe fill from Pinned-RAM host expert into VRAM cache slot (no-op on hit) */

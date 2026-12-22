@@ -210,6 +210,8 @@ impl MultimodalRegistry {
                 }
             } else if vmt.contains("qwen")
                 || matches!(arch.family, ModelFamily::Qwen2 | ModelFamily::Qwen3)
+                || arch.is_qwen35
+                || arch.is_qwen4
                 || has_qwen_weights
             {
                 if has_qwen_weights {

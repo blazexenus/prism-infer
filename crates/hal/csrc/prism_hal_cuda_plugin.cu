@@ -100,6 +100,12 @@ static void* g_scratch_w = NULL;
 static size_t g_scratch_w_cap = 0;
 static float* g_scratch_s = NULL;
 static size_t g_scratch_s_cap = 0;
+static CgCublasLtCache g_gemm_f32_lt_cache = {};
+static void* g_gemm_lt_ws = NULL;
+static size_t g_gemm_lt_ws_bytes = 0;
+static int g_gemm_lt_ws_probed = 0;
+static float* g_gemm_h_pinned = NULL;
+static size_t g_gemm_h_pinned_cap = 0;
 
 static int g_cached_sm = 0;
 
@@ -161,11 +167,16 @@ static int cuda_probe_device(PrismHalDeviceInfo* out_info) {
     out_info->total_memory_bytes = (uint64_t)total_b;
     out_info->available_memory_bytes = (uint64_t)free_b;
 
+    int use_wddm_budget = 0;
 #ifdef _WIN32
     int is_tcc = 0;
     (void)cudaDeviceGetAttribute(&is_tcc, cudaDevAttrTccDriver, 0);
-    if (is_tcc == 0) {
-        /* Windows WDDM: reserve max(1536 MB, 8% total) and cap <= 88% total (~14.0GB on 16GB) */
+    use_wddm_budget = (is_tcc == 0) ? 1 : 0;
+#else
+    use_wddm_budget = cg_is_wsl2_runtime();
+#endif
+    if (use_wddm_budget) {
+        /* Windows WDDM / WSL2 dxg: reserve max(1536 MB, 8% total) and cap <= 88% total (~14.0GB on 16GB) */
         uint64_t wddm_reserve = ((uint64_t)total_b * 8ull) / 100ull;
         if (wddm_reserve < WDDM_MIN_RESERVE_BYTES) wddm_reserve = WDDM_MIN_RESERVE_BYTES;
         uint64_t after_reserve =
@@ -175,9 +186,6 @@ static int cuda_probe_device(PrismHalDeviceInfo* out_info) {
     } else {
         out_info->safe_mem_budget_bytes = ((uint64_t)free_b * TCC_SAFE_RATIO_NUM) / TCC_SAFE_RATIO_DEN;
     }
-#else
-    out_info->safe_mem_budget_bytes = ((uint64_t)free_b * TCC_SAFE_RATIO_NUM) / TCC_SAFE_RATIO_DEN;
-#endif
 
     int sm = prop.major * 10 + prop.minor;
     g_cached_sm = sm;
@@ -198,7 +206,7 @@ static int cuda_probe_device(PrismHalDeviceInfo* out_info) {
     } else {
         out_info->est_bandwidth_gbps = (sm >= 120) ? 960.0 : ((sm >= 89) ? 504.0 : 300.0);
     }
-    snprintf(out_info->device_name, sizeof(out_info->device_name), "%s (CUDA)", prop.name);
+    snprintf(out_info->device_name, sizeof(out_info->device_name), "%.120s (CUDA)", prop.name);
     out_info->memory_domain_kind = prop.integrated
         ? PRISM_HAL_MEMORY_DOMAIN_UNIFIED_UMA
         : PRISM_HAL_MEMORY_DOMAIN_DEDICATED_VRAM;
@@ -569,9 +577,49 @@ static int cuda_gemm_f32(
     size_t m, size_t n, size_t k, const float* a, const float* b, float* c, int trans_b
 ) {
     if (!a || !b || !c || m == 0 || n == 0 || k == 0) return -1;
-    size_t a_bytes = m * k * sizeof(float);
-    size_t b_bytes = n * k * sizeof(float);
-    size_t c_bytes = m * n * sizeof(float);
+    if (m > ((size_t)-1) / k || n > ((size_t)-1) / k || m > ((size_t)-1) / n) return -1;
+    size_t mk = m * k;
+    size_t nk = n * k;
+    size_t mn = m * n;
+    if (mk > ((size_t)-1) / sizeof(float) || nk > ((size_t)-1) / sizeof(float) ||
+        mn > ((size_t)-1) / sizeof(float)) {
+        return -1;
+    }
+
+    if (mk < 65536u && n <= 65535u / mk) {
+        for (size_t r = 0; r < m; ++r) {
+            const float* a_row = a + r * k;
+            float* c_row = c + r * n;
+            if (trans_b) {
+                for (size_t col = 0; col < n; ++col) {
+                    const float* b_row = b + col * k;
+                    float acc = 0.0f;
+                    size_t p = 0;
+                    for (; p + 4u <= k; p += 4u) {
+                        acc += a_row[p] * b_row[p] + a_row[p + 1u] * b_row[p + 1u]
+                             + a_row[p + 2u] * b_row[p + 2u] + a_row[p + 3u] * b_row[p + 3u];
+                    }
+                    for (; p < k; ++p) acc += a_row[p] * b_row[p];
+                    c_row[col] = acc;
+                }
+            } else {
+                for (size_t col = 0; col < n; ++col) c_row[col] = 0.0f;
+                for (size_t p = 0; p < k; ++p) {
+                    float av = a_row[p];
+                    const float* b_row = b + p * n;
+                    for (size_t col = 0; col < n; ++col) {
+                        c_row[col] += av * b_row[col];
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    size_t a_bytes = mk * sizeof(float);
+    size_t b_bytes = nk * sizeof(float);
+    size_t c_bytes = mn * sizeof(float);
+    ensure_cublaslt_loaded();
     PRISM_MUTEX_LOCK(&g_exec_mutex);
     cudaStream_t stream = active_stream_unlocked();
     if (!stream || ensure_scratch_unlocked(a_bytes, c_bytes, 0) != 0 ||
@@ -579,15 +627,91 @@ static int cuda_gemm_f32(
         PRISM_MUTEX_UNLOCK(&g_exec_mutex);
         return -1;
     }
-    cudaError_t err = cudaMemcpyAsync(g_scratch_x, a, a_bytes, cudaMemcpyHostToDevice, stream);
-    if (err == cudaSuccess) err = cudaMemcpyAsync(g_scratch_w, b, b_bytes, cudaMemcpyHostToDevice, stream);
+
+    const float* h_a_src = a;
+    const float* h_b_src = b;
+    float* h_c_dst = c;
+    size_t total_stage = (a_bytes <= ((size_t)-1) - b_bytes && (a_bytes + b_bytes) <= ((size_t)-1) - c_bytes)
+        ? (a_bytes + b_bytes + c_bytes) : ((size_t)-1);
+    if (total_stage <= (32ull * 1024ull * 1024ull)) {
+        if (!g_gemm_h_pinned || g_gemm_h_pinned_cap < total_stage) {
+            size_t next_cap = (total_stage < 262144u) ? 262144u : total_stage;
+            float* nb = NULL;
+            if (cudaMallocHost((void**)&nb, next_cap) == cudaSuccess) {
+                if (g_gemm_h_pinned) cudaFreeHost(g_gemm_h_pinned);
+                g_gemm_h_pinned = nb;
+                g_gemm_h_pinned_cap = next_cap;
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        if (g_gemm_h_pinned && g_gemm_h_pinned_cap >= total_stage) {
+            float* p_a = g_gemm_h_pinned;
+            float* p_b = p_a + mk;
+            float* p_c = p_b + nk;
+            memcpy(p_a, a, a_bytes);
+            memcpy(p_b, b, b_bytes);
+            h_a_src = p_a;
+            h_b_src = p_b;
+            h_c_dst = p_c;
+        }
+    }
+
+    cudaError_t err = cudaMemcpyAsync(g_scratch_x, h_a_src, a_bytes, cudaMemcpyHostToDevice, stream);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(g_scratch_w, h_b_src, b_bytes, cudaMemcpyHostToDevice, stream);
     if (err == cudaSuccess) {
-        dim3 block(16, 16);
-        dim3 grid((unsigned)((n + 15u) / 16u), (unsigned)((m + 15u) / 16u));
-        k_gemm_f32<<<grid, block, 0, stream>>>(m, n, k, g_scratch_x, (const float*)g_scratch_w, g_scratch_y, trans_b);
-        err = cudaGetLastError();
-        if (err == cudaSuccess) err = cudaMemcpyAsync(c, g_scratch_y, c_bytes, cudaMemcpyDeviceToHost, stream);
+        int lt_ok = 0;
+        if (g_cublaslt.ready && m <= 0xFFFFFFFFu && n <= 0xFFFFFFFFu && k <= 0xFFFFFFFFu) {
+            if (!g_gemm_lt_ws_probed) {
+                g_gemm_lt_ws_probed = 1;
+                size_t ws_req = 4ull * 1024ull * 1024ull;
+                if (cudaMalloc(&g_gemm_lt_ws, ws_req) == cudaSuccess) {
+                    g_gemm_lt_ws_bytes = ws_req;
+                } else {
+                    g_gemm_lt_ws = NULL;
+                    g_gemm_lt_ws_bytes = 0;
+                    (void)cudaGetLastError();
+                }
+            }
+            const int lt_trans_a = trans_b ? PRISM_CUBLAS_OP_T : PRISM_CUBLAS_OP_N;
+            const CgCublasLtCacheEntry* entry = cg_cublaslt_cache_get_ex(
+                &g_gemm_f32_lt_cache,
+                (uint32_t)n, (uint32_t)k, (uint32_t)m, (uint32_t)n,
+                PRISM_CUDA_R_32F, PRISM_CUDA_R_32F, PRISM_CUBLAS_COMPUTE_32F,
+                lt_trans_a, PRISM_CUBLAS_OP_N, g_gemm_lt_ws_bytes, NULL, NULL);
+            if (entry) {
+                float alpha = 1.0f;
+                float beta = 0.0f;
+                if (g_cublaslt.matmul(
+                        g_cublaslt.handle, entry->op_desc,
+                        &alpha,
+                        g_scratch_w, entry->a_desc,
+                        g_scratch_x, entry->b_desc,
+                        &beta,
+                        g_scratch_y, entry->c_desc,
+                        g_scratch_y, entry->c_desc,
+                        &entry->algo,
+                        g_gemm_lt_ws, g_gemm_lt_ws_bytes,
+                        stream) == 0) {
+                    lt_ok = 1;
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+        }
+        if (!lt_ok) {
+            dim3 block(PRISM_GEMM_F32_TILE, PRISM_GEMM_F32_TILE);
+            dim3 grid((unsigned)((n + PRISM_GEMM_F32_TILE - 1u) / PRISM_GEMM_F32_TILE),
+                      (unsigned)((m + PRISM_GEMM_F32_TILE - 1u) / PRISM_GEMM_F32_TILE));
+            k_gemm_f32<<<grid, block, 0, stream>>>(
+                m, n, k, g_scratch_x, (const float*)g_scratch_w, g_scratch_y, trans_b);
+            err = cudaGetLastError();
+        }
+        if (err == cudaSuccess) err = cudaMemcpyAsync(h_c_dst, g_scratch_y, c_bytes, cudaMemcpyDeviceToHost, stream);
         if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+        if (err == cudaSuccess && h_c_dst != c) {
+            memcpy(c, h_c_dst, c_bytes);
+        }
     }
     PRISM_MUTEX_UNLOCK(&g_exec_mutex);
     return err == cudaSuccess ? 0 : -1;
@@ -1220,6 +1344,7 @@ static const PrismHalVTable g_cuda_vtable = {
 };
 
 #include "cuda/cuda_graph_runtime.cuh"
+#include "cuda/cuda_encoder_graph.cuh"
 
 extern "C" PRISM_HAL_EXPORT const PrismHalVTable* prism_hal_plugin_vtable(void) {
     return &g_cuda_vtable;
@@ -1389,9 +1514,105 @@ extern "C" PRISM_HAL_EXPORT int prism_cuda_graph_set_external_moe_provider(
     return cg_set_external_moe_provider(model_handle, fetch_fn, release_fn, user_ctx);
 }
 
+extern "C" PRISM_HAL_EXPORT int prism_cuda_graph_set_external_moe_provider_v2(
+    uint64_t model_handle,
+    const PrismExternalMoeProviderV2Desc* desc
+) {
+    return cg_set_external_moe_provider_v2(model_handle, desc);
+}
+
 extern "C" PRISM_HAL_EXPORT int prism_cuda_graph_attach_qsa_layer(
     uint64_t model_handle,
     const PrismQsaLayerDesc* desc
 ) {
     return cg_attach_qsa_layer(model_handle, desc);
+}
+
+extern "C" PRISM_HAL_EXPORT int32_t prism_cuda_graph_forward_batch_tokens(
+    PrismMetalGraphHandle handle,
+    const uint32_t* token_ids,
+    const uint32_t* positions,
+    const uint32_t* kv_slots,
+    uint32_t num_tokens,
+    const float* ple_tok_batch_opt,
+    const PrismMetalSampleParams* sample_params_opt,
+    float* out_logits_opt,
+    uint32_t* out_tokens
+) {
+    return cg_forward_batch_tokens(
+        handle, token_ids, positions, kv_slots, num_tokens,
+        ple_tok_batch_opt, sample_params_opt, out_logits_opt, out_tokens);
+}
+
+extern "C" PRISM_HAL_EXPORT int32_t prism_cuda_graph_attach_ple_table(
+    PrismMetalGraphHandle handle,
+    const uint8_t* table_bytes,
+    size_t table_byte_len,
+    uint32_t num_rows,
+    uint32_t ggml_type,
+    float embed_scale
+) {
+    return cg_attach_ple_table(handle, table_bytes, table_byte_len, num_rows, ggml_type, embed_scale);
+}
+
+extern "C" PRISM_HAL_EXPORT int32_t prism_cuda_graph_attach_embed_ggml(
+    PrismMetalGraphHandle handle,
+    const uint8_t* raw_table,
+    size_t raw_bytes,
+    uint32_t ggml_type,
+    uint32_t reuse_lm_head
+) {
+    return cg_attach_embed_ggml(handle, raw_table, raw_bytes, ggml_type, reuse_lm_head);
+}
+
+extern "C" PRISM_HAL_EXPORT int32_t prism_cuda_graph_submit_token_sampled(
+    PrismMetalGraphHandle handle,
+    uint32_t token_id,
+    uint32_t pos,
+    const PrismMetalSampleParams* params
+) {
+    return cg_submit_token_sampled(handle, token_id, pos, params);
+}
+
+extern "C" PRISM_HAL_EXPORT int32_t prism_cuda_graph_await_token_sampled(
+    PrismMetalGraphHandle handle,
+    uint32_t* out_token,
+    uint8_t* out_nan_flag
+) {
+    return cg_await_token_sampled(handle, out_token, out_nan_flag);
+}
+
+extern "C" PRISM_HAL_EXPORT int32_t prism_cuda_graph_cancel_pending_async(
+    PrismMetalGraphHandle handle
+) {
+    return cg_cancel_pending_async(handle);
+}
+
+extern "C" PRISM_HAL_EXPORT int32_t prism_cuda_graph_configure_phase2(
+    PrismMetalGraphHandle handle,
+    const PrismPhase2Config* cfg,
+    PrismPhase2Status* out_status_opt
+) {
+    return cg_configure_phase2(handle, cfg, out_status_opt);
+}
+
+extern "C" PRISM_HAL_EXPORT int32_t prism_cuda_graph_enable_paged_kv(
+    PrismMetalGraphHandle handle,
+    uint32_t block_size,
+    uint32_t num_physical_blocks
+) {
+    return cg_enable_paged_kv(handle, block_size, num_physical_blocks);
+}
+
+extern "C" PRISM_HAL_EXPORT int32_t prism_cuda_graph_forward_varlen_batch(
+    PrismMetalGraphHandle handle,
+    const PrismVarlenBatchDesc* desc,
+    float* out_logits_opt,
+    uint32_t* out_tokens
+) {
+    return cg_forward_varlen_batch(handle, desc, out_logits_opt, out_tokens);
+}
+
+extern "C" PRISM_HAL_EXPORT const PrismEncoderGraphVTable* prism_hal_encoder_graph_vtable(void) {
+    return &g_cuda_encoder_vtable;
 }

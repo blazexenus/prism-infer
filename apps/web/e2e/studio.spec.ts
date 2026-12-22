@@ -86,8 +86,8 @@ async function installStudioDaemonMocks(page: Page) {
       contentType: "application/json",
       body: JSON.stringify({
         status: "ok",
-        version: "0.1.0-alpha2",
-        engine_version: "0.1.0-alpha2",
+        version: "0.1.0",
+        engine_version: "0.1.0",
         format_version: 3,
         backend: "cpu",
         active_backends: ["cpu"],
@@ -112,8 +112,8 @@ async function installStudioDaemonMocks(page: Page) {
       contentType: "application/json",
       body: JSON.stringify({
         status: "healthy",
-        version: "0.1.0-alpha2",
-        engine_version: "0.1.0-alpha2",
+        version: "0.1.0",
+        engine_version: "0.1.0",
         format_version: 3,
         backend: "cpu",
         dispatchable: true,
@@ -161,7 +161,7 @@ async function installStudioDaemonMocks(page: Page) {
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({
-        engine_version: "0.1.0-alpha2",
+        engine_version: "0.1.0",
         format_version: 3,
         device: {
           abi_version: 210,
@@ -196,8 +196,8 @@ async function installStudioDaemonMocks(page: Page) {
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({
-        version: "0.1.0-alpha2",
-        engine_version: "0.1.0-alpha2",
+        version: "0.1.0",
+        engine_version: "0.1.0",
         format_version: 3,
         backend: "cpu",
         device_name: "Mock Studio CPU",
@@ -226,7 +226,7 @@ async function installStudioDaemonMocks(page: Page) {
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({
-        engine_version: "0.1.0-alpha2",
+        engine_version: "0.1.0",
         format_version: 3,
         uptime_secs: 42,
         tiers: {

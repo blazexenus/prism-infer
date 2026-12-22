@@ -247,10 +247,105 @@ __global__ __launch_bounds__(128, 4) void ck_moe_down_reduce_quant(
     if (lane == 0u) Out[r] = sum;
 }
 
+/* Generic Cached MoE Gate+Up (GGML / W8 / FP8 / NVFP4 / W4):
+ * slot_map[k] >= 0  -> read VRAM ExpertCachePool slot
+ * slot_map[k] == -1 -> read Pinned-RAM Host_W[eid]
+ * slot_map[k] <= -2 -> read staged/HOST_STAGE Host_W[-slot - 2] */
+__global__ __launch_bounds__(128, 4) void ck_moe_gate_up_quant_cached(
+    const float* __restrict__ X,
+    const uint8_t* __restrict__ Vram_W,
+    const void* __restrict__ Vram_S,
+    const uint8_t* __restrict__ Host_W,
+    const void* __restrict__ Host_S,
+    const uint32_t* __restrict__ top_idx,
+    const int32_t* __restrict__ slot_map,
+    float* __restrict__ Out,
+    uint32_t mi,
+    uint32_t in_dim,
+    uint32_t gs,
+    size_t w_row_bytes,
+    size_t s_row_bytes,
+    uint32_t mode,
+    uint32_t ggml_kind,
+    uint32_t act_kind,
+    float swiglu_limit
+) {
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t r = blockIdx.x * 4u + warp;
+    if (r >= mi) return;
+    if (mode == PRISM_METAL_QUANT_GGML && w_row_bytes == 0u) return;
+    uint32_t k_slot = blockIdx.y;
+    int32_t slot = __ldg(&slot_map[k_slot]);
+    const uint8_t* base_w = (slot >= 0) ? Vram_W : Host_W;
+    const void* base_s = (slot >= 0) ? Vram_S : Host_S;
+    uint32_t idx = (slot >= 0)
+        ? (uint32_t)slot
+        : ((slot <= -2) ? (uint32_t)(-slot - 2) : __ldg(&top_idx[k_slot]));
+    size_t exp_w = (size_t)idx * (size_t)(2u * mi) * w_row_bytes;
+    size_t exp_s = (size_t)idx * (size_t)(2u * mi) * s_row_bytes;
+    const uint8_t* wg = base_w + exp_w + (size_t)r * w_row_bytes;
+    const uint8_t* wu = base_w + exp_w + (size_t)(mi + r) * w_row_bytes;
+    const void* sg = (s_row_bytes && base_s) ? (const void*)((const uint8_t*)base_s + exp_s + (size_t)r * s_row_bytes) : NULL;
+    const void* su = (s_row_bytes && base_s) ? (const void*)((const uint8_t*)base_s + exp_s + (size_t)(mi + r) * s_row_bytes) : NULL;
+
+    float g = cg_warp_sum(cg_quant_dot_row_lane(mode, ggml_kind, X, wg, sg, in_dim, gs, lane));
+    float u = cg_warp_sum(cg_quant_dot_row_lane(mode, ggml_kind, X, wu, su, in_dim, gs, lane));
+    if (lane == 0u) {
+        Out[(size_t)k_slot * mi + r] = cg_moe_act_mul(g, u, act_kind, swiglu_limit);
+    }
+}
+
+/* Generic Cached MoE Down + Weighted Reduce (GGML / W8 / FP8 / NVFP4 / W4) */
+__global__ __launch_bounds__(128, 4) void ck_moe_down_reduce_quant_cached(
+    const float* __restrict__ Act_all,
+    const uint8_t* __restrict__ Vram_W,
+    const void* __restrict__ Vram_S,
+    const uint8_t* __restrict__ Host_W,
+    const void* __restrict__ Host_S,
+    const uint32_t* __restrict__ top_idx,
+    const int32_t* __restrict__ slot_map,
+    const float* __restrict__ top_w,
+    float* __restrict__ Out,
+    uint32_t out_dim,
+    uint32_t in_dim,
+    uint32_t gs,
+    size_t w_row_bytes,
+    size_t s_row_bytes,
+    uint32_t mode,
+    uint32_t ggml_kind,
+    uint32_t top_k
+) {
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t r = blockIdx.x * 4u + warp;
+    if (r >= out_dim) return;
+    if (mode == PRISM_METAL_QUANT_GGML && w_row_bytes == 0u) return;
+
+    float sum = 0.0f;
+    for (uint32_t ks = 0u; ks < top_k; ++ks) {
+        int32_t slot = __ldg(&slot_map[ks]);
+        const uint8_t* base_w = (slot >= 0) ? Vram_W : Host_W;
+        const void* base_s = (slot >= 0) ? Vram_S : Host_S;
+        uint32_t idx = (slot >= 0)
+            ? (uint32_t)slot
+            : ((slot <= -2) ? (uint32_t)(-slot - 2) : __ldg(&top_idx[ks]));
+        float ew = __ldg(&top_w[ks]);
+        const float* x_k = Act_all + (size_t)ks * in_dim;
+        const uint8_t* wr = base_w + ((size_t)idx * out_dim + r) * w_row_bytes;
+        const void* sr = (s_row_bytes && base_s)
+            ? (const void*)((const uint8_t*)base_s + ((size_t)idx * out_dim + r) * s_row_bytes)
+            : NULL;
+        sum = fmaf(cg_quant_dot_row_lane(mode, ggml_kind, x_k, wr, sr, in_dim, gs, lane), ew, sum);
+    }
+    sum = cg_warp_sum(sum);
+    if (lane == 0u) Out[r] = sum;
+}
+
 __global__ __launch_bounds__(256, 2) void ck_vec_add_f32(
-    const float* __restrict__ a,
-    const float* __restrict__ b,
-    float* __restrict__ dst,
+    const float* a,
+    const float* b,
+    float* dst,
     uint32_t n
 ) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -388,6 +483,66 @@ __global__ __launch_bounds__(256, 2) void ck_moe_batch_scatter_add(
         for (uint32_t c = threadIdx.x; c < hidden_size; c += blockDim.x) {
             dst[c] = fmaf(src[c], w, dst[c]);
         }
+    }
+}
+
+/* Single-block GPU-side MoE routing bucket sort (eliminates top_idx/top_w D2H, host sort, and bucket H2D).
+ * Output layout of `packed`: packed[0] = n_active; for a in [0..n_active):
+ *   packed[1 + 3*a + 0] = eid, packed[1 + 3*a + 1] = off, packed[1 + 3*a + 2] = count. */
+__global__ __launch_bounds__(256, 1) void ck_moe_gpu_bucket_sort(
+    const uint32_t* __restrict__ top_idx,
+    const float* __restrict__ top_w,
+    uint32_t* __restrict__ bucket_tok,
+    float* __restrict__ bucket_w,
+    uint32_t* __restrict__ packed,
+    uint32_t batch_size,
+    uint32_t tk,
+    uint32_t ne
+) {
+    if (blockIdx.x != 0u || ne == 0u || ne > 1024u || tk == 0u) return;
+    __shared__ uint32_t s_counts[1024];
+    __shared__ uint32_t s_cursor[1024];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t bt_count = batch_size * tk;
+
+    for (uint32_t e = tid; e < ne; e += blockDim.x) {
+        s_counts[e] = 0u;
+    }
+    __syncthreads();
+
+    for (uint32_t i = tid; i < bt_count; i += blockDim.x) {
+        uint32_t eid = top_idx[i];
+        if (eid >= ne) eid = 0u;
+        atomicAdd(&s_counts[eid], 1u);
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint32_t n_active = 0u;
+        uint32_t running_off = 0u;
+        for (uint32_t e = 0u; e < ne; ++e) {
+            uint32_t cnt = s_counts[e];
+            s_cursor[e] = running_off;
+            if (cnt > 0u) {
+                uint32_t base = 1u + 3u * n_active;
+                packed[base + 0u] = e;
+                packed[base + 1u] = running_off;
+                packed[base + 2u] = cnt;
+                n_active++;
+                running_off += cnt;
+            }
+        }
+        packed[0] = n_active;
+    }
+    __syncthreads();
+
+    for (uint32_t i = tid; i < bt_count; i += blockDim.x) {
+        uint32_t eid = top_idx[i];
+        if (eid >= ne) eid = 0u;
+        uint32_t pos = atomicAdd(&s_cursor[eid], 1u);
+        bucket_tok[pos] = i / tk;
+        bucket_w[pos] = top_w[i];
     }
 }
 

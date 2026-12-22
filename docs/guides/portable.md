@@ -72,7 +72,7 @@ curl -fsS http://127.0.0.1:18100/v1/chat/completions \
 - 普通与流式对话均支持 `enable_thinking`，显式布尔值优先于 `reasoning_effort`，`none` 表示关闭思考。开启思考时，较小的 `max_tokens` 预算可能全部用于 `reasoning_content`（需模型模板支持）。
 - `residency = "on_demand"` 启动时只登记模型，首个请求触发加载。设置 `idle_unload_secs` 后，后台确认无在途请求才开始空闲计时；未设置时不自动卸载。
 - `mtp_steps = "auto"` 上限为 3，`"0"` 关闭，`"1"` 至 `"7"` 指定草稿上限；实际是否生效取决于模型与后端，分页卸载路径不启用。
-- 前缀缓存默认隔离策略由 `[cache].default_salt_policy` 控制（默认 `loopback_shared` 在回环监听下共享本地前缀，可选 `api_key_scoped` 按 API Key `scope` 共享，或 `request_local` 强制逐请求隔离且不写入 `ExactCache`）。无鉴权的非回环监听会自动隔离匿名请求；调用方也可显式传入 `x-prism-cache-salt`、`prompt_cache_key` 或 Anthropic `cache_control` 指定复用域，而高密硬锁 `X-Prism-No-Disk-Cache=true` 在未显式传入 `x-prism-cache-salt` 时会强制落入 `request_local` 隔离。可通过 `usage.prompt_tokens_details.cached_tokens` 核对命中。多槽位前缀切换仍为单序列 GPU 解码；压力回收覆盖可释放的 KV 余量及空闲槽位，活跃序列整体换出和重算待后续实现。
+- 前缀缓存默认隔离策略由 `[cache].default_salt_policy` 控制（默认 `loopback_shared` 在回环监听下共享本地前缀，可选 `api_key_scoped` 按 API Key `scope` 共享，或 `request_local` 强制逐请求隔离且不写入 `ExactCache`）。无鉴权的非回环监听会自动隔离匿名请求；调用方也可显式传入 `x-prism-cache-salt`、`prompt_cache_key` 或 Anthropic `cache_control` 指定复用域，而高密硬锁 `X-Prism-No-Disk-Cache=true` 在未显式传入 `x-prism-cache-salt` 时会强制落入 `request_local` 隔离。可通过 `usage.prompt_tokens_details.cached_tokens` 核对命中。Metal 与 CUDA 后端已支持 Phase 2 Continuous Varlen Batching（最高 64 并发序列）、CoW PagedKV 分页复用与 Tiled FA2/Split-K 注意力（Vulkan 仍为单序列稠密路径）；压力回收覆盖可释放的 KV 余量及空闲块/槽位，活跃序列整体换出和重算待后续实现。
 
 ## 4. 维护者复测
 

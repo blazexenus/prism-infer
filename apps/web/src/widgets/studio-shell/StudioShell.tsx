@@ -42,8 +42,7 @@ const ROUTE_ICONS: Record<StudioRouteId, typeof SquareTerminal> = {
   deploy: Settings2,
 };
 
-const APP_FALLBACK_VERSION =
-  typeof __PRISM_VERSION__ !== "undefined" ? __PRISM_VERSION__ : "0.1.0-alpha2";
+const APP_FALLBACK_VERSION = typeof __PRISM_VERSION__ !== "undefined" ? __PRISM_VERSION__ : "0.1.0";
 
 /** End-cloud isomorphic pure monochrome workspace shell with top probe bar, left rail, and status footer. */
 export function StudioShell({ activeRoute, onSelectRoute, navItems, children }: StudioShellProps) {

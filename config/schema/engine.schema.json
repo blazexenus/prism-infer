@@ -53,6 +53,12 @@
         "api_keys": [],
         "studio_allowed_roots": []
       }
+    },
+    "cache": {
+      "$ref": "#/$defs/CacheConfig",
+      "default": {
+        "default_salt_policy": "loopback_shared"
+      }
     }
   },
   "additionalProperties": false,
@@ -140,6 +146,24 @@
           "minimum": 0
         },
         "moe_pinned_gb": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "vram_budget_mb": {
+          "description": "Optional hard VRAM budget override in MiB (also read from `PRISM_VRAM_BUDGET_MB`).\nCaps safe VRAM budget for deterministic offload testing or multi-tenant isolation.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "pinned_ram_budget_mb": {
+          "description": "Optional hard host pinned-RAM budget override in MiB for MoE expert staging\n(also read from `PRISM_PINNED_RAM_BUDGET_MB`).",
           "type": [
             "integer",
             "null"
@@ -550,6 +574,25 @@
       "enum": [
         "inference",
         "admin"
+      ]
+    },
+    "CacheConfig": {
+      "description": "`[cache]` prefix-cache isolation configuration.",
+      "type": "object",
+      "properties": {
+        "default_salt_policy": {
+          "$ref": "#/$defs/DefaultSaltPolicy",
+          "default": "loopback_shared"
+        }
+      }
+    },
+    "DefaultSaltPolicy": {
+      "description": "Default prefix-cache isolation salt policy when a request omits explicit `cache_salt`.",
+      "type": "string",
+      "enum": [
+        "loopback_shared",
+        "api_key_scoped",
+        "request_local"
       ]
     }
   }

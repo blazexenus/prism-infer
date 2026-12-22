@@ -202,6 +202,22 @@ impl ContinuousBatchPlanner {
     }
 
     #[must_use]
+    pub fn active_decode_count(&self) -> usize {
+        self.sequences
+            .values()
+            .filter(|s| s.phase == SequenceExecPhase::Decoding)
+            .count()
+    }
+
+    #[must_use]
+    pub fn active_prefill_count(&self) -> usize {
+        self.sequences
+            .values()
+            .filter(|s| s.phase == SequenceExecPhase::Prefilling)
+            .count()
+    }
+
+    #[must_use]
     pub fn swapped_count(&self) -> usize {
         self.sequences
             .values()

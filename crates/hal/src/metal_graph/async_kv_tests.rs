@@ -27,7 +27,10 @@ fn make_test_stub(plugin: bool, kv_slot_count: u32) -> MetalCausalGraph {
         kv_cache_dtype: PRISM_KV_DTYPE_INT8,
         kv_slot_count,
         qwen4_attached: AtomicBool::new(false),
+        has_gpu_ple_table: AtomicBool::new(false),
+        has_gpu_embed_ggml: AtomicBool::new(false),
         qwen4_ple_embed_dim: AtomicUsize::new(0),
+        qwen4_ple_total_embed_dim: AtomicUsize::new(0),
         plugin: plugin.then_some((None, ptr::null())),
         external_moe_ctx: Mutex::new(None),
     }

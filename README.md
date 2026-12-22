@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 A local LLM inference engine and desktop app written in Rust. Single binary (`prism`), single config file (`engine.toml`), no database or external services required.
 
-`prism-infer` is currently at **`0.1.0-alpha2`** (pre-release). You can run models directly from the terminal, expose OpenAI- and Anthropic-compatible HTTP APIs, or use the built-in Studio UI (embedded in `/dashboard` or packaged as a native desktop app).
+`prism-infer` is currently at **`0.1.0`**. You can run models directly from the terminal, expose OpenAI- and Anthropic-compatible HTTP APIs, or use the built-in Studio UI (embedded in `/dashboard` or packaged as a native desktop app).
 
 ## Download & Run
 
@@ -36,21 +36,60 @@ Extract the archive and run `prism` (`prism.exe` on Windows) directly—there ar
 
 ## Supported Hardware
 
-| Backend | Status (`0.1.0-alpha2`) | Notes |
+| Backend | Status (`0.1.0`) | Notes |
 | :--- | :--- | :--- |
-| **Apple Silicon (Metal)** | Supported | Built-in. Uses Metal 4 where available with Metal 3 fallback on M1–M4; supports GGUF, Safetensors, FP8/NVFP4, MoE (up to 1024E), GDN, Gemma 4, and full Qwen4 (HC/GDN/PLE/QSA + batched prefill). |
-| **NVIDIA CUDA** | Supported | Dynamic plugins (`cuda13` for R580+ / CUDA 13+, `cuda12` for CUDA 12.x, plus legacy fallback), selected automatically from the host driver. Covers `sm_75` through `sm_120a` including Qwen4 QSA/batched prefill and >256E MoE; no host CUDA Toolkit install needed. |
+| **Apple Silicon (Metal)** | Supported | Built-in. Uses Metal 4 where available with Metal 3 fallback on M1–M4; supports GGUF, Safetensors, FP8/NVFP4, MoE (up to 1024E) with Over-Memory Tiered MoE async lookahead prefetching, GDN, Gemma 4, Qwen4 (HC/GDN/PLE/QSA + batched prefill), Phase 2 Continuous Varlen Batching (up to 64 seqs, CoW PagedKV, Tiled FA2/Split-K), and Resident GPU Bidirectional Encoder. |
+| **NVIDIA CUDA** | Supported | Dynamic plugins (`cuda13` for R580+ / CUDA 13+, `cuda12` for CUDA 12.x, plus legacy fallback), selected automatically from the host driver. Covers `sm_75` through `sm_120a` including Qwen4 QSA/batched prefill, >256E Over-Memory Tiered MoE with async lookahead prefetching, Phase 2 Continuous Varlen Batching (up to 64 seqs, CoW PagedKV, Tiled FA2/Split-K), and Resident GPU Bidirectional Encoder; no host CUDA Toolkit install needed. |
 | **Vulkan** | Practical / Beta | Dynamic plugin with no Vulkan SDK dependency. Fine-grained per-model locks, optional FP16/INT8 KV cache, and dense models (including attention bias); MoE/GDN/PLE/QSA fall back to CPU. |
 | **CPU** | Supported | Built-in with runtime SIMD dispatch (`AVX-512 VNNI`, `AVX2`, `ARM64 NEON`). |
 | **ROCm / Ascend / NPU** | Planned | Config enum reserved; no runtime plugins yet. |
-| **Multi-GPU / `B > 1` GPU batching** | Planned | Current release targets single-GPU + RAM/NVMe tiering and single-sequence active GPU decode (with multi-slot KV prefix switching). |
+| **Multi-GPU Parallelism** | Planned | Current release targets single-GPU + RAM/NVMe tiering with Phase 2 Continuous Varlen Batching (up to 64 concurrent seqs, CoW PagedKV, Tiled FA2/Split-K), Resident GPU Bidirectional Encoder, and Over-Memory Tiered MoE async lookahead prefetching; multi-GPU tensor/pipeline parallelism is planned. |
+
+## Benchmarks
+
+Measured end-to-end on real hardware with GGUF models (`max_tokens=128`, pure decode `tok/s`; `vLLM` / `SGLang` run AWQ MARLIN on WSL2; `vllm-mlx` runs native MLX 4-bit on macOS).
+
+### NVIDIA RTX 5080 16 GB (Windows CUDA 13.5 & WSL2 Linux CUDA 13.0)
+
+| Workload | `prism-infer` (Win CUDA) | `prism-infer` (WSL2 Linux) | `llama.cpp` (Win CUDA) | `vLLM 0.35` (WSL2 AWQ) | `SGLang 1.0` (WSL2 AWQ) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen3.5-4B` `c=1`** | **`193.8 tok/s`** (`36.4ms` TTFT) | **`189.9 tok/s`** | `151.3` (`27.1ms`) | `186.1` (`22.5ms`) | `179.8` |
+| **`Qwen3.5-4B` `c=4`** | **`534.1 tok/s`** | `438.4 tok/s` | `509.6` | `691.2` | `663.0` |
+| **`Qwen3.5-4B` `c=16`** | **`1,061.8 tok/s`** | `720.2` (`735.5`*) | — | `2,251.0` | `818.7` |
+| **`gemma-4-E4B` `c=1`** | **`133.4 tok/s`** (`10.2ms` TTFT) | **`140.3 tok/s`** (`21.9ms`) | `136.2` (`54.8ms`) | Failed to start | — |
+| **`gemma-4-E4B` `c=32`** | **`1,257.3 tok/s`** (`57.9ms` TTFT) | `937.5` (`958.0`*) | `1,167.5` (`652.6ms`) | — | — |
+| **`gemma-4-31B` Dense Offload (`c=1`)** | **`8.14–8.39 tok/s`** (load `16.7s`) | — | `7.84 tok/s` | `0.88 tok/s` (load `133.2s`) | — |
+| **`Qwen4-35B-A3B` MoE Offload (`c=1`)** | **`16.71–17.58 tok/s`** (load `7.25s`) | — | `~10.3 tok/s` | Unsupported | — |
+| **`bge-m3-Q8_0` `batch=32` / `c=8`** | **`1,216–1,712 texts/s`** / **`641.2 req/s`** | **`1,184.7 texts/s`** / **`584.2 req/s`** | `563.1 texts/s` / `295.0 req/s` | — | — |
+| **`Qwen3-Embedding-0.6B` `batch=32`** | **`841.1 texts/s`** | — | `102.4 texts/s` | — | — |
+
+*\* Non-greedy batched async sampling (`temperature=0.7, top_p=0.9`); `gemma-4-E4B` `c=32` on Native Windows reaches `1,167.7 tok/s` under `temperature=0.7`.*
+
+### Apple M5 Pro (64 GB UMA · Metal 4)
+
+| Workload | `prism-infer` (Metal 4 GGUF) | `vllm-mlx v0.6.0` (MLX 4-bit) | Notes |
+| :--- | :---: | :---: | :--- |
+| **`Qwen3.5-4B` `c=1`** | **`69.1–73.4 tok/s`** (`114ms` TTFT) | `72.3 tok/s` (`355ms` TTFT) | Parity on decode, **3.1× lower TTFT** |
+| **`Qwen3.5-4B` `c=4 / c=8 / c=16`** | `202.6 / 309.9 / 400.3 tok/s` | `258.2 / 454.6 / 747.0 tok/s` | Native MLX 4-bit leads at high batch |
+| **`gemma-4-31B` `c=1 / c=4 / c=8`** | **`13.40 / 36.85 / 51.13 tok/s`** | `15.11 / 52.61 / —` | Adaptive In-Place Repack saves `16.76 GB` UMA |
+| **`Qwen4-35B-A3B` `c=1 / c=4 / c=8`** | **`37.4 / 40.2 / 40.5 tok/s`** | Unsupported | 16-slot `q4_ple` Varlen batching |
+| **`bge-m3-Q8_0` `batch=32` / `c=8`** | **`1,010.8 texts/s`** / **`531.0 req/s`** | Unsupported | Resident GPU Bidirectional Encoder + Tiled FA2 |
+
+**Over-Memory 122B MoE Offload (`Qwen3.5-122B-A10B-Q4_K_M`, 72 GB weights on 64 GB UMA):**
+
+| Engine | Model Load | `c=1` Decode | `c=4` Aggregate Decode | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **`prism-infer` (`0.1.0`)** | **`8.31 s`** | **`6.41 tok/s`** | **`7.56 tok/s`** | `~22 GB` RSS, ABI V2 async lookahead prefetch |
+| `llama.cpp b12977 (cpu_moe_cache)` | `175.6 s` | `1.95 tok/s` | — | `prism-infer` **3.29× faster**, **21.1× faster load** |
+| `koboldcpp v1.126.2 (moecpu)` | `82.2 s` | `1.94 tok/s` | — | `prism-infer` **3.30× faster**, **9.9× faster load** |
+| `ik_llama.cpp (ot_exps_cpu)` | `136.6 s` | `1.20 tok/s` | — | `prism-infer` **5.34× faster**, **16.4× faster load** |
 
 ## What It Includes
 
 - **One binary for server and CLI**: `prism serve` runs the HTTP gateway; `run`, `chat`, `info`, `bench`, `embed`, `rerank`, `ps`, `load`, `unload`, `pull`, and `doctor` work directly from the terminal. Commands that take a model target run in-process when given a local model file path, or talk to a running `prism` daemon when given a model ID.
 - **OpenAI & Anthropic endpoints**: `/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/rerank`, `/v1/files`, `/v1/batches`, and `/v1/messages` (streaming SSE, tool calling, structured outputs, multimodal).
 - **Runtime model management**: Hot-load, hot-unload, declarative pool reconciliation, and `always` / `on_demand` residency (with optional idle unloading) via `/admin/v1/*`.
-- **Scheduling & KV caching**: Priority and prefix-aware dispatch, chunked prefill, selectable KV cache precision (`int8` / `fp16` / `fp8`), and tiered VRAM / RAM / NVMe prefix caching.
+- **Scheduling & KV caching**: Priority and prefix-aware dispatch, Phase 2 Continuous Varlen Batching (up to 64 concurrent sequences on Metal/CUDA), CoW PagedKV with Tiled FA2/Split-K attention, chunked prefill, selectable KV cache precision (`int8` / `fp16` / `fp8`), and tiered VRAM / RAM / NVMe prefix caching.
 - **Built-in Studio UI**: Minimal monochrome web UI (`/dashboard`) and Tauri 2 desktop app (`apps/desktop`) for model management, hardware status, and stateless chat testing.
 
 ## CLI Examples
@@ -83,7 +122,7 @@ HF_TOKEN=hf_xxx prism pull --source huggingface --repo Qwen/Qwen3-4B-GGUF \
 
 ## Building from Source
 
-Requires Rust `1.99.1` (pinned in [rust-toolchain.toml](rust-toolchain.toml); MSRV `1.94.1`), Node.js `24+`, `pnpm@11.3.0`, and Python `3.11+` (stdlib only).
+Requires Rust `1.99.1` (pinned in [rust-toolchain.toml](rust-toolchain.toml); MSRV `1.94.1`), Node.js `24+`, and `pnpm@11.3.0`.
 
 ```sh
 # Start the server with the default localhost config (127.0.0.1:18100, no preloaded models)
@@ -145,7 +184,7 @@ All Rust crates forbid `unsafe` code except `crates/hal`, which isolates native 
 | `pnpm dev:desktop` | Start Vite (if needed) and launch the Tauri desktop shell |
 | `pnpm build:desktop` | Build Web Studio and release `prism-desktop` |
 | `pnpm openapi:sync` | Export OpenAPI schema and regenerate `packages/sdk` |
-| `pnpm lint` | Run Biome, `scripts/check_arch.py`, and `cargo clippy --workspace --all-targets -- -D warnings` |
+| `pnpm lint` | Run Biome, `cargo xtask check-arch`, and `cargo clippy --workspace --all-targets -- -D warnings` |
 | `pnpm typecheck` | Type-check `apps/web` and `packages/sdk` |
 | `pnpm test` | Run Rust (`cargo nextest`) and JS tests |
 | `pnpm clean:cache` | Trim Cargo build cache (`cargo sweep --maxsize 15GB`) and pnpm store |

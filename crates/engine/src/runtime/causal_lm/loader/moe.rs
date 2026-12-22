@@ -20,7 +20,7 @@ use super::super::types::{
     DenseMlp, FusedExpertMlp, FusedSparseMoeMlp, Gemma4ParallelMoeMlp, GgufExpertMmapMeta,
     MlpBlock, NvmePagedMoeMeta, SparseMoeMlp,
 };
-use super::{load_linear, opt_read_f32, read_norm_weight};
+use super::{load_linear_with_resident, opt_read_f32, read_norm_weight, should_eager_register_resident};
 
 #[derive(Default)]
 pub(super) struct NvmeGgufExpertCollector {
@@ -93,7 +93,7 @@ fn load_dense_mlp(
             let up_w = store.read_f32_slice(&gu_weight_name, half_elems, half_elems)?;
             LinearLayer::from_f32(device, inter, in_dim, up_w, up_b, quant)?
         };
-        let down_proj = load_linear(store, device, &format!("{p}.mlp.down_proj"), quant)?;
+        let down_proj = load_linear_with_resident(store, device, &format!("{p}.mlp.down_proj"), quant, should_eager_register_resident(device))?;
         return Ok(MlpBlock::Dense(DenseMlp {
             gate_proj,
             up_proj,
@@ -101,9 +101,9 @@ fn load_dense_mlp(
         }));
     }
     Ok(MlpBlock::Dense(DenseMlp {
-        gate_proj: load_linear(store, device, &format!("{p}.mlp.gate_proj"), quant)?,
-        up_proj: load_linear(store, device, &format!("{p}.mlp.up_proj"), quant)?,
-        down_proj: load_linear(store, device, &format!("{p}.mlp.down_proj"), quant)?,
+        gate_proj: load_linear_with_resident(store, device, &format!("{p}.mlp.gate_proj"), quant, should_eager_register_resident(device))?,
+        up_proj: load_linear_with_resident(store, device, &format!("{p}.mlp.up_proj"), quant, should_eager_register_resident(device))?,
+        down_proj: load_linear_with_resident(store, device, &format!("{p}.mlp.down_proj"), quant, should_eager_register_resident(device))?,
     }))
 }
 
@@ -121,9 +121,9 @@ fn load_optional_shared_expert(
         return Ok(None);
     };
     Ok(Some(DenseMlp {
-        gate_proj: load_linear(store, device, &format!("{base}.gate_proj"), quant)?,
-        up_proj: load_linear(store, device, &format!("{base}.up_proj"), quant)?,
-        down_proj: load_linear(store, device, &format!("{base}.down_proj"), quant)?,
+        gate_proj: load_linear_with_resident(store, device, &format!("{base}.gate_proj"), quant, should_eager_register_resident(device))?,
+        up_proj: load_linear_with_resident(store, device, &format!("{base}.up_proj"), quant, should_eager_register_resident(device))?,
+        down_proj: load_linear_with_resident(store, device, &format!("{base}.down_proj"), quant, should_eager_register_resident(device))?,
     }))
 }
 
@@ -176,7 +176,7 @@ fn load_3d_expert_linear_with_bias(
     spec: Expert3dSlice<'_>,
 ) -> Result<LinearLayer, InferError> {
     if let Some(view) = store.ggml_3d_expert_view(spec.tensor_name, spec.expert_idx) {
-        return Ok(LinearLayer::from_ggml_view(device, view, spec.bias));
+        return Ok(LinearLayer::from_ggml_view_with_resident(device, view, spec.bias, should_eager_register_resident(device)));
     }
     if let Some(view) = store.native_quant_3d_expert_view(spec.tensor_name, spec.expert_idx)? {
         return Ok(LinearLayer::from_native_quant_view(device, view, spec.bias));
@@ -628,9 +628,9 @@ pub(super) fn load_safetensors_mlp(
     if arch.enable_moe_block && store.contains(&format!("{p}.experts.gate_up_proj")) {
         let unit = arch.unit_offset_rmsnorm;
         let dense = DenseMlp {
-            gate_proj: load_linear(store, device, &format!("{p}.mlp.gate_proj"), quant)?,
-            up_proj: load_linear(store, device, &format!("{p}.mlp.up_proj"), quant)?,
-            down_proj: load_linear(store, device, &format!("{p}.mlp.down_proj"), quant)?,
+            gate_proj: load_linear_with_resident(store, device, &format!("{p}.mlp.gate_proj"), quant, should_eager_register_resident(device))?,
+            up_proj: load_linear_with_resident(store, device, &format!("{p}.mlp.up_proj"), quant, should_eager_register_resident(device))?,
+            down_proj: load_linear_with_resident(store, device, &format!("{p}.mlp.down_proj"), quant, should_eager_register_resident(device))?,
         };
         let post_ff_norm_1 = read_norm_weight(
             store,
@@ -764,9 +764,9 @@ pub(super) fn load_safetensors_mlp(
         for e in 0..arch.num_experts {
             let ep = format!("{p}.mlp.experts.{e}");
             experts.push(DenseMlp {
-                gate_proj: load_linear(store, device, &format!("{ep}.gate_proj"), quant)?,
-                up_proj: load_linear(store, device, &format!("{ep}.up_proj"), quant)?,
-                down_proj: load_linear(store, device, &format!("{ep}.down_proj"), quant)?,
+                gate_proj: load_linear_with_resident(store, device, &format!("{ep}.gate_proj"), quant, should_eager_register_resident(device))?,
+                up_proj: load_linear_with_resident(store, device, &format!("{ep}.up_proj"), quant, should_eager_register_resident(device))?,
+                down_proj: load_linear_with_resident(store, device, &format!("{ep}.down_proj"), quant, should_eager_register_resident(device))?,
             });
         }
         let shared_expert = load_optional_shared_expert(store, device, p, quant)?;

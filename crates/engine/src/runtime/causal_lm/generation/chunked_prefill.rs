@@ -9,8 +9,10 @@ use crate::error::InferError;
 use crate::scheduler::{ChunkedPrefillConfig, ChunkedPrefillController};
 
 use super::super::CausalLmModel;
+use super::super::qwen4::Qwen4PleLayer;
 use super::super::types::Gemma4PleModel;
 use super::interleave::{StepAcquireArgs, StepPriority};
+use super::varlen_batch::{VarlenStepTicket, VarlenTicketKind};
 
 pub(super) struct MetalChunkPrefillArgs<'a> {
     pub(super) graph: &'a MetalCausalGraph,
@@ -23,8 +25,10 @@ pub(super) struct MetalChunkPrefillArgs<'a> {
     pub(super) emit_final_logits: bool,
     pub(super) logits: &'a mut [f32],
     pub(super) ple: Option<&'a Gemma4PleModel>,
+    pub(super) q4_ple: Option<(&'a [Qwen4PleLayer], &'a mut [Vec<u32>])>,
     pub(super) cancel: &'a AtomicBool,
     pub(super) stop_abort: Option<&'a AtomicBool>,
+    pub(super) use_varlen: bool,
 }
 
 impl CausalLmModel {
@@ -78,7 +82,7 @@ impl CausalLmModel {
     pub(super) fn prefill_metal_chunked(
         &self,
         prefill_ctrl: &mut ChunkedPrefillController,
-        args: MetalChunkPrefillArgs<'_>,
+        mut args: MetalChunkPrefillArgs<'_>,
     ) -> Result<u32, InferError> {
         let mut offset = 0usize;
         let mut last_id = 0u32;
@@ -88,18 +92,6 @@ impl CausalLmModel {
             {
                 return Err(InferError::Cancelled);
             }
-            let step_permit = self.step_coordinator.acquire_step_token(StepAcquireArgs {
-                req_id: args.req_id,
-                slot_idx: args.slot_idx,
-                priority: args.priority,
-                urgent_cleanup: false,
-                check_stop_abort: true,
-                graph: args.graph,
-                metal_kv_prefix: &self.metal_kv_prefix,
-                metal_prefix_snapshot: &self.metal_prefix_snapshot,
-                cancel: args.cancel,
-                stop_abort: args.stop_abort,
-            })?;
             let pending = args.tokens.len() - offset;
             let (chunk_len, step_plan) = self.step_coordinator.plan_prefill_chunk(
                 args.req_id,
@@ -112,6 +104,99 @@ impl CausalLmModel {
             let is_last_chunk = end == args.tokens.len();
             let chunk = &args.tokens[offset..end];
             let chunk_pos = args.start_pos + offset;
+
+            if args.use_varlen && self.varlen_batch.is_active() {
+                let (q4_layers, q4_prevs): (&[Qwen4PleLayer], &[Vec<u32>]) = match args.q4_ple.as_ref() {
+                    Some((layers, prevs)) => (layers, prevs),
+                    None => (&[], &[]),
+                };
+                let gemma4_row_len = args
+                    .ple
+                    .map_or(0, |p| self.arch.num_hidden_layers * p.ple_dim);
+                let ple_batch = super::metal_prefill::build_staged_chunk_ple_batch(
+                    args.ple,
+                    gemma4_row_len,
+                    q4_layers,
+                    q4_prevs,
+                    chunk,
+                    args.graph.has_gpu_ple_table(),
+                )?;
+                let block_table = self
+                    .step_coordinator
+                    .block_table_u32_for_request(args.req_id, chunk_pos + chunk_len)?;
+                *args.slot_dirtied = true;
+                let outcome = self.varlen_batch.submit_and_wait_with_backend(
+                    args.graph,
+                    |prio| {
+                        self.step_coordinator.acquire_step_token(StepAcquireArgs {
+                            req_id: args.req_id,
+                            slot_idx: args.slot_idx,
+                            priority: prio,
+                            urgent_cleanup: false,
+                            check_stop_abort: true,
+                            graph: args.graph,
+                            metal_kv_prefix: &self.metal_kv_prefix,
+                            metal_prefix_snapshot: &self.metal_prefix_snapshot,
+                            cancel: args.cancel,
+                            stop_abort: args.stop_abort,
+                        })
+                    },
+                    args.cancel,
+                    VarlenStepTicket {
+                        req_id: args.req_id,
+                        seq_id: args.slot_idx,
+                        slot_idx: args.slot_idx,
+                        kind: VarlenTicketKind::PrefillChunk,
+                        priority: args.priority,
+                        start_pos: chunk_pos,
+                        tokens: chunk.to_vec(),
+                        block_table,
+                        emit_final_output: is_last_chunk,
+                        wants_logits: is_last_chunk && args.emit_final_logits,
+                        vocab_size: self.arch.vocab_size,
+                        ple_batch,
+                        sample_params: None,
+                    },
+                )?;
+                let consumed = outcome.consumed_tokens.max(1).min(chunk_len);
+                // Commit ONLY the actually consumed prefix into `q4_ple_prevs` so partial
+                // varlen consumption never drifts the n-gram window on subsequent chunks.
+                if let Some((_, q4_prevs)) = args.q4_ple.as_mut() {
+                    super::metal_prefill::advance_q4_ple_prevs(q4_prevs, &chunk[..consumed]);
+                }
+                if consumed == chunk_len && is_last_chunk {
+                    if args.emit_final_logits
+                        && let Some(src_logits) = outcome.logits.as_deref()
+                        && args.logits.len() >= src_logits.len()
+                    {
+                        args.logits[..src_logits.len()].copy_from_slice(src_logits);
+                    }
+                    if let Some(tok) = outcome.next_token {
+                        last_id = tok;
+                    }
+                }
+                self.step_coordinator.commit_prefill_chunk(
+                    args.req_id,
+                    step_plan,
+                    consumed,
+                    chunk_pos + consumed,
+                );
+                offset += consumed;
+                continue;
+            }
+
+            let step_permit = self.step_coordinator.acquire_step_token(StepAcquireArgs {
+                req_id: args.req_id,
+                slot_idx: args.slot_idx,
+                priority: args.priority,
+                urgent_cleanup: false,
+                check_stop_abort: true,
+                graph: args.graph,
+                metal_kv_prefix: &self.metal_kv_prefix,
+                metal_prefix_snapshot: &self.metal_prefix_snapshot,
+                cancel: args.cancel,
+                stop_abort: args.stop_abort,
+            })?;
             let out_logits = if is_last_chunk && args.emit_final_logits {
                 Some(&mut *args.logits)
             } else {
@@ -119,10 +204,22 @@ impl CausalLmModel {
             };
             *args.slot_dirtied = true;
             last_id = if let Some(ple_model) = args.ple {
-                let ple_batch =
-                    build_gemma4_ple_batch(ple_model, self.arch.num_hidden_layers, chunk)?;
-                args.graph
-                    .prefill_tokens_ple(chunk, &ple_batch, chunk_pos, out_logits)?
+                if args.graph.has_gpu_ple_table() {
+                    args.graph.prefill_tokens(chunk, chunk_pos, out_logits)?
+                } else {
+                    let ple_batch =
+                        build_gemma4_ple_batch(ple_model, self.arch.num_hidden_layers, chunk)?;
+                    args.graph
+                        .prefill_tokens_ple(chunk, &ple_batch, chunk_pos, out_logits)?
+                }
+            } else if let Some((q4_layers, q4_prevs)) = args.q4_ple.as_mut() {
+                let mut staged_prevs: Vec<Vec<u32>> = q4_prevs.to_vec();
+                let ple_batch = build_qwen4_ple_batch(q4_layers, &mut staged_prevs, chunk)?;
+                let tok = args
+                    .graph
+                    .prefill_tokens_ple(chunk, &ple_batch, chunk_pos, out_logits)?;
+                super::metal_prefill::advance_q4_ple_prevs(q4_prevs, chunk);
+                tok
             } else {
                 args.graph.prefill_tokens(chunk, chunk_pos, out_logits)?
             };
@@ -155,6 +252,21 @@ fn build_gemma4_ple_batch(
         for v in row.iter_mut() {
             *v *= ple_scale;
         }
+    }
+    Ok(ple_batch)
+}
+
+fn build_qwen4_ple_batch(
+    layers: &[Qwen4PleLayer],
+    prevs: &mut [Vec<u32>],
+    tokens: &[u32],
+) -> Result<Vec<f32>, InferError> {
+    let row_len: usize = layers.iter().map(|l| l.ple_embed_dim).sum();
+    let mut ple_batch = vec![0.0f32; tokens.len() * row_len];
+    let mut col = 0usize;
+    for (layer, prev) in layers.iter().zip(prevs.iter_mut()) {
+        layer.lookup_ngram_embed_batch(tokens, prev, &mut ple_batch, row_len, col)?;
+        col += layer.ple_embed_dim;
     }
     Ok(ple_batch)
 }

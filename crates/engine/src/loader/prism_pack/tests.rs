@@ -409,3 +409,172 @@ fn pack_model_dir_to_prism_with_options_cancels_cleanly_without_dirty_artifacts(
     }
     Ok(())
 }
+
+fn write_bf16_safetensors_fixture(
+    dir: &std::path::Path,
+    tensors: &[(&str, &[usize], &[f32])],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use half::bf16;
+    std::fs::create_dir_all(dir)?;
+    let mut header = String::from("{");
+    let mut payload = Vec::new();
+    for (i, (name, shape, vals)) in tensors.iter().enumerate() {
+        let start = payload.len();
+        for &v in *vals {
+            payload.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+        }
+        let end = payload.len();
+        if i > 0 {
+            header.push(',');
+        }
+        let shape_json = shape
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        header.push_str(&format!(
+            "\"{name}\":{{\"dtype\":\"BF16\",\"shape\":[{shape_json}],\"data_offsets\":[{start},{end}]}}"
+        ));
+    }
+    header.push('}');
+    let mut raw = Vec::with_capacity(8 + header.len() + payload.len());
+    raw.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    raw.extend_from_slice(header.as_bytes());
+    raw.extend_from_slice(&payload);
+    std::fs::write(dir.join("model.safetensors"), raw)?;
+    Ok(())
+}
+
+#[test]
+fn prism_packs_and_reads_5d_vision_and_qwen4_special_tensors_losslessly()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::PrismTensorEncoding;
+    use crate::loader::safetensors::SafeTensorsStore;
+
+    let tmp = tempfile::tempdir()?;
+    let model_dir = tmp.path().join("qwen4_mini");
+
+    let patch_5d: Vec<f32> = (0..(2 * 3 * 2 * 4 * 4))
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.125)
+        .collect();
+    let vis_qkv: Vec<f32> = (0..(24 * 32))
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.25)
+        .collect();
+    let ple_shard: Vec<f32> = (0..(16 * 32))
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.5)
+        .collect();
+    let hc_down: Vec<f32> = (0..(4 * 32))
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.25)
+        .collect();
+    let qsa_qk: Vec<f32> = (0..(32 * 32))
+        .map(|i| ((i % 11) as f32 - 5.0) * 0.125)
+        .collect();
+    let q_proj: Vec<f32> = (0..(32 * 64))
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.0625)
+        .collect();
+    let rank7_vals: Vec<f32> = vec![1.0, -2.0, 3.5, 4.25];
+
+    write_bf16_safetensors_fixture(
+        &model_dir,
+        &[
+            ("visual.patch_embed.proj.weight", &[2, 3, 2, 4, 4], &patch_5d),
+            ("visual.blocks.0.attn.qkv.weight", &[24, 32], &vis_qkv),
+            (
+                "model.language_model.layers.1.ple.shards.0.weight",
+                &[16, 32],
+                &ple_shard,
+            ),
+            (
+                "model.language_model.layers.0.attn_hyper_connection.input_mix_down.weight",
+                &[4, 32],
+                &hc_down,
+            ),
+            (
+                "model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight",
+                &[32, 32],
+                &qsa_qk,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.q_proj.weight",
+                &[32, 64],
+                &q_proj,
+            ),
+            ("visual.aux_rank7.weight", &[1, 1, 2, 1, 1, 2, 1], &rank7_vals),
+        ],
+    )?;
+
+    let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+    let out_prism = tmp.path().join("qwen4_mini.prism");
+    let meta = pack_model_dir_to_prism(&dev, &model_dir, &out_prism, QuantizationMode::W4Hadamard)?;
+    assert_eq!(meta.quant_scheme, "w4_hadamard");
+
+    let reader = PrismReader::open(&out_prism)?;
+    let patch_entry = reader
+        .entry("visual.patch_embed.proj.weight")
+        .ok_or("missing 5D visual.patch_embed.proj.weight")?;
+    assert_eq!(patch_entry.shape, vec![2, 3, 2, 4, 4]);
+    assert_eq!(patch_entry.encoding, PrismTensorEncoding::Bf16);
+    let (read_shape, read_vals) = reader.read_f32("visual.patch_embed.proj.weight")?;
+    assert_eq!(read_shape, vec![2, 3, 2, 4, 4]);
+    assert_eq!(read_vals.len(), patch_5d.len());
+    for (&got, &want) in read_vals.iter().zip(patch_5d.iter()) {
+        assert!((got - want).abs() < 1e-2, "5D mismatch: got={got} want={want}");
+    }
+
+    let rank7_entry = reader
+        .entry("visual.aux_rank7.weight")
+        .ok_or("missing rank-7 tensor")?;
+    assert_eq!(rank7_entry.shape, vec![1, 1, 2, 1, 1, 2, 1]);
+
+    // Special Qwen4 & Vision tensors must stay unquantized BF16 so read_f32 / open_row_reader work.
+    for unquant in [
+        "visual.blocks.0.attn.qkv.weight",
+        "model.language_model.layers.1.ple.shards.0.weight",
+        "model.language_model.layers.0.attn_hyper_connection.input_mix_down.weight",
+        "model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight",
+    ] {
+        let entry = reader.entry(unquant).ok_or(format!("missing {unquant}"))?;
+        assert_eq!(
+            entry.encoding,
+            PrismTensorEncoding::Bf16,
+            "{unquant} must stay unquantized BF16"
+        );
+    }
+    // Regular LLM 2D projections must still be quantized to W4Hadamard.
+    let q_entry = reader
+        .entry("model.language_model.layers.0.self_attn.q_proj.weight")
+        .ok_or("missing q_proj")?;
+    assert_eq!(q_entry.encoding, PrismTensorEncoding::W4Hadamard);
+
+    // End-to-end SafeTensorsStore::from_prism + PLE row reader verification.
+    let store = SafeTensorsStore::from_prism(PrismReader::open(&out_prism)?, &out_prism)?;
+    let row_reader = store.open_row_reader("model.language_model.layers.1.ple.shards.0.weight")?;
+    let mut row_out = vec![0.0_f32; 32];
+    row_reader.read_row_into(5, &mut row_out)?;
+    for (col, &got) in row_out.iter().enumerate() {
+        let want = ple_shard[5 * 32 + col];
+        assert!((got - want).abs() < 1e-2, "PLE row5 col{col}: got={got} want={want}");
+    }
+    Ok(())
+}
+
+#[test]
+fn prism_pack_rejects_rank_above_seven_fast() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let model_dir = tmp.path().join("rank8");
+    write_bf16_safetensors_fixture(
+        &model_dir,
+        &[("too_deep.weight", &[1, 1, 1, 1, 1, 1, 1, 2], &[1.0, 2.0])],
+    )?;
+    let dev = HalDevice::initialize(AccelBackend::Cpu, None)?;
+    let out_prism = tmp.path().join("rank8.prism");
+    let err = pack_model_dir_to_prism(&dev, &model_dir, &out_prism, QuantizationMode::W4Hadamard)
+        .err()
+        .ok_or("rank-8 tensor must be rejected")?;
+    assert!(
+        matches!(err, crate::error::InferError::InvalidArtifact(_)),
+        "expected InvalidArtifact, got {err:?}"
+    );
+    assert!(!out_prism.exists());
+    Ok(())
+}

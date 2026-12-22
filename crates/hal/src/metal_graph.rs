@@ -1,7 +1,12 @@
 //! Safe Rust wrapper over the Full-GPU Single-CommandBuffer Metal Decoder (`prism_hal_metal_graph.m`).
 
 mod async_kv;
+#[cfg(test)]
+mod batch_decode_tests;
+#[cfg(test)]
+mod embed_ggml_tests;
 mod ext;
+mod paged_batch;
 #[cfg(test)]
 mod plugin_ffi_tests;
 mod qsa;
@@ -24,6 +29,11 @@ pub use ext::{
     METAL_QUANT_GGML, METAL_QUANT_NVFP4_E2M1, METAL_QUANT_W4_HADAMARD_128, METAL_QUANT_W8,
     METAL_SLOT_QUANT_VALID, pack_slot_quant,
 };
+pub use paged_batch::{
+    PRISM_KV_BLOCK_SIZE, PRISM_MAX_PAGED_SEQS, PRISM_MAX_VARLEN_TOKENS,
+    PRISM_PHASE2_FLAG_WEIGHT_REPACK_AUTO, PRISM_PHASE2_FLAG_WEIGHT_REPACK_OFF, Phase2Config,
+    Phase2Status, VarlenBatchInput, VarlenSeqDesc,
+};
 pub use sampling::{MetalSampleParams, SampledToken};
 
 pub const METAL_ACT_SWIGLU: u32 = 0;
@@ -32,7 +42,7 @@ pub const METAL_ACT_GEGLU: u32 = 1;
 pub const PRISM_KV_DTYPE_INT8: u32 = 0;
 pub const PRISM_KV_DTYPE_FP16: u32 = 1;
 pub const PRISM_KV_DTYPE_FP8: u32 = 2;
-pub const PRISM_MAX_KV_SLOTS: u32 = 8;
+pub const PRISM_MAX_KV_SLOTS: u32 = 16;
 pub const PRISM_MAX_TREE_VERIFY_TOKENS: usize = 16;
 
 /// `attn_flags` bit 4: interleaved RoPE `(2*i, 2*i+1)` for GGUF Llama/Mistral/DeepSeek.
@@ -43,6 +53,31 @@ pub const METAL_ATTN_FLAG_MOE_NO_NORM_TOPK: u32 = 1 << 5;
 pub const METAL_ATTN_FLAG_GDN_TILED_KH: u32 = 1 << 6;
 /// `attn_flags` bit 7: OpenAI `gpt-oss` SwiGLU (`gc * sigmoid(1.702 * gc) * (uc + 1.0)` with clamp).
 pub const METAL_ATTN_FLAG_GPT_OSS_SWIGLU: u32 = 1 << 7;
+/// `attn_flags` bit 8: allow empty `embed_tokens` (`NULL`) in `create`; caller immediately binds
+/// a GPU-resident raw GGML embedding table via [`MetalCausalGraph::attach_embed_ggml`].
+pub const METAL_ATTN_FLAG_GGML_EMBED_TABLE: u32 = 1 << 8;
+
+/// Returns `true` when `kind` is supported by the direct GPU GGML embedding table lookup kernels
+/// (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`).
+#[must_use]
+pub const fn supports_ggml_embed_type(kind: GgmlQuantKind) -> bool {
+    matches!(
+        kind,
+        GgmlQuantKind::F32
+            | GgmlQuantKind::F16
+            | GgmlQuantKind::Bf16
+            | GgmlQuantKind::Q40
+            | GgmlQuantKind::Q41
+            | GgmlQuantKind::Q50
+            | GgmlQuantKind::Q51
+            | GgmlQuantKind::Q80
+            | GgmlQuantKind::Q2K
+            | GgmlQuantKind::Q3K
+            | GgmlQuantKind::Q4K
+            | GgmlQuantKind::Q5K
+            | GgmlQuantKind::Q6K
+    )
+}
 
 /// Sentinel for `partial_rotary_dim` indicating a NoPE layer (skip RoPE on Q and K).
 pub const METAL_PARTIAL_ROTARY_NOPE: u32 = 0xFFFF_FFFE;
@@ -289,13 +324,22 @@ pub trait ExternalExpertBatch: Send + Sync {
     fn slice(&self, idx: usize) -> Option<ExternalExpertSlice<'_>>;
 }
 
-/// Host provider invoked by CUDA External Tiered/NVMe MoE layers on global VRAM LRU misses.
+/// Host provider invoked by External Tiered/NVMe MoE layers on global VRAM LRU misses
+/// and asynchronous expert prefetch hints.
 pub trait ExternalMoeProvider: Send + Sync {
     fn fetch_experts(
         &self,
         layer_idx: usize,
         expert_ids: &[u32],
     ) -> Result<Box<dyn ExternalExpertBatch>, HalError>;
+
+    fn prefetch_experts_async(
+        &self,
+        _layer_idx: usize,
+        _expert_ids: &[u32],
+        _is_speculative: bool,
+    ) {
+    }
 }
 
 struct ExternalMoeContext {
@@ -679,15 +723,35 @@ unsafe extern "C" {
         out_token: *mut u32,
         out_nan_flag: *mut u8,
     ) -> i32;
-    fn prism_metal_graph_set_external_moe_provider(
-        model_handle: u64,
-        fetch_fn: Option<crate::ffi::ExternalMoeFetchFn>,
-        release_fn: Option<crate::ffi::ExternalMoeReleaseFn>,
-        user_ctx: *mut c_void,
-    ) -> i32;
     fn prism_metal_graph_attach_qsa_layer(
         model_handle: u64,
         desc: *const crate::ffi::PrismQsaLayerDescRaw,
+    ) -> i32;
+    fn prism_metal_graph_forward_batch_tokens(
+        handle: u64,
+        token_ids: *const u32,
+        positions: *const u32,
+        kv_slots: *const u32,
+        num_tokens: u32,
+        ple_tok_batch_opt: *const f32,
+        sample_params_opt: *const crate::ffi::PrismSampleParamsRaw,
+        out_logits_opt: *mut f32,
+        out_tokens: *mut u32,
+    ) -> i32;
+    fn prism_metal_graph_attach_ple_table(
+        handle: u64,
+        table_bytes: *const u8,
+        table_byte_len: usize,
+        num_rows: u32,
+        ggml_type: u32,
+        embed_scale: f32,
+    ) -> i32;
+    fn prism_metal_graph_attach_embed_ggml(
+        handle: u64,
+        raw_table: *const u8,
+        raw_bytes: usize,
+        ggml_type: u32,
+        reuse_lm_head: u32,
     ) -> i32;
 }
 
@@ -850,6 +914,48 @@ unsafe extern "C" fn external_moe_release_trampoline(user_ctx: *mut c_void) {
     }));
 }
 
+unsafe extern "C" fn external_moe_prefetch_async_trampoline(
+    user_ctx: *mut c_void,
+    layer_idx: u32,
+    expert_ids: *const u32,
+    num_experts: u32,
+    is_speculative: u32,
+) -> c_int {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), ()> {
+        if user_ctx.is_null() {
+            return Err(());
+        }
+        let count = num_experts as usize;
+        if count == 0 {
+            return Ok(());
+        }
+        if expert_ids.is_null() {
+            return Err(());
+        }
+        // SAFETY: `user_ctx` points to a heap-allocated `ExternalMoeContext` valid until provider replacement or graph drop.
+        let ctx = unsafe { &*user_ctx.cast::<ExternalMoeContext>() };
+        // SAFETY: Caller passes valid `expert_ids[..count]`.
+        let ids = unsafe { std::slice::from_raw_parts(expert_ids, count) };
+        ctx.provider
+            .prefetch_experts_async(layer_idx as usize, ids, is_speculative != 0);
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => 0,
+        _ => -1,
+    }
+}
+
+/// Input batch descriptor for [`MetalCausalGraph::forward_batch_tokens`].
+#[derive(Debug, Clone, Copy)]
+pub struct BatchDecodeInput<'a> {
+    pub token_ids: &'a [u32],
+    pub positions: &'a [u32],
+    pub kv_slots: &'a [u32],
+    pub ple_tok_batch: Option<&'a [f32]>,
+    pub sample_params: Option<&'a [MetalSampleParams<'a>]>,
+}
+
 /// Persistent Full-GPU Decoder handle (Apple Metal UMA, CUDA/ROCm plugin, or Vulkan Full-Graph).
 pub struct MetalCausalGraph {
     handle: u64,
@@ -866,7 +972,10 @@ pub struct MetalCausalGraph {
     kv_cache_dtype: u32,
     kv_slot_count: u32,
     qwen4_attached: AtomicBool,
+    has_gpu_ple_table: AtomicBool,
+    has_gpu_embed_ggml: AtomicBool,
     qwen4_ple_embed_dim: AtomicUsize,
+    qwen4_ple_total_embed_dim: AtomicUsize,
     plugin: Option<(Option<Arc<LoadedHalVTable>>, *const PrismGpuGraphVTableRaw)>,
     external_moe_ctx: Mutex<Option<Box<ExternalMoeContext>>>,
 }
@@ -984,9 +1093,10 @@ impl MetalCausalGraph {
         let requires_external_moe = layer_exts.is_some_and(|exts| exts.iter().any(|e| e.moe_external_tiered));
         if requires_external_moe {
             let has_provider_sym = match resolved_vt.as_ref() {
-                Some((lib_opt, _)) => lib_opt
-                    .as_ref()
-                    .is_some_and(|lib| lib.graph_set_external_moe_provider_fn.is_some()),
+                Some((lib_opt, _)) => lib_opt.as_ref().is_some_and(|lib| {
+                    lib.graph_set_external_moe_provider_v2_fn.is_some()
+                        || lib.graph_set_external_moe_provider_fn.is_some()
+                }),
                 None => cfg!(target_os = "macos") && device.backend() == crate::AccelBackend::Metal,
             };
             if !has_provider_sym {
@@ -998,6 +1108,18 @@ impl MetalCausalGraph {
         }
         if let Some((lib_arc_opt, raw_vt_ptr)) = resolved_vt {
             validate_graph_inputs_inner(&cfg, embed_tokens, final_norm, lm_head, layers, layer_exts)?;
+            let deferred_ggml_embed =
+                embed_tokens.is_empty() && (cfg.attn_flags & METAL_ATTN_FLAG_GGML_EMBED_TABLE) != 0;
+            if deferred_ggml_embed
+                && !lib_arc_opt
+                    .as_ref()
+                    .is_some_and(|lib| lib.graph_attach_embed_ggml_fn.is_some())
+            {
+                return Err(HalError::Unavailable(
+                    "direct GGML embedding lookup requires plugin export of prism_cuda_graph_attach_embed_ggml"
+                        .to_owned(),
+                ));
+            }
             let effective_kv_slots = if cfg.kv_slot_count <= 1 {
                 1
             } else {
@@ -1051,10 +1173,15 @@ impl MetalCausalGraph {
                 let (wp, sp, _) = w.raw_parts();
                 (wp, sp, w.quant_mode())
             });
+            let embed_ptr = if deferred_ggml_embed {
+                ptr::null()
+            } else {
+                embed_tokens.as_ptr()
+            };
             let handle = unsafe {
                 create_fn(
                     &raw_cfg,
-                    embed_tokens.as_ptr(),
+                    embed_ptr,
                     final_norm.as_ptr(),
                     lm_w,
                     lm_s,
@@ -1082,7 +1209,10 @@ impl MetalCausalGraph {
                 kv_cache_dtype: cfg.kv_cache_dtype,
                 kv_slot_count: effective_kv_slots,
                 qwen4_attached: AtomicBool::new(false),
+                has_gpu_ple_table: AtomicBool::new(false),
+                has_gpu_embed_ggml: AtomicBool::new(false),
                 qwen4_ple_embed_dim: AtomicUsize::new(0),
+                qwen4_ple_total_embed_dim: AtomicUsize::new(0),
                 plugin: Some((lib_arc_opt, vt_ptr)),
                 external_moe_ctx: Mutex::new(None),
             });
@@ -1136,10 +1266,17 @@ impl MetalCausalGraph {
             let (wp, sp, _) = w.raw_parts();
             (wp, sp, w.quant_mode())
         });
+        let deferred_ggml_embed =
+            embed_tokens.is_empty() && (cfg.attn_flags & METAL_ATTN_FLAG_GGML_EMBED_TABLE) != 0;
+        let embed_ptr = if deferred_ggml_embed {
+            ptr::null()
+        } else {
+            embed_tokens.as_ptr()
+        };
         let handle = unsafe {
             prism_metal_graph_create(
                 &raw_cfg,
-                embed_tokens.as_ptr(),
+                embed_ptr,
                 final_norm.as_ptr(),
                 lm_w,
                 lm_s,
@@ -1167,7 +1304,10 @@ impl MetalCausalGraph {
             kv_cache_dtype: cfg.kv_cache_dtype,
             kv_slot_count: cfg.kv_slot_count.max(1),
             qwen4_attached: AtomicBool::new(false),
+            has_gpu_ple_table: AtomicBool::new(false),
+                has_gpu_embed_ggml: AtomicBool::new(false),
             qwen4_ple_embed_dim: AtomicUsize::new(0),
+            qwen4_ple_total_embed_dim: AtomicUsize::new(0),
             plugin: None,
             external_moe_ctx: Mutex::new(None),
         })
@@ -1319,6 +1459,178 @@ impl MetalCausalGraph {
         {
             let _ = ple_tok_scaled;
             Err(HalError::Unavailable("MetalCausalGraph requires macOS".to_owned()))
+        }
+    }
+
+    /// Returns `true` when a GPU-resident PLE lookup table has been attached via [`Self::attach_ple_table`].
+    #[must_use]
+    pub fn has_gpu_ple_table(&self) -> bool {
+        self.has_gpu_ple_table.load(Ordering::Acquire)
+    }
+
+    /// Attaches a GPU-resident side lookup table (`[num_rows, num_layers * ple_dim]` raw bytes)
+    /// for on-GPU dequantization & scaling (`embed_scale`) across B=1, async, prefill, and B>1
+    /// batch decode. Returns `Ok(true)` when attached on GPU, `Ok(false)` when unsupported or
+    /// memory headroom is insufficient (caller keeps host fallback), or `Err` on invalid inputs /
+    /// fatal runtime failure.
+    pub fn attach_ple_table(
+        &self,
+        table_bytes: &[u8],
+        num_rows: usize,
+        ggml_type: u32,
+        embed_scale: f32,
+    ) -> Result<bool, HalError> {
+        if self.ple_dim == 0 {
+            return Err(HalError::InvalidArgument(
+                "attach_ple_table requires ple_dim > 0".to_owned(),
+            ));
+        }
+        if num_rows == 0 || table_bytes.is_empty() || !embed_scale.is_finite() {
+            return Err(HalError::InvalidArgument(
+                "attach_ple_table requires num_rows > 0, non-empty table_bytes, and finite embed_scale"
+                    .to_owned(),
+            ));
+        }
+        let num_rows_u32 = u32::try_from(num_rows).map_err(|_| {
+            HalError::InvalidArgument("attach_ple_table num_rows exceeds u32::MAX".to_owned())
+        })?;
+        if let Some((lib_opt, _)) = self.plugin.as_ref() {
+            let Some(f) = lib_opt
+                .as_ref()
+                .and_then(|lib| lib.graph_attach_ple_table_fn)
+            else {
+                return Ok(false);
+            };
+            // SAFETY: Valid plugin graph handle and non-empty `table_bytes` slice.
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    table_bytes.as_ptr(),
+                    table_bytes.len(),
+                    num_rows_u32,
+                    ggml_type,
+                    embed_scale,
+                )
+            };
+            if rc == 0 {
+                self.has_gpu_ple_table.store(true, Ordering::Release);
+                return Ok(true);
+            }
+            if rc == -2 {
+                return Ok(false);
+            }
+            return Err(HalError::KernelFailed(format!(
+                "plugin graph_attach_ple_table returned {rc}"
+            )));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: Valid Metal graph handle and non-empty `table_bytes` slice.
+            let rc = unsafe {
+                prism_metal_graph_attach_ple_table(
+                    self.handle,
+                    table_bytes.as_ptr(),
+                    table_bytes.len(),
+                    num_rows_u32,
+                    ggml_type,
+                    embed_scale,
+                )
+            };
+            if rc == 0 {
+                self.has_gpu_ple_table.store(true, Ordering::Release);
+                Ok(true)
+            } else if rc == -2 {
+                Ok(false)
+            } else {
+                Err(HalError::KernelFailed(format!(
+                    "prism_metal_graph_attach_ple_table returned {rc}"
+                )))
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (num_rows_u32, ggml_type, embed_scale);
+            Ok(false)
+        }
+    }
+
+    /// Returns `true` once a GPU-resident GGML embedding table has been attached via
+    /// [`Self::attach_embed_ggml`].
+    #[must_use]
+    pub fn has_gpu_embed_ggml(&self) -> bool {
+        self.has_gpu_embed_ggml.load(Ordering::Acquire)
+    }
+
+    /// Attaches a GPU-resident raw GGML embedding table (`[vocab_size, hidden_size]`), or reuses
+    /// the already-uploaded VRAM `lm_head` GGML buffer when `reuse_lm_head` is `true` (zero extra VRAM).
+    ///
+    /// Returns `Ok(true)` when attached on GPU, `Ok(false)` when unsupported by the active backend
+    /// or older ABI 210 plugin, or `Err` on invalid inputs / fatal runtime error.
+    pub fn attach_embed_ggml(
+        &self,
+        raw_table: Option<&[u8]>,
+        ggml_type: u32,
+        reuse_lm_head: bool,
+    ) -> Result<bool, HalError> {
+        let (raw_ptr, raw_len) = match raw_table {
+            Some(bytes) if !bytes.is_empty() => (bytes.as_ptr(), bytes.len()),
+            _ if reuse_lm_head => (ptr::null(), 0usize),
+            _ => {
+                return Err(HalError::InvalidArgument(
+                    "attach_embed_ggml requires non-empty raw_table when reuse_lm_head is false"
+                        .to_owned(),
+                ));
+            }
+        };
+        let reuse_u32 = u32::from(reuse_lm_head);
+        if let Some((lib_opt, _)) = self.plugin.as_ref() {
+            let Some(f) = lib_opt
+                .as_ref()
+                .and_then(|lib| lib.graph_attach_embed_ggml_fn)
+            else {
+                return Ok(false);
+            };
+            // SAFETY: Valid plugin graph handle; `raw_ptr` is either NULL (when `reuse_lm_head`)
+            // or points to a live slice of length `raw_len`.
+            let rc = unsafe { f(self.handle, raw_ptr, raw_len, ggml_type, reuse_u32) };
+            if rc == 0 {
+                self.has_gpu_embed_ggml.store(true, Ordering::Release);
+                return Ok(true);
+            }
+            if rc == -2 {
+                return Ok(false);
+            }
+            return Err(HalError::KernelFailed(format!(
+                "plugin graph_attach_embed_ggml returned {rc}"
+            )));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: Valid Metal graph handle; `raw_ptr` is NULL only when `reuse_lm_head != 0`.
+            let rc = unsafe {
+                prism_metal_graph_attach_embed_ggml(
+                    self.handle,
+                    raw_ptr,
+                    raw_len,
+                    ggml_type,
+                    reuse_u32,
+                )
+            };
+            if rc == 0 {
+                self.has_gpu_embed_ggml.store(true, Ordering::Release);
+                Ok(true)
+            } else if rc == -2 {
+                Ok(false)
+            } else {
+                Err(HalError::KernelFailed(format!(
+                    "prism_metal_graph_attach_embed_ggml returned {rc}"
+                )))
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (raw_ptr, raw_len, ggml_type, reuse_u32);
+            Ok(false)
         }
     }
 
@@ -1506,6 +1818,8 @@ impl MetalCausalGraph {
                 self.qwen4_attached.store(true, Ordering::Release);
                 self.qwen4_ple_embed_dim
                     .store(ple_ed_usize, Ordering::Release);
+                self.qwen4_ple_total_embed_dim
+                    .store(ple_ed_usize, Ordering::Release);
                 Ok(())
             } else {
                 Err(HalError::KernelFailed("attach_qwen4 failed".to_owned()))
@@ -1541,6 +1855,8 @@ impl MetalCausalGraph {
             }
             self.qwen4_attached.store(true, Ordering::Release);
             self.qwen4_ple_embed_dim
+                .store(ple_ed_usize, Ordering::Release);
+            self.qwen4_ple_total_embed_dim
                 .store(ple_ed_usize, Ordering::Release);
             Ok(())
         }
@@ -1647,6 +1963,8 @@ impl MetalCausalGraph {
             if p.embed_dim > prev {
                 self.qwen4_ple_embed_dim.store(p.embed_dim, Ordering::Release);
             }
+            self.qwen4_ple_total_embed_dim
+                .fetch_add(p.embed_dim, Ordering::AcqRel);
             return Ok(());
         }
         Err(HalError::Unavailable(
@@ -2190,6 +2508,289 @@ impl MetalCausalGraph {
             Err(HalError::Unavailable("not macOS".to_owned()))
         }
     }
+
+    /// Runs a single-stream batched last-hidden forward over variable-length independent sequences
+    /// (with no shared prefix), writing `num_seqs * hidden_size` floats into `out_hiddens`.
+    pub fn prefill_last_hidden_batch(
+        &self,
+        seq_token_ids: &[u32],
+        seq_offsets: &[u32],
+        out_hiddens: &mut [f32],
+    ) -> Result<(), HalError> {
+        let num_seqs = seq_offsets.len().saturating_sub(1);
+        let valid_offsets = seq_offsets.first() == Some(&0)
+            && !seq_offsets.windows(2).any(|w| w[1] <= w[0])
+            && seq_offsets
+                .last()
+                .is_some_and(|&end| (end as usize) <= seq_token_ids.len());
+        let total_tokens = seq_offsets.last().copied().unwrap_or(0) as usize;
+        if seq_token_ids.is_empty()
+            || num_seqs == 0
+            || !valid_offsets
+            || total_tokens == 0
+            || total_tokens > self.max_seq_len
+            || seq_token_ids[..total_tokens]
+                .iter()
+                .any(|&t| (t as usize) >= self.vocab_size)
+            || num_seqs
+                .checked_mul(self.hidden_size)
+                .is_none_or(|need| out_hiddens.len() < need)
+        {
+            return Err(HalError::InvalidArgument(
+                "metal graph prefill_last_hidden_batch invalid arguments".to_owned(),
+            ));
+        }
+        let dummy_prefix = [0u32; 1];
+        if let Some(vt) = self.plugin_vt() {
+            let f = vt.prefill_rerank_batch.ok_or_else(|| {
+                HalError::Unavailable("plugin prefill_rerank_batch missing".to_owned())
+            })?;
+            // SAFETY: Valid plugin graph handle, non-null dummy prefix with `prefix_len == 0`,
+            // and validated `seq_token_ids`, `seq_offsets`, and `out_hiddens` slices.
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    dummy_prefix.as_ptr(),
+                    0,
+                    0,
+                    seq_token_ids.as_ptr(),
+                    seq_offsets.as_ptr(),
+                    num_seqs as u32,
+                    out_hiddens.as_mut_ptr(),
+                )
+            };
+            return if rc == 0 {
+                Ok(())
+            } else {
+                Err(HalError::KernelFailed(format!(
+                    "plugin graph prefill_last_hidden_batch returned {rc}"
+                )))
+            };
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: Valid Metal graph handle, non-null dummy prefix with `prefix_len == 0`,
+            // and validated `seq_token_ids`, `seq_offsets`, and `out_hiddens` slices.
+            let rc = unsafe {
+                prism_metal_graph_prefill_rerank_batch(
+                    self.handle,
+                    dummy_prefix.as_ptr(),
+                    0,
+                    0,
+                    seq_token_ids.as_ptr(),
+                    seq_offsets.as_ptr(),
+                    num_seqs as u32,
+                    out_hiddens.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(HalError::KernelFailed(format!(
+                    "prism_metal_graph_prefill_rerank_batch (last_hidden_batch) returned {rc}"
+                )));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (dummy_prefix, seq_token_ids, seq_offsets, out_hiddens);
+            Err(HalError::Unavailable("not macOS".to_owned()))
+        }
+    }
+
+    /// Returns `true` if the active GPU graph backend supports multi-slot batched decode (`forward_batch_tokens`).
+    #[must_use]
+    pub fn supports_batched_decode(&self) -> bool {
+        if let Some((lib_opt, _)) = self.plugin.as_ref() {
+            return lib_opt
+                .as_ref()
+                .is_some_and(|lib| lib.graph_forward_batch_tokens_fn.is_some());
+        }
+        cfg!(target_os = "macos")
+    }
+
+    /// Executes a single-pass multi-slot batched decode over `1..=PRISM_MAX_KV_SLOTS` active
+    /// sequences in distinct KV slots, reading model weights once across the batch.
+    pub fn forward_batch_tokens(
+        &self,
+        input: &BatchDecodeInput<'_>,
+        out_logits: Option<&mut [f32]>,
+        out_tokens: &mut [u32],
+    ) -> Result<(), HalError> {
+        let BatchDecodeInput {
+            token_ids,
+            positions,
+            kv_slots,
+            ple_tok_batch,
+            sample_params,
+        } = *input;
+        let batch_size = token_ids.len();
+        if batch_size == 0 || batch_size > PRISM_MAX_KV_SLOTS as usize {
+            return Err(HalError::InvalidArgument(format!(
+                "forward_batch_tokens requires 1..={PRISM_MAX_KV_SLOTS} tokens, got {batch_size}"
+            )));
+        }
+        if positions.len() != batch_size
+            || kv_slots.len() != batch_size
+            || out_tokens.len() < batch_size
+        {
+            return Err(HalError::InvalidArgument(
+                "forward_batch_tokens slice length mismatch".to_owned(),
+            ));
+        }
+        let mut seen_slots = 0u32;
+        for i in 0..batch_size {
+            let slot = kv_slots[i];
+            if slot >= self.kv_slot_count {
+                return Err(HalError::InvalidArgument(format!(
+                    "forward_batch_tokens kv_slot {slot} >= kv_slot_count {}",
+                    self.kv_slot_count
+                )));
+            }
+            let bit = 1u32 << slot;
+            if (seen_slots & bit) != 0 {
+                return Err(HalError::InvalidArgument(format!(
+                    "forward_batch_tokens duplicate kv_slot {slot}"
+                )));
+            }
+            seen_slots |= bit;
+            if (positions[i] as usize) >= self.max_seq_len {
+                return Err(HalError::InvalidArgument(format!(
+                    "forward_batch_tokens position {} >= max_seq_len {}",
+                    positions[i], self.max_seq_len
+                )));
+            }
+            if (token_ids[i] as usize) >= self.vocab_size {
+                return Err(HalError::InvalidArgument(format!(
+                    "forward_batch_tokens token_id {} >= vocab_size {}",
+                    token_ids[i], self.vocab_size
+                )));
+            }
+        }
+        let ple_ptr = if let Some(ple) = ple_tok_batch {
+            if self.ple_dim == 0 {
+                return Err(HalError::InvalidArgument(
+                    "forward_batch_tokens ple_tok_batch provided for non-PLE model".to_owned(),
+                ));
+            }
+            let expected = batch_size
+                .checked_mul(self.num_layers)
+                .and_then(|v| v.checked_mul(self.ple_dim))
+                .ok_or_else(|| {
+                    HalError::InvalidArgument("forward_batch_tokens PLE size overflow".to_owned())
+                })?;
+            if ple.len() != expected {
+                return Err(HalError::InvalidArgument(format!(
+                    "forward_batch_tokens ple_tok_batch len {} != expected {expected}",
+                    ple.len()
+                )));
+            }
+            ple.as_ptr()
+        } else {
+            ptr::null()
+        };
+        let mut raw_samples: Vec<crate::ffi::PrismSampleParamsRaw> = Vec::new();
+        let sample_ptr = if let Some(params_slice) = sample_params {
+            if params_slice.len() != batch_size {
+                return Err(HalError::InvalidArgument(format!(
+                    "forward_batch_tokens sample_params len {} != batch_size {batch_size}",
+                    params_slice.len()
+                )));
+            }
+            raw_samples.reserve_exact(batch_size);
+            for params in params_slice {
+                let history_len = async_kv::validate_sample_params(params)?;
+                raw_samples.push(async_kv::build_raw_sample_params(
+                    self.vocab_size,
+                    history_len,
+                    params,
+                ));
+            }
+            raw_samples.as_ptr()
+        } else {
+            ptr::null()
+        };
+        let logits_ptr = if let Some(buf) = out_logits {
+            let need = batch_size.checked_mul(self.vocab_size).ok_or_else(|| {
+                HalError::InvalidArgument("forward_batch_tokens logits size overflow".to_owned())
+            })?;
+            if buf.len() < need {
+                return Err(HalError::InvalidArgument(format!(
+                    "forward_batch_tokens out_logits len {} < expected {need}",
+                    buf.len()
+                )));
+            }
+            buf.as_mut_ptr()
+        } else {
+            ptr::null_mut()
+        };
+
+        if let Some((lib_opt, _)) = self.plugin.as_ref() {
+            let Some(f) = lib_opt
+                .as_ref()
+                .and_then(|lib| lib.graph_forward_batch_tokens_fn)
+            else {
+                return Err(HalError::Unavailable(
+                    "forward_batch_tokens symbol missing in plugin".to_owned(),
+                ));
+            };
+            // SAFETY: Valid plugin graph handle, validated slice pointers/lengths, and
+            // `raw_samples` borrows remain live for the duration of the FFI call.
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    token_ids.as_ptr(),
+                    positions.as_ptr(),
+                    kv_slots.as_ptr(),
+                    batch_size as u32,
+                    ple_ptr,
+                    sample_ptr,
+                    logits_ptr,
+                    out_tokens.as_mut_ptr(),
+                )
+            };
+            return match rc {
+                0 => Ok(()),
+                -2 => Err(HalError::Unavailable(
+                    "plugin graph forward_batch_tokens unsupported for this model".to_owned(),
+                )),
+                _ => Err(HalError::KernelFailed(format!(
+                    "plugin graph forward_batch_tokens returned {rc}"
+                ))),
+            };
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: Valid Metal graph handle, validated slice pointers/lengths, and
+            // `raw_samples` borrows remain live for the duration of the FFI call.
+            let rc = unsafe {
+                prism_metal_graph_forward_batch_tokens(
+                    self.handle,
+                    token_ids.as_ptr(),
+                    positions.as_ptr(),
+                    kv_slots.as_ptr(),
+                    batch_size as u32,
+                    ple_ptr,
+                    sample_ptr,
+                    logits_ptr,
+                    out_tokens.as_mut_ptr(),
+                )
+            };
+            match rc {
+                0 => Ok(()),
+                -2 => Err(HalError::Unavailable(
+                    "metal graph forward_batch_tokens unsupported for this model".to_owned(),
+                )),
+                _ => Err(HalError::KernelFailed(format!(
+                    "prism_metal_graph_forward_batch_tokens returned {rc}"
+                ))),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (ple_ptr, sample_ptr, logits_ptr, raw_samples);
+            Err(HalError::Unavailable("not macOS".to_owned()))
+        }
+    }
     /// Returns cumulative `(hits, misses)` from the GPU-resident MoE `ExpertCachePool` if active.
     #[must_use]
     pub fn expert_cache_stats(&self) -> Option<(u64, u64)> {
@@ -2289,9 +2890,10 @@ impl MetalCausalGraph {
     #[must_use]
     pub fn supports_external_moe(&self) -> bool {
         if let Some((lib_opt, _)) = self.plugin.as_ref() {
-            return lib_opt
-                .as_ref()
-                .is_some_and(|lib| lib.graph_set_external_moe_provider_fn.is_some());
+            return lib_opt.as_ref().is_some_and(|lib| {
+                lib.graph_set_external_moe_provider_v2_fn.is_some()
+                    || lib.graph_set_external_moe_provider_fn.is_some()
+            });
         }
         cfg!(target_os = "macos")
     }
@@ -2300,9 +2902,34 @@ impl MetalCausalGraph {
         &self,
         fetch_fn: Option<crate::ffi::ExternalMoeFetchFn>,
         release_fn: Option<crate::ffi::ExternalMoeReleaseFn>,
+        prefetch_async_fn: Option<crate::ffi::PrismExternalMoePrefetchAsyncFn>,
         raw_ctx: *mut c_void,
     ) -> Result<bool, HalError> {
+        let v2_desc = crate::ffi::PrismExternalMoeProviderV2Desc {
+            struct_size: std::mem::size_of::<crate::ffi::PrismExternalMoeProviderV2Desc>() as u32,
+            flags: if prefetch_async_fn.is_some() {
+                crate::ffi::PRISM_EXT_MOE_V2_FLAG_ASYNC_PREFETCH
+            } else {
+                0
+            },
+            fetch_fn,
+            release_fn,
+            prefetch_async_fn,
+            user_ctx: raw_ctx,
+        };
         if let Some((lib_opt, _)) = self.plugin.as_ref() {
+            if let Some(set_v2_fn) = lib_opt
+                .as_ref()
+                .and_then(|lib| lib.graph_set_external_moe_provider_v2_fn)
+            {
+                let rc = unsafe { set_v2_fn(self.handle, &raw const v2_desc) };
+                if rc != 0 {
+                    return Err(HalError::KernelFailed(format!(
+                        "prism_cuda_graph_set_external_moe_provider_v2 returned {rc}"
+                    )));
+                }
+                return Ok(true);
+            }
             let Some(set_fn) = lib_opt
                 .as_ref()
                 .and_then(|lib| lib.graph_set_external_moe_provider_fn)
@@ -2321,23 +2948,21 @@ impl MetalCausalGraph {
         {
             // SAFETY: Valid Metal model handle; C drains pending async work under model mutex.
             let rc = unsafe {
-                prism_metal_graph_set_external_moe_provider(
+                crate::ffi::prism_metal_graph_set_external_moe_provider_v2(
                     self.handle,
-                    fetch_fn,
-                    release_fn,
-                    raw_ctx,
+                    &raw const v2_desc,
                 )
             };
             if rc != 0 {
                 return Err(HalError::KernelFailed(format!(
-                    "prism_metal_graph_set_external_moe_provider returned {rc}"
+                    "prism_metal_graph_set_external_moe_provider_v2 returned {rc}"
                 )));
             }
             Ok(true)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (fetch_fn, release_fn, raw_ctx);
+            let _ = (&v2_desc, fetch_fn, release_fn, prefetch_async_fn, raw_ctx);
             Ok(false)
         }
     }
@@ -2362,6 +2987,7 @@ impl MetalCausalGraph {
         let attached = self.invoke_set_external_moe_provider(
             Some(external_moe_fetch_trampoline),
             Some(external_moe_release_trampoline),
+            Some(external_moe_prefetch_async_trampoline),
             raw_ctx,
         )?;
         if !attached {
@@ -2379,7 +3005,7 @@ impl MetalCausalGraph {
             HalError::KernelFailed("external_moe_ctx mutex poisoned".to_owned())
         })?;
         // SAFETY: C clears callbacks only after synchronizing the model stream under mutex.
-        let _ = self.invoke_set_external_moe_provider(None, None, ptr::null_mut())?;
+        let _ = self.invoke_set_external_moe_provider(None, None, None, ptr::null_mut())?;
         *ctx_guard = None;
         Ok(())
     }
@@ -2409,10 +3035,13 @@ impl MetalCausalGraph {
         cfg!(target_os = "macos")
     }
 
-    /// Returns `true` if the active GPU backend supports batched SGMM PLE prefill.
+    /// Returns `true` if the active GPU backend supports batched SGMM PLE prefill
+    /// (Gemma-4 per-layer embeddings or Qwen4 sparse n-gram PLE).
     #[must_use]
     pub fn supports_prefill_tokens_ple(&self) -> bool {
-        if self.ple_dim == 0 {
+        let has_gemma4_ple = self.ple_dim > 0;
+        let has_q4_ple = self.qwen4_ple_total_embed_dim.load(Ordering::Acquire) > 0;
+        if !has_gemma4_ple && !has_q4_ple {
             return false;
         }
         if let Some((lib_opt, _)) = self.plugin.as_ref() {
@@ -2423,8 +3052,8 @@ impl MetalCausalGraph {
         cfg!(target_os = "macos")
     }
 
-    /// Batched SGMM prefill for Gemma-4 E2B/E4B models with Per-Layer Embeddings (`ple_tok_batch`
-    /// has shape `[token_ids.len(), num_layers * ple_dim]`).
+    /// Batched SGMM prefill for Gemma-4 (`[B, num_layers * ple_dim]`) or Qwen4 PLE
+    /// (`[B, sum(qwen4_ple_embed_dim)]`) models.
     pub fn prefill_tokens_ple(
         &self,
         token_ids: &[u32],
@@ -2444,10 +3073,21 @@ impl MetalCausalGraph {
                 "prefill_tokens_ple token_id or pos out of range".to_owned(),
             ));
         }
+        let q4_ple_row = self.qwen4_ple_total_embed_dim.load(Ordering::Acquire);
+        let row_elems = if self.ple_dim > 0 {
+            self.num_layers
+                .checked_mul(self.ple_dim)
+                .ok_or_else(|| HalError::InvalidArgument("prefill_tokens_ple size overflow".to_owned()))?
+        } else if q4_ple_row > 0 {
+            q4_ple_row
+        } else {
+            return Err(HalError::InvalidArgument(
+                "prefill_tokens_ple requires Gemma-4 or Qwen4 PLE configuration".to_owned(),
+            ));
+        };
         let expected_ple = token_ids
             .len()
-            .checked_mul(self.num_layers)
-            .and_then(|v| v.checked_mul(self.ple_dim))
+            .checked_mul(row_elems)
             .ok_or_else(|| HalError::InvalidArgument("prefill_tokens_ple size overflow".to_owned()))?;
         if ple_tok_batch.len() != expected_ple {
             return Err(HalError::InvalidArgument(format!(
@@ -3110,7 +3750,11 @@ fn validate_graph_inputs_inner(
     }
     let h = cfg.hidden_size;
     let inter = cfg.intermediate_size;
-    if embed_tokens.len() < cfg.vocab_size.saturating_mul(h) || final_norm.len() < h {
+    let deferred_ggml_embed =
+        embed_tokens.is_empty() && (cfg.attn_flags & METAL_ATTN_FLAG_GGML_EMBED_TABLE) != 0;
+    if (!deferred_ggml_embed && embed_tokens.len() < cfg.vocab_size.saturating_mul(h))
+        || final_norm.len() < h
+    {
         return Err(HalError::InvalidArgument(
             "metal graph embed_tokens or final_norm buffer too small".to_owned(),
         ));
@@ -4993,7 +5637,10 @@ mod tests {
             kv_cache_dtype: PRISM_KV_DTYPE_INT8,
             kv_slot_count: 1,
             qwen4_attached: AtomicBool::new(false),
+            has_gpu_ple_table: AtomicBool::new(false),
+                has_gpu_embed_ggml: AtomicBool::new(false),
             qwen4_ple_embed_dim: AtomicUsize::new(0),
+            qwen4_ple_total_embed_dim: AtomicUsize::new(0),
             plugin: None,
             external_moe_ctx: Mutex::new(None),
         };
@@ -6189,10 +6836,209 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn external_moe_v2_prefetch_trampoline_and_plugin_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::ffi::{
+            ExternalMoeFetchFn, ExternalMoeReleaseFn, PRISM_EXT_MOE_V2_FLAG_ASYNC_PREFETCH,
+            PrismExternalMoeProviderV2Desc,
+        };
+
+        assert_eq!(
+            std::mem::size_of::<PrismExternalMoeProviderV2Desc>(),
+            8 + 4 * std::mem::size_of::<*mut c_void>()
+        );
+
+        struct PrefetchRecorder {
+            events: Mutex<Vec<(usize, Vec<u32>, bool)>>,
+            panic_on_prefetch: bool,
+        }
+        impl ExternalMoeProvider for PrefetchRecorder {
+            fn fetch_experts(
+                &self,
+                _layer_idx: usize,
+                _expert_ids: &[u32],
+            ) -> Result<Box<dyn ExternalExpertBatch>, HalError> {
+                Err(HalError::Unavailable("not called".to_owned()))
+            }
+            fn prefetch_experts_async(
+                &self,
+                layer_idx: usize,
+                expert_ids: &[u32],
+                is_speculative: bool,
+            ) {
+                if self.panic_on_prefetch {
+                    panic!("simulated provider prefetch panic");
+                }
+                if let Ok(mut guard) = self.events.lock() {
+                    guard.push((layer_idx, expert_ids.to_vec(), is_speculative));
+                }
+            }
+        }
+
+        let rec = Arc::new(PrefetchRecorder {
+            events: Mutex::new(Vec::new()),
+            panic_on_prefetch: false,
+        });
+        let mut ctx = Box::new(ExternalMoeContext {
+            provider: rec.clone(),
+            active_batch: Mutex::new(None),
+        });
+        let raw_ctx = ptr::from_mut(&mut *ctx).cast::<c_void>();
+        let ids = [3u32, 9u32];
+        assert_eq!(
+            unsafe { external_moe_prefetch_async_trampoline(raw_ctx, 5, ids.as_ptr(), 2, 1) },
+            0
+        );
+        assert_eq!(
+            unsafe { external_moe_prefetch_async_trampoline(raw_ctx, 2, ids.as_ptr(), 1, 0) },
+            0
+        );
+        assert_eq!(
+            unsafe { external_moe_prefetch_async_trampoline(raw_ctx, 2, ptr::null(), 0, 0) },
+            0
+        );
+        assert_eq!(
+            unsafe { external_moe_prefetch_async_trampoline(ptr::null_mut(), 2, ids.as_ptr(), 1, 0) },
+            -1
+        );
+        assert_eq!(
+            unsafe { external_moe_prefetch_async_trampoline(raw_ctx, 2, ptr::null(), 1, 0) },
+            -1
+        );
+        {
+            let events = rec.events.lock().map_err(|_| "poisoned")?;
+            assert_eq!(
+                *events,
+                vec![(5, vec![3, 9], true), (2, vec![3], false)]
+            );
+        }
+
+        // Panic inside provider callback must be caught before unwinding across FFI boundary.
+        let mut panic_ctx = Box::new(ExternalMoeContext {
+            provider: Arc::new(PrefetchRecorder {
+                events: Mutex::new(Vec::new()),
+                panic_on_prefetch: true,
+            }),
+            active_batch: Mutex::new(None),
+        });
+        let panic_raw = ptr::from_mut(&mut *panic_ctx).cast::<c_void>();
+        assert_eq!(
+            unsafe { external_moe_prefetch_async_trampoline(panic_raw, 1, ids.as_ptr(), 2, 1) },
+            -1
+        );
+
+        // Plugin v2 preference + v1 fallback test without touching Metal C symbols.
+        static V2_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static V1_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static V2_LAST_FLAGS: AtomicUsize = AtomicUsize::new(0);
+        static V2_HAS_PREFETCH: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "C" fn mock_set_v2(
+            _handle: u64,
+            desc: *const PrismExternalMoeProviderV2Desc,
+        ) -> c_int {
+            if desc.is_null() {
+                return -1;
+            }
+            let d = unsafe { &*desc };
+            if d.struct_size as usize != std::mem::size_of::<PrismExternalMoeProviderV2Desc>() {
+                return -2;
+            }
+            V2_CALLS.fetch_add(1, Ordering::SeqCst);
+            V2_LAST_FLAGS.store(d.flags as usize, Ordering::SeqCst);
+            V2_HAS_PREFETCH.store(d.prefetch_async_fn.is_some(), Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn mock_set_v1(
+            _handle: u64,
+            _fetch: Option<ExternalMoeFetchFn>,
+            _release: Option<ExternalMoeReleaseFn>,
+            _ctx: *mut c_void,
+        ) -> c_int {
+            V1_CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+
+        V2_CALLS.store(0, Ordering::SeqCst);
+        V1_CALLS.store(0, Ordering::SeqCst);
+        let mut v2_lib = LoadedHalVTable::cpu();
+        v2_lib.graph_set_external_moe_provider_fn = Some(mock_set_v1);
+        v2_lib.graph_set_external_moe_provider_v2_fn = Some(mock_set_v2);
+        let g_v2 = MetalCausalGraph {
+            handle: 0,
+            vocab_size: 16,
+            hidden_size: 16,
+            max_seq_len: 32,
+            num_layers: 1,
+            group_size: 16,
+            ple_dim: 0,
+            qwen4_hc_count: 0,
+            qwen4_hc_lowrank: 0,
+            has_gdn: false,
+            has_sliding_window: false,
+            kv_cache_dtype: PRISM_KV_DTYPE_INT8,
+            kv_slot_count: 1,
+            qwen4_attached: AtomicBool::new(false),
+            has_gpu_ple_table: AtomicBool::new(false),
+            has_gpu_embed_ggml: AtomicBool::new(false),
+            qwen4_ple_embed_dim: AtomicUsize::new(0),
+            qwen4_ple_total_embed_dim: AtomicUsize::new(0),
+            plugin: Some((Some(Arc::new(v2_lib)), ptr::null())),
+            external_moe_ctx: Mutex::new(None),
+        };
+        assert!(g_v2.supports_external_moe());
+        g_v2.set_external_moe_provider(rec.clone())?;
+        assert_eq!(V2_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(V1_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            V2_LAST_FLAGS.load(Ordering::SeqCst) as u32,
+            PRISM_EXT_MOE_V2_FLAG_ASYNC_PREFETCH
+        );
+        assert!(V2_HAS_PREFETCH.load(Ordering::SeqCst));
+        g_v2.clear_external_moe_provider()?;
+        assert_eq!(V2_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(V2_LAST_FLAGS.load(Ordering::SeqCst), 0);
+        assert!(!V2_HAS_PREFETCH.load(Ordering::SeqCst));
+
+        // Plugin without v2 symbol falls back cleanly to v1.
+        let mut v1_lib = LoadedHalVTable::cpu();
+        v1_lib.graph_set_external_moe_provider_fn = Some(mock_set_v1);
+        let g_v1 = MetalCausalGraph {
+            handle: 0,
+            vocab_size: 16,
+            hidden_size: 16,
+            max_seq_len: 32,
+            num_layers: 1,
+            group_size: 16,
+            ple_dim: 0,
+            qwen4_hc_count: 0,
+            qwen4_hc_lowrank: 0,
+            has_gdn: false,
+            has_sliding_window: false,
+            kv_cache_dtype: PRISM_KV_DTYPE_INT8,
+            kv_slot_count: 1,
+            qwen4_attached: AtomicBool::new(false),
+            has_gpu_ple_table: AtomicBool::new(false),
+            has_gpu_embed_ggml: AtomicBool::new(false),
+            qwen4_ple_embed_dim: AtomicUsize::new(0),
+            qwen4_ple_total_embed_dim: AtomicUsize::new(0),
+            plugin: Some((Some(Arc::new(v1_lib)), ptr::null())),
+            external_moe_ctx: Mutex::new(None),
+        };
+        assert!(g_v1.supports_external_moe());
+        g_v1.set_external_moe_provider(rec)?;
+        assert_eq!(V1_CALLS.load(Ordering::SeqCst), 1);
+        g_v1.clear_external_moe_provider()?;
+        assert_eq!(V1_CALLS.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     unsafe extern "C" {
         fn prism_metal_graph_supports_metal4_tensor_ops() -> i32;
         fn prism_metal_test_set_disable_m4(disable: i32);
+        fn prism_metal_test_set_enable_m4_repack_bm16(enable: i32);
         fn prism_metal_test_set_disable_2stage_argmax(disable: i32);
         fn prism_metal_graph_set_external_moe_pool_limit(model_handle: u64, max_slots: u32) -> i32;
     }
@@ -7810,7 +8656,10 @@ mod tests {
             kv_cache_dtype: PRISM_KV_DTYPE_FP16,
             kv_slot_count: 1,
             qwen4_attached: AtomicBool::new(false),
+            has_gpu_ple_table: AtomicBool::new(false),
+                has_gpu_embed_ggml: AtomicBool::new(false),
             qwen4_ple_embed_dim: AtomicUsize::new(0),
+            qwen4_ple_total_embed_dim: AtomicUsize::new(0),
             plugin: None,
             external_moe_ctx: Mutex::new(None),
         };
@@ -9629,6 +10478,1491 @@ mod tests {
             odd_diff < 5e-3,
             "QSA+SWA sparse odd-boundary (swa=11, budget=8) decode vs prefill drifted: {odd_diff}"
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    struct EnableM4RepackBm16Guard;
+
+    #[cfg(target_os = "macos")]
+    impl EnableM4RepackBm16Guard {
+        fn set(enable: bool) -> Self {
+            unsafe { prism_metal_test_set_enable_m4_repack_bm16(i32::from(enable)) };
+            Self
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for EnableM4RepackBm16Guard {
+        fn drop(&mut self) {
+            unsafe { prism_metal_test_set_enable_m4_repack_bm16(0) };
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn make_unit_scale_ggml_tensor(
+        kind: GgmlQuantKind,
+        rows: usize,
+        cols: usize,
+        seed: usize,
+    ) -> Result<Vec<u8>, HalError> {
+        let mut raw = make_valid_ggml_tensor(kind, rows, cols, seed)?;
+        let rb = kind.row_bytes(cols)?;
+        let bb = kind.block_bytes();
+        let nb = cols / kind.block_elems();
+        // Realistic small FP16 block scales so multi-layer SwiGLU outputs stay O(1..10)
+        // matching real LLM weight distributions.
+        let small_f16 = [[0x00u8, 0x18u8], [0x00, 0x1C], [0x00, 0x98], [0x00, 0x14]];
+        for row in 0..rows {
+            for b in 0..nb {
+                let blk = &mut raw[row * rb + b * bb..row * rb + (b + 1) * bb];
+                let sc = small_f16[(row + b + seed) % small_f16.len()];
+                match kind {
+                    GgmlQuantKind::Q4K | GgmlQuantKind::Q5K => {
+                        blk[0..2].copy_from_slice(&sc);
+                        blk[2..4].copy_from_slice(&[0x00, 0x14]);
+                    }
+                    GgmlQuantKind::Q6K => blk[208..210].copy_from_slice(&sc),
+                    GgmlQuantKind::Q80 | GgmlQuantKind::Q40 => blk[0..2].copy_from_slice(&sc),
+                    _ => {}
+                }
+            }
+        }
+        Ok(raw)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn strict_max_abs_diff(a: &[f32], b: &[f32], label: &str) -> f32 {
+        assert_eq!(a.len(), b.len(), "{label}: length mismatch");
+        let mut m = 0.0f32;
+        for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+            assert!(x.is_finite(), "{label}: non-finite lhs[{i}]={x}");
+            assert!(y.is_finite(), "{label}: non-finite rhs[{i}]={y}");
+            let d = (x - y).abs();
+            if d > m {
+                m = d;
+            }
+        }
+        m
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn track2_repack_q6k_q4k_q80_m4_and_q5k_q40_fast_batch_parity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = lock_m5_gpu_test();
+        let h = 256usize;
+        let inter = 256usize;
+        let vocab = 64usize;
+        let q_dim = 256usize;
+        let kv_dim = 128usize;
+
+        // 1. Repacked vs non-repacked parity across Q6_K, Q4_K, Q8_0 for B=1, 4, 8, 16 (sgmm & m4_bm16), 32 (m4_bm32 & M3 fallback)
+        for kind in [GgmlQuantKind::Q6K, GgmlQuantKind::Q4K, GgmlQuantKind::Q80] {
+            let cfg = MetalGraphConfig {
+                vocab_size: vocab,
+                hidden_size: h,
+                intermediate_size: inter,
+                num_layers: 2,
+                num_q_heads: 4,
+                num_kv_heads: 2,
+                head_dim: 64,
+                max_seq_len: 128,
+                group_size: 32,
+                wht_block_size: 1,
+                rms_norm_eps: 1e-6,
+                rope_theta: 10_000.0,
+                quant_mode: METAL_QUANT_GGML,
+                act_kind: METAL_ACT_SWIGLU,
+                kv_cache_dtype: PRISM_KV_DTYPE_FP16,
+                kv_slot_count: 1,
+                embed_scale: 1.0,
+                ..Default::default()
+            };
+            let embed = make_f32_vec(vocab * h, 1401 + kind as usize, 0.08);
+            let final_norm = vec![1.0f32; h];
+            let norm = vec![1.0f32; h];
+            let lm_w = make_unit_scale_ggml_tensor(kind, vocab, h, 1499)?;
+            let make_l = |s: usize| -> Result<_, HalError> {
+                Ok((
+                    make_unit_scale_ggml_tensor(kind, q_dim, h, s + 1)?,
+                    make_unit_scale_ggml_tensor(kind, kv_dim, h, s + 2)?,
+                    make_unit_scale_ggml_tensor(kind, kv_dim, h, s + 3)?,
+                    make_unit_scale_ggml_tensor(kind, h, q_dim, s + 4)?,
+                    make_unit_scale_ggml_tensor(kind, inter, h, s + 5)?,
+                    make_unit_scale_ggml_tensor(kind, inter, h, s + 6)?,
+                    make_unit_scale_ggml_tensor(kind, h, inter, s + 7)?,
+                ))
+            };
+            let w0 = make_l(1410)?;
+            let w1 = make_l(1420)?;
+            let refs = [&w0, &w1].map(|w| MetalGraphLayerRef {
+                input_norm: &norm,
+                kind: MetalLayerKindRef::FullAttention {
+                    q: MetalWeightRef::Ggml { kind, weights: &w.0 },
+                    q_b: None,
+                    k: MetalWeightRef::Ggml { kind, weights: &w.1 },
+                    k_b: None,
+                    v: MetalWeightRef::Ggml { kind, weights: &w.2 },
+                    v_b: None,
+                    o: MetalWeightRef::Ggml { kind, weights: &w.3 },
+                    o_b: None,
+                    q_norm: None,
+                    k_norm: None,
+                    sliding_window: 0,
+                    num_kv_heads: 0,
+                    head_dim: 0,
+                    partial_rotary_dim: None,
+                    rope_theta: 0.0,
+                },
+                post_attn_norm: &norm,
+                attn_post_norm: None,
+                mlp_post_norm: None,
+                layer_scalar: 1.0,
+                inter_dim: 0,
+                kv_source_layer: -1,
+                moe_has_dense_mlp: true,
+                gate: Some(MetalWeightRef::Ggml { kind, weights: &w.4 }),
+                up: Some(MetalWeightRef::Ggml { kind, weights: &w.5 }),
+                down: Some(MetalWeightRef::Ggml { kind, weights: &w.6 }),
+                gemma4_moe: None,
+                gemma4_ple: None,
+            });
+            let lm_ref = Some(MetalWeightRef::Ggml { kind, weights: &lm_w });
+            let g_off = MetalCausalGraph::create(cfg, &embed, &final_norm, lm_ref, &refs)?;
+            let st_off = g_off.configure_phase2(Phase2Config {
+                flags: PRISM_PHASE2_FLAG_WEIGHT_REPACK_OFF,
+                paged_kv_block_size: PRISM_KV_BLOCK_SIZE,
+                paged_kv_num_blocks: 16,
+                repack_vram_budget_ratio: 0.5,
+                ..Default::default()
+            })?;
+            assert!(!st_off.weight_repack_active);
+
+            let g_on = MetalCausalGraph::create(cfg, &embed, &final_norm, lm_ref, &refs)?;
+            let st_on = g_on.configure_phase2(Phase2Config {
+                flags: PRISM_PHASE2_FLAG_WEIGHT_REPACK_AUTO,
+                paged_kv_block_size: PRISM_KV_BLOCK_SIZE,
+                paged_kv_num_blocks: 16,
+                repack_vram_budget_ratio: 0.5,
+                ..Default::default()
+            })?;
+            assert!(st_on.weight_repack_active, "{kind:?} repack must activate");
+            assert_eq!(st_on.repacked_layer_count, 2, "{kind:?} both layers must repack");
+
+            // B=1 (GEMV)
+            let mut l_off1 = vec![0.0f32; vocab];
+            let mut l_on1 = vec![0.0f32; vocab];
+            let t_off1 = g_off.forward_token(5, 0, Some(&mut l_off1))?;
+            let t_on1 = g_on.forward_token(5, 0, Some(&mut l_on1))?;
+            let d1 = strict_max_abs_diff(&l_on1, &l_off1, &format!("{kind:?} B=1"));
+            assert!(d1 < 5e-3, "{kind:?} B=1 repack diff={d1}");
+            assert_eq!(t_on1, t_off1, "{kind:?} B=1 argmax mismatch");
+
+            // B=4 (zero-spill batch), B=8 (sgmm_bm8), B=16 (sgmm_bm16 & m4_bm16), B=32 (sgmm_bm16 2D / Q4K m4_bm32), B=40 (m4_bm32 for all & M3 fallback)
+            for batch_n in [4usize, 8, 16, 32, 40] {
+                g_off.reset_kv(false);
+                g_on.reset_kv(false);
+                let blks: Vec<u32> = (1u32..9u32).collect();
+                let toks: Vec<u32> = (0..batch_n).map(|i| ((i * 7 + 3) % vocab) as u32).collect();
+                let pos: Vec<u32> = (0..batch_n as u32).collect();
+                let mut mask = vec![false; batch_n];
+                mask[batch_n - 1] = true;
+                let seqs = [VarlenSeqDesc {
+                    seq_id: 0,
+                    token_offset: 0,
+                    token_count: batch_n as u32,
+                    start_pos: 0,
+                    block_table_offset: 0,
+                    num_blocks: blks.len() as u32,
+                }];
+                let input = VarlenBatchInput {
+                    seqs: &seqs,
+                    block_tables: &blks,
+                    token_ids: &toks,
+                    positions: &pos,
+                    output_mask: &mask,
+                    ple_tok_batch: None,
+                    sample_params: None,
+                };
+                let mut l_ref = vec![0.0f32; vocab];
+                let mut t_ref = [0u32; 1];
+                g_off.forward_varlen_batch(&input, Some(&mut l_ref), &mut t_ref)?;
+
+                let mut l_rep = vec![0.0f32; vocab];
+                let mut t_rep = [0u32; 1];
+                g_on.forward_varlen_batch(&input, Some(&mut l_rep), &mut t_rep)?;
+                let diff = strict_max_abs_diff(&l_rep, &l_ref, &format!("{kind:?} B={batch_n}"));
+                assert!(diff < 1e-2, "{kind:?} B={batch_n} repack diff={diff}");
+                assert_eq!(t_rep, t_ref, "{kind:?} B={batch_n} argmax mismatch");
+
+                if batch_n == 16 {
+                    // Explicitly exercise BOTH m4_bm16=1 and sgmm_bm16=0
+                    let _g_m4_16 = EnableM4RepackBm16Guard::set(true);
+                    g_on.reset_kv(false);
+                    let mut l_m4_16 = vec![0.0f32; vocab];
+                    let mut t_m4_16 = [0u32; 1];
+                    g_on.forward_varlen_batch(&input, Some(&mut l_m4_16), &mut t_m4_16)?;
+                    let diff_m4_16 =
+                        strict_max_abs_diff(&l_m4_16, &l_ref, &format!("{kind:?} B=16 m4_bm16"));
+                    assert!(diff_m4_16 < 1e-2, "{kind:?} B=16 m4_bm16 diff={diff_m4_16}");
+                    assert_eq!(t_m4_16, t_ref, "{kind:?} B=16 m4_bm16 argmax mismatch");
+                }
+                if batch_n == 32 {
+                    // Explicitly verify Metal 3 sgmm_bm16 2D-grid fallback for B=32
+                    let _m3 = DisableM4Guard::enter();
+                    g_on.reset_kv(false);
+                    let mut l_m3_32 = vec![0.0f32; vocab];
+                    let mut t_m3_32 = [0u32; 1];
+                    g_on.forward_varlen_batch(&input, Some(&mut l_m3_32), &mut t_m3_32)?;
+                    let diff_m3_32 = strict_max_abs_diff(
+                        &l_m3_32,
+                        &l_ref,
+                        &format!("{kind:?} B=32 M3 sgmm fallback"),
+                    );
+                    assert!(diff_m3_32 < 1e-2, "{kind:?} B=32 M3 sgmm fallback diff={diff_m3_32}");
+                    assert_eq!(t_m3_32, t_ref, "{kind:?} B=32 M3 sgmm fallback argmax mismatch");
+                }
+            }
+        }
+
+        // 2. Q5_K and Q4_0 fast small-batch (B=2..4) parity vs sequential B=1 reference
+        for kind in [GgmlQuantKind::Q5K, GgmlQuantKind::Q40] {
+            let cfg = MetalGraphConfig {
+                vocab_size: vocab,
+                hidden_size: h,
+                intermediate_size: inter,
+                num_layers: 1,
+                num_q_heads: 4,
+                num_kv_heads: 2,
+                head_dim: 64,
+                max_seq_len: 32,
+                group_size: 32,
+                wht_block_size: 1,
+                rms_norm_eps: 1e-6,
+                rope_theta: 10_000.0,
+                quant_mode: METAL_QUANT_GGML,
+                act_kind: METAL_ACT_SWIGLU,
+                kv_cache_dtype: PRISM_KV_DTYPE_FP16,
+                kv_slot_count: 4,
+                embed_scale: 1.0,
+                ..Default::default()
+            };
+            let embed = make_f32_vec(vocab * h, 1501 + kind as usize, 0.08);
+            let final_norm = vec![1.0f32; h];
+            let norm = vec![1.0f32; h];
+            let lm_w = make_unit_scale_ggml_tensor(kind, vocab, h, 1599)?;
+            let w0 = (
+                make_unit_scale_ggml_tensor(kind, q_dim, h, 1511)?,
+                make_unit_scale_ggml_tensor(kind, kv_dim, h, 1512)?,
+                make_unit_scale_ggml_tensor(kind, kv_dim, h, 1513)?,
+                make_unit_scale_ggml_tensor(kind, h, q_dim, 1514)?,
+                make_unit_scale_ggml_tensor(kind, inter, h, 1515)?,
+                make_unit_scale_ggml_tensor(kind, inter, h, 1516)?,
+                make_unit_scale_ggml_tensor(kind, h, inter, 1517)?,
+            );
+            let lref = MetalGraphLayerRef {
+                input_norm: &norm,
+                kind: MetalLayerKindRef::FullAttention {
+                    q: MetalWeightRef::Ggml { kind, weights: &w0.0 },
+                    q_b: None,
+                    k: MetalWeightRef::Ggml { kind, weights: &w0.1 },
+                    k_b: None,
+                    v: MetalWeightRef::Ggml { kind, weights: &w0.2 },
+                    v_b: None,
+                    o: MetalWeightRef::Ggml { kind, weights: &w0.3 },
+                    o_b: None,
+                    q_norm: None,
+                    k_norm: None,
+                    sliding_window: 0,
+                    num_kv_heads: 0,
+                    head_dim: 0,
+                    partial_rotary_dim: None,
+                    rope_theta: 0.0,
+                },
+                post_attn_norm: &norm,
+                attn_post_norm: None,
+                mlp_post_norm: None,
+                layer_scalar: 1.0,
+                inter_dim: 0,
+                kv_source_layer: -1,
+                moe_has_dense_mlp: true,
+                gate: Some(MetalWeightRef::Ggml { kind, weights: &w0.4 }),
+                up: Some(MetalWeightRef::Ggml { kind, weights: &w0.5 }),
+                down: Some(MetalWeightRef::Ggml { kind, weights: &w0.6 }),
+                gemma4_moe: None,
+                gemma4_ple: None,
+            };
+            let g_seq = MetalCausalGraph::create(
+                cfg,
+                &embed,
+                &final_norm,
+                Some(MetalWeightRef::Ggml { kind, weights: &lm_w }),
+                &[lref],
+            )?;
+            let g_bat = MetalCausalGraph::create(
+                cfg,
+                &embed,
+                &final_norm,
+                Some(MetalWeightRef::Ggml { kind, weights: &lm_w }),
+                &[lref],
+            )?;
+            let toks = [3u32, 11, 27, 45];
+            for b in [2usize, 3, 4] {
+                g_seq.reset_kv(false);
+                g_bat.reset_kv(false);
+                let mut ref_logits = vec![0.0f32; b * vocab];
+                let mut ref_toks = vec![0u32; b];
+                for s in 0..b {
+                    g_seq.select_kv_slot(s as u32)?;
+                    ref_toks[s] = g_seq.forward_token(
+                        toks[s],
+                        0,
+                        Some(&mut ref_logits[s * vocab..(s + 1) * vocab]),
+                    )?;
+                }
+                let slots: Vec<u32> = (0..b as u32).collect();
+                let pos = vec![0u32; b];
+                let mut bat_logits = vec![0.0f32; b * vocab];
+                let mut bat_toks = vec![0u32; b];
+                g_bat.forward_batch_tokens(
+                    &BatchDecodeInput {
+                        token_ids: &toks[..b],
+                        positions: &pos,
+                        kv_slots: &slots,
+                        ple_tok_batch: None,
+                        sample_params: None,
+                    },
+                    Some(&mut bat_logits),
+                    &mut bat_toks,
+                )?;
+                let diff = bat_logits
+                    .iter()
+                    .zip(&ref_logits)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(diff < 5e-3, "{kind:?} fast batch B={b} diff={diff}");
+                assert_eq!(bat_toks, ref_toks, "{kind:?} fast batch B={b} argmax mismatch");
+            }
+        }
+
+        // 3. Repack budget skip-not-abort: oversized layer 0 MLP must NOT block layer 1 repack
+        {
+            let big_inter = 8192usize;
+            let small_inter = 256usize;
+            let cfg = MetalGraphConfig {
+                vocab_size: vocab,
+                hidden_size: h,
+                intermediate_size: big_inter,
+                num_layers: 2,
+                num_q_heads: 4,
+                num_kv_heads: 2,
+                head_dim: 64,
+                max_seq_len: 32,
+                group_size: 32,
+                wht_block_size: 1,
+                rms_norm_eps: 1e-6,
+                rope_theta: 10_000.0,
+                quant_mode: METAL_QUANT_GGML,
+                act_kind: METAL_ACT_SWIGLU,
+                kv_cache_dtype: PRISM_KV_DTYPE_FP16,
+                kv_slot_count: 1,
+                embed_scale: 1.0,
+                ..Default::default()
+            };
+            let embed = make_f32_vec(vocab * h, 1601, 0.08);
+            let final_norm = vec![1.0f32; h];
+            let norm = vec![1.0f32; h];
+            let kind = GgmlQuantKind::Q6K;
+            let w0 = (
+                make_valid_ggml_tensor(kind, q_dim, h, 1611)?,
+                make_valid_ggml_tensor(kind, kv_dim, h, 1612)?,
+                make_valid_ggml_tensor(kind, kv_dim, h, 1613)?,
+                make_valid_ggml_tensor(kind, h, q_dim, 1614)?,
+                make_valid_ggml_tensor(kind, big_inter, h, 1615)?,
+                make_valid_ggml_tensor(kind, big_inter, h, 1616)?,
+                make_valid_ggml_tensor(kind, h, big_inter, 1617)?,
+            );
+            let w1 = (
+                make_valid_ggml_tensor(kind, q_dim, h, 1621)?,
+                make_valid_ggml_tensor(kind, kv_dim, h, 1622)?,
+                make_valid_ggml_tensor(kind, kv_dim, h, 1623)?,
+                make_valid_ggml_tensor(kind, h, q_dim, 1624)?,
+                make_valid_ggml_tensor(kind, small_inter, h, 1625)?,
+                make_valid_ggml_tensor(kind, small_inter, h, 1626)?,
+                make_valid_ggml_tensor(kind, h, small_inter, 1627)?,
+            );
+            let refs = [
+                MetalGraphLayerRef {
+                    input_norm: &norm,
+                    kind: MetalLayerKindRef::FullAttention {
+                        q: MetalWeightRef::Ggml { kind, weights: &w0.0 },
+                        q_b: None,
+                        k: MetalWeightRef::Ggml { kind, weights: &w0.1 },
+                        k_b: None,
+                        v: MetalWeightRef::Ggml { kind, weights: &w0.2 },
+                        v_b: None,
+                        o: MetalWeightRef::Ggml { kind, weights: &w0.3 },
+                        o_b: None,
+                        q_norm: None,
+                        k_norm: None,
+                        sliding_window: 0,
+                        num_kv_heads: 0,
+                        head_dim: 0,
+                        partial_rotary_dim: None,
+                        rope_theta: 0.0,
+                    },
+                    post_attn_norm: &norm,
+                    attn_post_norm: None,
+                    mlp_post_norm: None,
+                    layer_scalar: 1.0,
+                    inter_dim: big_inter as u32,
+                    kv_source_layer: -1,
+                    moe_has_dense_mlp: true,
+                    gate: Some(MetalWeightRef::Ggml { kind, weights: &w0.4 }),
+                    up: Some(MetalWeightRef::Ggml { kind, weights: &w0.5 }),
+                    down: Some(MetalWeightRef::Ggml { kind, weights: &w0.6 }),
+                    gemma4_moe: None,
+                    gemma4_ple: None,
+                },
+                MetalGraphLayerRef {
+                    input_norm: &norm,
+                    kind: MetalLayerKindRef::FullAttention {
+                        q: MetalWeightRef::Ggml { kind, weights: &w1.0 },
+                        q_b: None,
+                        k: MetalWeightRef::Ggml { kind, weights: &w1.1 },
+                        k_b: None,
+                        v: MetalWeightRef::Ggml { kind, weights: &w1.2 },
+                        v_b: None,
+                        o: MetalWeightRef::Ggml { kind, weights: &w1.3 },
+                        o_b: None,
+                        q_norm: None,
+                        k_norm: None,
+                        sliding_window: 0,
+                        num_kv_heads: 0,
+                        head_dim: 0,
+                        partial_rotary_dim: None,
+                        rope_theta: 0.0,
+                    },
+                    post_attn_norm: &norm,
+                    attn_post_norm: None,
+                    mlp_post_norm: None,
+                    layer_scalar: 1.0,
+                    inter_dim: small_inter as u32,
+                    kv_source_layer: -1,
+                    moe_has_dense_mlp: true,
+                    gate: Some(MetalWeightRef::Ggml { kind, weights: &w1.4 }),
+                    up: Some(MetalWeightRef::Ggml { kind, weights: &w1.5 }),
+                    down: Some(MetalWeightRef::Ggml { kind, weights: &w1.6 }),
+                    gemma4_moe: None,
+                    gemma4_ple: None,
+                },
+            ];
+            let g_tight = MetalCausalGraph::create(cfg, &embed, &final_norm, None, &refs)?;
+            // Tiny ratio (~1-2 MiB on 32-64 GiB UMA): layer 0 gateUpW (~3.5 MiB) exceeds budget and is skipped,
+            // while layer 0 attn + layer 1 attn/MLP still repack!
+            let st_tight = g_tight.configure_phase2(Phase2Config {
+                flags: PRISM_PHASE2_FLAG_WEIGHT_REPACK_AUTO,
+                repack_vram_budget_ratio: 4e-5,
+                ..Default::default()
+            })?;
+            assert!(st_tight.weight_repack_active);
+            assert_eq!(
+                st_tight.repacked_layer_count, 2,
+                "oversized tensor in layer 0 must be skipped without blocking layer 1 repack"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn track2_paged_varlen_fa2_and_splitk_dual_mode_parity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = lock_m5_gpu_test();
+        let vocab = 48usize;
+
+        // Mode A: Tiled FA2 Prefill (max_seq_toks >= 16) across hd=64/128, SWA, softcap, sinks, INT8/FP16/FP8
+        for (head_dim, num_q, num_kv) in [(64usize, 4usize, 2usize), (128usize, 4usize, 2usize)] {
+            for kv_dtype in [PRISM_KV_DTYPE_INT8, PRISM_KV_DTYPE_FP16, PRISM_KV_DTYPE_FP8] {
+                let h = 256usize;
+                let inter = 256usize;
+                let cfg = MetalGraphConfig {
+                    vocab_size: vocab,
+                    hidden_size: h,
+                    intermediate_size: inter,
+                    num_layers: 1,
+                    num_q_heads: num_q,
+                    num_kv_heads: num_kv,
+                    head_dim,
+                    max_seq_len: 128,
+                    group_size: 64,
+                    wht_block_size: 1,
+                    rms_norm_eps: 1e-6,
+                    rope_theta: 10_000.0,
+                    quant_mode: METAL_QUANT_W8,
+                    act_kind: METAL_ACT_SWIGLU,
+                    attn_logit_softcap: 25.0,
+                    embed_scale: 1.0,
+                    kv_cache_dtype: kv_dtype,
+                    kv_slot_count: 3,
+                    ..Default::default()
+                };
+                let embed = make_f32_vec(vocab * h, 1701 + head_dim + kv_dtype as usize, 0.15);
+                let final_norm = vec![1.0f32; h];
+                let mut layer = pack_layer_with_mode(&cfg, 1710 + head_dim, METAL_QUANT_W8, false, 0.25);
+                if let OwnedLayer::Attn(ref mut a) = layer {
+                    a.sliding_window = 24;
+                }
+                let sinks = make_f32_vec(num_q, 1720, 0.8);
+                let ext = MetalLayerPhase2cExt {
+                    attn_sinks: Some(&sinks),
+                    ..Default::default()
+                };
+                let g_ref = MetalCausalGraph::create_with_optional_ext(
+                    cfg,
+                    &embed,
+                    &final_norm,
+                    None,
+                    &[layer.as_ref()],
+                    Some(&[ext]),
+                )?;
+                let g_var = MetalCausalGraph::create_with_optional_ext(
+                    cfg,
+                    &embed,
+                    &final_norm,
+                    None,
+                    &[layer.as_ref()],
+                    Some(&[ext]),
+                )?;
+                assert!(g_var.enable_paged_kv(PRISM_KV_BLOCK_SIZE, 32)?);
+
+                let seq0: Vec<u32> = (0..36).map(|i| ((i * 5 + 1) % vocab) as u32).collect();
+                let seq1: Vec<u32> = (0..29).map(|i| ((i * 7 + 3) % vocab) as u32).collect();
+                let seq2: Vec<u32> = (0..16).map(|i| ((i * 11 + 2) % vocab) as u32).collect();
+
+                let mut ref_logits = vec![vec![0.0f32; vocab]; 3];
+                let mut ref_toks = [0u32; 3];
+                for (si, seq) in [&seq0, &seq1, &seq2].iter().enumerate() {
+                    g_ref.select_kv_slot(si as u32)?;
+                    for (p, &t) in seq.iter().enumerate() {
+                        let is_last = p + 1 == seq.len();
+                        let out = g_ref.forward_token(
+                            t,
+                            p,
+                            is_last.then_some(ref_logits[si].as_mut_slice()),
+                        )?;
+                        if is_last {
+                            ref_toks[si] = out;
+                        }
+                    }
+                }
+
+                // Warmup seq1[0..10] and seq2[0..15], then ragged mixed batch:
+                // seq0: len=36 (pos 0..35), seq1: len=19 (pos 10..28), seq2: len=1 (pos 15) -> hits FA2!
+                let blk0 = [1u32, 2, 3];
+                let blk1 = [4u32, 5];
+                let blk2 = [6u32];
+                {
+                    let mut bt = Vec::new();
+                    bt.extend_from_slice(&blk1);
+                    bt.extend_from_slice(&blk2);
+                    let mut tids = Vec::new();
+                    tids.extend_from_slice(&seq1[..10]);
+                    tids.extend_from_slice(&seq2[..15]);
+                    let mut pos = Vec::new();
+                    pos.extend(0u32..10u32);
+                    pos.extend(0u32..15u32);
+                    let mask = vec![false; tids.len()];
+                    let seqs = [
+                        VarlenSeqDesc {
+                            seq_id: 1,
+                            token_offset: 0,
+                            token_count: 10,
+                            start_pos: 0,
+                            block_table_offset: 0,
+                            num_blocks: blk1.len() as u32,
+                        },
+                        VarlenSeqDesc {
+                            seq_id: 2,
+                            token_offset: 10,
+                            token_count: 15,
+                            start_pos: 0,
+                            block_table_offset: blk1.len() as u32,
+                            num_blocks: blk2.len() as u32,
+                        },
+                    ];
+                    let mut no_out: [u32; 0] = [];
+                    g_var.forward_varlen_batch(
+                        &VarlenBatchInput {
+                            seqs: &seqs,
+                            block_tables: &bt,
+                            token_ids: &tids,
+                            positions: &pos,
+                            output_mask: &mask,
+                            ple_tok_batch: None,
+                            sample_params: None,
+                        },
+                        None,
+                        &mut no_out,
+                    )?;
+                }
+                let mut bt = Vec::new();
+                let bt0 = bt.len() as u32;
+                bt.extend_from_slice(&blk0);
+                let bt1 = bt.len() as u32;
+                bt.extend_from_slice(&blk1);
+                let bt2 = bt.len() as u32;
+                bt.extend_from_slice(&blk2);
+                let mut tids = Vec::new();
+                let mut pos = Vec::new();
+                let mut mask = Vec::new();
+                tids.extend_from_slice(&seq0);
+                pos.extend(0u32..36u32);
+                mask.extend(std::iter::repeat_n(false, 35));
+                mask.push(true);
+                let off1 = tids.len() as u32;
+                tids.extend_from_slice(&seq1[10..]);
+                pos.extend(10u32..29u32);
+                mask.extend(std::iter::repeat_n(false, 18));
+                mask.push(true);
+                let off2 = tids.len() as u32;
+                tids.push(seq2[15]);
+                pos.push(15);
+                mask.push(true);
+
+                let seqs = [
+                    VarlenSeqDesc {
+                        seq_id: 0,
+                        token_offset: 0,
+                        token_count: 36,
+                        start_pos: 0,
+                        block_table_offset: bt0,
+                        num_blocks: blk0.len() as u32,
+                    },
+                    VarlenSeqDesc {
+                        seq_id: 1,
+                        token_offset: off1,
+                        token_count: 19,
+                        start_pos: 10,
+                        block_table_offset: bt1,
+                        num_blocks: blk1.len() as u32,
+                    },
+                    VarlenSeqDesc {
+                        seq_id: 2,
+                        token_offset: off2,
+                        token_count: 1,
+                        start_pos: 15,
+                        block_table_offset: bt2,
+                        num_blocks: blk2.len() as u32,
+                    },
+                ];
+                let mut out_logits = vec![0.0f32; 3 * vocab];
+                let mut out_toks = [0u32; 3];
+                g_var.forward_varlen_batch(
+                    &VarlenBatchInput {
+                        seqs: &seqs,
+                        block_tables: &bt,
+                        token_ids: &tids,
+                        positions: &pos,
+                        output_mask: &mask,
+                        ple_tok_batch: None,
+                        sample_params: None,
+                    },
+                    Some(&mut out_logits),
+                    &mut out_toks,
+                )?;
+                let tol = if kv_dtype == PRISM_KV_DTYPE_FP8 { 5e-2 } else { 2e-2 };
+                for si in 0..3 {
+                    let diff = strict_max_abs_diff(
+                        &out_logits[si * vocab..(si + 1) * vocab],
+                        &ref_logits[si],
+                        &format!("Paged Varlen FA2 hd={head_dim} kv={kv_dtype} seq{si}"),
+                    );
+                    assert!(
+                        diff < tol,
+                        "Paged Varlen FA2 hd={head_dim} kv={kv_dtype} seq{si} diff={diff} >= {tol}"
+                    );
+                    assert_eq!(
+                        out_toks[si], ref_toks[si],
+                        "Paged Varlen FA2 hd={head_dim} kv={kv_dtype} seq{si} argmax mismatch"
+                    );
+                }
+            }
+        }
+
+        // Mode B: Split-K Flash-Decode (max_seq_toks < 16 && max_kv_end >= 256 && q_heads*total_tokens <= 256)
+        // Covers hd=64 (scalar loop), hd=128 (float4 loop), hd=256 (float4 2-elem loop) across INT8/FP16/FP8 with SWA+softcap+sinks
+        for (head_dim, kv_dtype) in [
+            (64usize, PRISM_KV_DTYPE_INT8),
+            (128usize, PRISM_KV_DTYPE_FP16),
+            (256usize, PRISM_KV_DTYPE_FP8),
+        ] {
+            let h = 256usize;
+            let inter = 256usize;
+            let cfg = MetalGraphConfig {
+                vocab_size: vocab,
+                hidden_size: h,
+                intermediate_size: inter,
+                num_layers: 1,
+                num_q_heads: 4,
+                num_kv_heads: 2,
+                head_dim,
+                max_seq_len: 384,
+                group_size: 64,
+                wht_block_size: 1,
+                rms_norm_eps: 1e-6,
+                rope_theta: 10_000.0,
+                quant_mode: METAL_QUANT_W8,
+                act_kind: METAL_ACT_SWIGLU,
+                attn_logit_softcap: 30.0,
+                embed_scale: 1.0,
+                kv_cache_dtype: kv_dtype,
+                kv_slot_count: 2,
+                ..Default::default()
+            };
+            let embed = make_f32_vec(vocab * h, 1801 + head_dim, 0.12);
+            let final_norm = vec![1.0f32; h];
+            let mut layer = pack_layer_with_mode(&cfg, 1810 + head_dim, METAL_QUANT_W8, false, 0.2);
+            if let OwnedLayer::Attn(ref mut a) = layer {
+                a.sliding_window = 270;
+            }
+            let sinks = make_f32_vec(4, 1820, 0.6);
+            let ext = MetalLayerPhase2cExt {
+                attn_sinks: Some(&sinks),
+                ..Default::default()
+            };
+            let g_ref = MetalCausalGraph::create_with_optional_ext(
+                cfg,
+                &embed,
+                &final_norm,
+                None,
+                &[layer.as_ref()],
+                Some(&[ext]),
+            )?;
+            let g_var = MetalCausalGraph::create_with_optional_ext(
+                cfg,
+                &embed,
+                &final_norm,
+                None,
+                &[layer.as_ref()],
+                Some(&[ext]),
+            )?;
+            assert!(g_var.enable_paged_kv(PRISM_KV_BLOCK_SIZE, 48)?);
+
+            let seq0: Vec<u32> = (0..281).map(|i| ((i * 5 + 1) % vocab) as u32).collect();
+            let seq1: Vec<u32> = (0..311).map(|i| ((i * 7 + 3) % vocab) as u32).collect();
+
+            // Reference: prefill prefix + decode final token on each slot
+            let mut ref_logits = [vec![0.0f32; vocab], vec![0.0f32; vocab]];
+            let mut ref_toks = [0u32; 2];
+            for (si, seq) in [&seq0, &seq1].iter().enumerate() {
+                g_ref.select_kv_slot(si as u32)?;
+                let _ = g_ref.prefill_tokens(&seq[..seq.len() - 1], 0, None)?;
+                ref_toks[si] = g_ref.forward_token(
+                    *seq.last().ok_or("empty")?,
+                    seq.len() - 1,
+                    Some(&mut ref_logits[si]),
+                )?;
+            }
+
+            // Varlen prefix prefill for each slot separately (<= 512 tokens per varlen call)
+            let blk0: Vec<u32> = (1u32..19u32).collect();
+            let blk1: Vec<u32> = (19u32..39u32).collect();
+            let mut bt = Vec::new();
+            let bt0 = bt.len() as u32;
+            bt.extend_from_slice(&blk0);
+            let bt1 = bt.len() as u32;
+            bt.extend_from_slice(&blk1);
+            for (si, (seq_slice, bt_off, n_blks)) in [
+                (&seq0[..280], bt0, blk0.len() as u32),
+                (&seq1[..310], bt1, blk1.len() as u32),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let pos: Vec<u32> = (0u32..seq_slice.len() as u32).collect();
+                let mask = vec![false; seq_slice.len()];
+                let seqs = [VarlenSeqDesc {
+                    seq_id: si as u32,
+                    token_offset: 0,
+                    token_count: seq_slice.len() as u32,
+                    start_pos: 0,
+                    block_table_offset: bt_off,
+                    num_blocks: n_blks,
+                }];
+                let mut no_out: [u32; 0] = [];
+                g_var.forward_varlen_batch(
+                    &VarlenBatchInput {
+                        seqs: &seqs,
+                        block_tables: &bt,
+                        token_ids: seq_slice,
+                        positions: &pos,
+                        output_mask: &mask,
+                        ple_tok_batch: None,
+                        sample_params: None,
+                    },
+                    None,
+                    &mut no_out,
+                )?;
+            }
+            // Pure decode step: total_tokens=2, max_seq_toks=1, max_kv_end=311 >= 256, q_heads*2=8 <= 256 -> Split-K!
+            let dec_tids = [seq0[280], seq1[310]];
+            let dec_pos = [280u32, 310u32];
+            let dec_mask = [true, true];
+            let dec_seqs = [
+                VarlenSeqDesc {
+                    seq_id: 0,
+                    token_offset: 0,
+                    token_count: 1,
+                    start_pos: 280,
+                    block_table_offset: bt0,
+                    num_blocks: blk0.len() as u32,
+                },
+                VarlenSeqDesc {
+                    seq_id: 1,
+                    token_offset: 1,
+                    token_count: 1,
+                    start_pos: 310,
+                    block_table_offset: bt1,
+                    num_blocks: blk1.len() as u32,
+                },
+            ];
+            let mut out_logits = vec![0.0f32; 2 * vocab];
+            let mut out_toks = [0u32; 2];
+            g_var.forward_varlen_batch(
+                &VarlenBatchInput {
+                    seqs: &dec_seqs,
+                    block_tables: &bt,
+                    token_ids: &dec_tids,
+                    positions: &dec_pos,
+                    output_mask: &dec_mask,
+                    ple_tok_batch: None,
+                    sample_params: None,
+                },
+                Some(&mut out_logits),
+                &mut out_toks,
+            )?;
+            for si in 0..2 {
+                let diff = out_logits[si * vocab..(si + 1) * vocab]
+                    .iter()
+                    .zip(&ref_logits[si])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    diff < 1e-2,
+                    "Paged Varlen Split-K hd={head_dim} kv={kv_dtype} seq{si} diff={diff}"
+                );
+                assert_eq!(
+                    out_toks[si], ref_toks[si],
+                    "Paged Varlen Split-K hd={head_dim} kv={kv_dtype} seq{si} argmax mismatch"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn track2_2d_batched_argmax_and_sampling_with_inline_softcap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = lock_m5_gpu_test();
+        let vocab = 2048usize;
+        let h = 128usize;
+        let inter = 256usize;
+        let c = 32usize;
+        let cfg = MetalGraphConfig {
+            vocab_size: vocab,
+            hidden_size: h,
+            intermediate_size: inter,
+            num_layers: 1,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 32,
+            max_seq_len: 16,
+            group_size: 64,
+            wht_block_size: 1,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            quant_mode: METAL_QUANT_W8,
+            act_kind: METAL_ACT_SWIGLU,
+            final_logit_softcap: 20.0,
+            embed_scale: 1.0,
+            kv_cache_dtype: PRISM_KV_DTYPE_FP16,
+            kv_slot_count: 16,
+            ..Default::default()
+        };
+        let embed = make_f32_vec(vocab * h, 1901, 0.25);
+        let final_norm = vec![1.0f32; h];
+        let layer = pack_layer_with_mode(&cfg, 1911, METAL_QUANT_W8, false, 0.35);
+
+        let g_ref = MetalCausalGraph::create(cfg, &embed, &final_norm, None, &[layer.as_ref()])?;
+        let g_var = MetalCausalGraph::create(cfg, &embed, &final_norm, None, &[layer.as_ref()])?;
+        assert!(g_var.enable_paged_kv(PRISM_KV_BLOCK_SIZE, (c + 2) as u32)?);
+
+        let toks: Vec<u32> = (0..c).map(|i| ((i * 53 + 7) % vocab) as u32).collect();
+        let pos = vec![0u32; c];
+        let mask = vec![true; c];
+        let blks: Vec<u32> = (1u32..=(c as u32)).collect();
+        let seqs: Vec<VarlenSeqDesc> = (0..c as u32)
+            .map(|i| VarlenSeqDesc {
+                seq_id: i,
+                token_offset: i,
+                token_count: 1,
+                start_pos: 0,
+                block_table_offset: i,
+                num_blocks: 1,
+            })
+            .collect();
+
+        // 1. 2D Batched Argmax: inline softcap (out_logits=None) vs materialized softcap (out_logits=Some) vs fallback
+        let mut mat_logits = vec![0.0f32; c * vocab];
+        let mut arg_mat = vec![0u32; c];
+        g_var.forward_varlen_batch(
+            &VarlenBatchInput {
+                seqs: &seqs,
+                block_tables: &blks,
+                token_ids: &toks,
+                positions: &pos,
+                output_mask: &mask,
+                ple_tok_batch: None,
+                sample_params: None,
+            },
+            Some(&mut mat_logits),
+            &mut arg_mat,
+        )?;
+
+        let mut arg_inline = vec![0u32; c];
+        g_var.forward_varlen_batch(
+            &VarlenBatchInput {
+                seqs: &seqs,
+                block_tables: &blks,
+                token_ids: &toks,
+                positions: &pos,
+                output_mask: &mask,
+                ple_tok_batch: None,
+                sample_params: None,
+            },
+            None,
+            &mut arg_inline,
+        )?;
+        assert_eq!(
+            arg_inline, arg_mat,
+            "2D batched argmax inline softcap must match materialized softcap across c=32"
+        );
+
+        let mut arg_fallback = vec![0u32; c];
+        {
+            let _dis = Disable2StageArgmaxGuard::enter();
+            g_var.forward_varlen_batch(
+                &VarlenBatchInput {
+                    seqs: &seqs,
+                    block_tables: &blks,
+                    token_ids: &toks,
+                    positions: &pos,
+                    output_mask: &mask,
+                    ple_tok_batch: None,
+                    sample_params: None,
+                },
+                None,
+                &mut arg_fallback,
+            )?;
+        }
+        assert_eq!(arg_fallback, arg_mat, "2D batched argmax must match fallback path");
+
+        // 2. 2D Batched Heterogeneous Sampling (c=32 varlen + c=16 batch_decode) with inline softcap
+        let words = vocab.div_ceil(32);
+        let histories: Vec<Vec<u32>> = (0..c)
+            .map(|i| vec![((i * 19 + 3) % vocab) as u32, arg_mat[i]])
+            .collect();
+        let bitmasks: Vec<Vec<u32>> = (0..c)
+            .map(|i| {
+                let mut bm = vec![0u32; words];
+                // Allow a distinct subset of 64 tokens per row
+                for k in 0..64 {
+                    let tid = (i * 41 + k * 7) % vocab;
+                    bm[tid / 32] |= 1u32 << (tid % 32);
+                }
+                bm
+            })
+            .collect();
+        let params: Vec<MetalSampleParams<'_>> = (0..c)
+            .map(|i| MetalSampleParams {
+                temperature: if i % 4 == 0 { 0.0 } else { 0.75 + 0.05 * ((i % 5) as f32) },
+                top_p: if i % 3 == 0 { 0.9 } else { 1.0 },
+                min_p: if i % 5 == 0 { 0.05 } else { 0.0 },
+                top_k: if i % 2 == 0 { 16 } else { 0 },
+                repetition_penalty: if i % 2 == 1 { 1.35 } else { 1.0 },
+                frequency_penalty: if i % 3 == 1 { 0.2 } else { 0.0 },
+                rng_seed: 0x1234_5678_9abc_def0u64.wrapping_add(i as u64 * 97),
+                history_tokens: &histories[i],
+                vocab_bitmask: (i % 4 == 2).then_some(bitmasks[i].as_slice()),
+            })
+            .collect();
+
+        // Single-token sampled reference on g_ref (which computes exact same logits at pos=0)
+        let mut ref_sampled = vec![0u32; c];
+        for i in 0..c {
+            g_ref.reset_kv(false);
+            ref_sampled[i] = g_ref.forward_token_sampled(toks[i], 0, &params[i])?.token_id;
+        }
+
+        // 2a. Varlen 2D sampled with inline softcap (out_logits = None)
+        let mut var_sampled_inline = vec![0u32; c];
+        g_var.forward_varlen_batch(
+            &VarlenBatchInput {
+                seqs: &seqs,
+                block_tables: &blks,
+                token_ids: &toks,
+                positions: &pos,
+                output_mask: &mask,
+                ple_tok_batch: None,
+                sample_params: Some(&params),
+            },
+            None,
+            &mut var_sampled_inline,
+        )?;
+        // 2b. Varlen 2D sampled with materialized softcap (out_logits = Some)
+        let mut var_sampled_mat = vec![0u32; c];
+        let mut tmp_logits = vec![0.0f32; c * vocab];
+        g_var.forward_varlen_batch(
+            &VarlenBatchInput {
+                seqs: &seqs,
+                block_tables: &blks,
+                token_ids: &toks,
+                positions: &pos,
+                output_mask: &mask,
+                ple_tok_batch: None,
+                sample_params: Some(&params),
+            },
+            Some(&mut tmp_logits),
+            &mut var_sampled_mat,
+        )?;
+        assert_eq!(
+            var_sampled_inline, var_sampled_mat,
+            "2D batched sampling inline softcap must match materialized softcap"
+        );
+        // Verify bitmask constraint honored for every masked row and exact match with single-token reference on greedy rows
+        for i in 0..c {
+            if let Some(bm) = params[i].vocab_bitmask {
+                let tid = var_sampled_inline[i] as usize;
+                assert_ne!(
+                    (bm[tid / 32] >> (tid % 32)) & 1u32,
+                    0,
+                    "row {i} sampled disallowed token {tid}"
+                );
+            }
+            if params[i].temperature == 0.0 {
+                assert_eq!(
+                    var_sampled_inline[i], ref_sampled[i],
+                    "2D varlen greedy sampling row {i} must match single-token forward_token_sampled"
+                );
+            }
+        }
+        // Stochastic rows: verify bit-exact parity between 2D batch_decode (c=16) and 2D varlen (c=16)
+        // AND verify at least 90% exact match vs single-token FP32 GEMV (minor CDF boundary flips come only from FP16 vs FP32 matmul ~1e-4)
+        let exact_matches = var_sampled_inline
+            .iter()
+            .zip(&ref_sampled)
+            .filter(|(a, b)| a == b)
+            .count();
+        assert!(
+            exact_matches >= c - 3,
+            "too many stochastic CDF boundary diffs vs single-token FP32 reference: {exact_matches}/{c}"
+        );
+
+        // 2c. Static batch_decode (c=16) 2D batched sampling with inline softcap vs varlen (c=16) bit-for-bit
+        let g_bat = MetalCausalGraph::create(cfg, &embed, &final_norm, None, &[layer.as_ref()])?;
+        let slots16: Vec<u32> = (0..16u32).collect();
+        let mut bat_sampled = vec![0u32; 16];
+        g_bat.forward_batch_tokens(
+            &BatchDecodeInput {
+                token_ids: &toks[..16],
+                positions: &pos[..16],
+                kv_slots: &slots16,
+                ple_tok_batch: None,
+                sample_params: Some(&params[..16]),
+            },
+            None,
+            &mut bat_sampled,
+        )?;
+        let mut var16_sampled = vec![0u32; 16];
+        g_var.forward_varlen_batch(
+            &VarlenBatchInput {
+                seqs: &seqs[..16],
+                block_tables: &blks[..16],
+                token_ids: &toks[..16],
+                positions: &pos[..16],
+                output_mask: &mask[..16],
+                ple_tok_batch: None,
+                sample_params: Some(&params[..16]),
+            },
+            None,
+            &mut var16_sampled,
+        )?;
+        assert_eq!(
+            bat_sampled, var16_sampled,
+            "2D batch_decode sampling (c=16) must match 2D varlen sampling (c=16) bit-for-bit"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn track2_small_op_fusions_dual_norm_wht128_gather_and_postnorm_chain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = lock_m5_gpu_test();
+        let vocab = 64usize;
+        let h = 256usize;
+        let inter = 256usize;
+        let cfg = MetalGraphConfig {
+            vocab_size: vocab,
+            hidden_size: h,
+            intermediate_size: inter,
+            num_layers: 2,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 64,
+            max_seq_len: 32,
+            group_size: 64,
+            wht_block_size: 128,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            quant_mode: METAL_QUANT_W4_HADAMARD_128,
+            act_kind: METAL_ACT_GEGLU,
+            embed_scale: 1.0,
+            kv_cache_dtype: PRISM_KV_DTYPE_FP16,
+            kv_slot_count: 4,
+            ..Default::default()
+        };
+        let embed = make_f32_vec(vocab * h, 2001, 0.15);
+        let final_norm = make_f32_vec(h, 2002, 0.4).into_iter().map(|v| v.abs() + 0.5).collect::<Vec<_>>();
+        let lm_w4 = pack_weight(vocab, h, cfg.group_size, 128, 2003, true);
+
+        // Layer 0: mixed W4-Hadamard-128 + W8 (triggers single-pass prepare_norm_dual + wht128_simd)
+        // Layer 1: pure W4-Hadamard-128
+        // Both layers have attn_post_norm + mlp_post_norm + layer_scalar (triggers g_rmsnorm_add_and_next_norm_wht)
+        let mut l0 = match pack_layer_with_mode(&cfg, 2010, METAL_QUANT_W4_HADAMARD_128, false, 0.25) {
+            OwnedLayer::Attn(a) => a,
+            OwnedLayer::Gdn(_) => return Err("unexpected gdn".into()),
+        };
+        l0.v = pack_weight(2 * 64, h, cfg.group_size, 1, 2015, false); // W8 mixed with W4 Q/K
+        l0.up = pack_weight(inter, h, cfg.group_size, 1, 2016, false); // W8 mixed with W4 Gate
+        let l1 = match pack_layer_with_mode(&cfg, 2020, METAL_QUANT_W4_HADAMARD_128, false, 0.25) {
+            OwnedLayer::Attn(a) => a,
+            OwnedLayer::Gdn(_) => return Err("unexpected gdn".into()),
+        };
+        let apn0: Vec<f32> = make_f32_vec(h, 2030, 0.3).into_iter().map(|v| v.abs() + 0.6).collect();
+        let mpn0: Vec<f32> = make_f32_vec(h, 2031, 0.3).into_iter().map(|v| v.abs() + 0.6).collect();
+        let apn1: Vec<f32> = make_f32_vec(h, 2032, 0.3).into_iter().map(|v| v.abs() + 0.6).collect();
+        let mpn1: Vec<f32> = make_f32_vec(h, 2033, 0.3).into_iter().map(|v| v.abs() + 0.6).collect();
+
+        fn make_ref<'a>(
+            a: &'a OwnedAttnLayer,
+            apn: &'a [f32],
+            mpn: &'a [f32],
+            inter: usize,
+            sc: f32,
+        ) -> MetalGraphLayerRef<'a> {
+            MetalGraphLayerRef {
+                input_norm: &a.input_norm,
+                kind: MetalLayerKindRef::FullAttention {
+                    q: a.q.as_ref(),
+                    q_b: None,
+                    k: a.k.as_ref(),
+                    k_b: None,
+                    v: a.v.as_ref(),
+                    v_b: None,
+                    o: a.o.as_ref(),
+                    o_b: None,
+                    q_norm: a.q_norm.as_deref(),
+                    k_norm: a.k_norm.as_deref(),
+                    sliding_window: 0,
+                    num_kv_heads: 0,
+                    head_dim: 0,
+                    partial_rotary_dim: None,
+                    rope_theta: 0.0,
+                },
+                post_attn_norm: &a.post_attn_norm,
+                attn_post_norm: Some(apn),
+                mlp_post_norm: Some(mpn),
+                layer_scalar: sc,
+                inter_dim: inter as u32,
+                kv_source_layer: -1,
+                moe_has_dense_mlp: true,
+                gate: Some(a.gate.as_ref()),
+                up: Some(a.up.as_ref()),
+                down: Some(a.down.as_ref()),
+                gemma4_moe: None,
+                gemma4_ple: None,
+            }
+        }
+        let refs = [
+            make_ref(&l0, &apn0, &mpn0, inter, 0.8),
+            make_ref(&l1, &apn1, &mpn1, inter, 0.75),
+        ];
+
+        let g_seq = MetalCausalGraph::create(cfg, &embed, &final_norm, Some(lm_w4.as_ref()), &refs)?;
+        let g_var = MetalCausalGraph::create(cfg, &embed, &final_norm, Some(lm_w4.as_ref()), &refs)?;
+        let g_bat = MetalCausalGraph::create(cfg, &embed, &final_norm, Some(lm_w4.as_ref()), &refs)?;
+        assert!(g_var.enable_paged_kv(PRISM_KV_BLOCK_SIZE, 16)?);
+
+        // Ragged 2-seq varlen batch: seq0 len=5 (only last token outputs -> exercises g_rmsnorm_gather + inline wht128),
+        // seq1 len=3 (only last token outputs)
+        let s0 = [2u32, 9, 17, 25, 41];
+        let s1 = [5u32, 13, 33];
+        let mut ref0 = vec![0.0f32; vocab];
+        let mut ref1 = vec![0.0f32; vocab];
+        let mut rtok0 = 0u32;
+        let mut rtok1 = 0u32;
+        g_seq.select_kv_slot(0)?;
+        for (p, &t) in s0.iter().enumerate() {
+            rtok0 = g_seq.forward_token(t, p, (p + 1 == s0.len()).then_some(ref0.as_mut_slice()))?;
+        }
+        g_seq.select_kv_slot(1)?;
+        for (p, &t) in s1.iter().enumerate() {
+            rtok1 = g_seq.forward_token(t, p, (p + 1 == s1.len()).then_some(ref1.as_mut_slice()))?;
+        }
+
+        let bt = [1u32, 2u32];
+        let tids: Vec<u32> = s0.iter().chain(&s1).copied().collect();
+        let pos: Vec<u32> = (0u32..5u32).chain(0u32..3u32).collect();
+        let mask = [false, false, false, false, true, false, false, true];
+        let seqs = [
+            VarlenSeqDesc {
+                seq_id: 0,
+                token_offset: 0,
+                token_count: 5,
+                start_pos: 0,
+                block_table_offset: 0,
+                num_blocks: 1,
+            },
+            VarlenSeqDesc {
+                seq_id: 1,
+                token_offset: 5,
+                token_count: 3,
+                start_pos: 0,
+                block_table_offset: 1,
+                num_blocks: 1,
+            },
+        ];
+        let mut var_logits = vec![0.0f32; 2 * vocab];
+        let mut var_toks = [0u32; 2];
+        g_var.forward_varlen_batch(
+            &VarlenBatchInput {
+                seqs: &seqs,
+                block_tables: &bt,
+                token_ids: &tids,
+                positions: &pos,
+                output_mask: &mask,
+                ple_tok_batch: None,
+                sample_params: None,
+            },
+            Some(&mut var_logits),
+            &mut var_toks,
+        )?;
+        let d0 = strict_max_abs_diff(&var_logits[..vocab], &ref0, "fused varlen seq0");
+        let d1 = strict_max_abs_diff(&var_logits[vocab..], &ref1, "fused varlen seq1");
+        assert!(d0 < 1e-2, "fused varlen seq0 diff={d0}");
+        assert!(d1 < 1e-2, "fused varlen seq1 diff={d1}");
+        assert_eq!(var_toks, [rtok0, rtok1]);
+
+        // Also test batch_decode (c=4) with the same fused post-norm + mixed W4/W8 graph
+        let btoks = [4u32, 12, 28, 55];
+        let mut seq_b = vec![0.0f32; 4 * vocab];
+        let mut seq_btoks = [0u32; 4];
+        g_seq.reset_kv(false);
+        for s in 0..4 {
+            g_seq.select_kv_slot(s as u32)?;
+            seq_btoks[s] = g_seq.forward_token(
+                btoks[s],
+                0,
+                Some(&mut seq_b[s * vocab..(s + 1) * vocab]),
+            )?;
+        }
+        let mut bat_b = vec![0.0f32; 4 * vocab];
+        let mut bat_btoks = [0u32; 4];
+        g_bat.forward_batch_tokens(
+            &BatchDecodeInput {
+                token_ids: &btoks,
+                positions: &[0, 0, 0, 0],
+                kv_slots: &[0, 1, 2, 3],
+                ple_tok_batch: None,
+                sample_params: None,
+            },
+            Some(&mut bat_b),
+            &mut bat_btoks,
+        )?;
+        let db = bat_b.iter().zip(&seq_b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(db < 5e-3, "fused batch_decode diff={db}");
+        assert_eq!(bat_btoks, seq_btoks);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "Empirical Apple M5 Pro microbenchmark: run explicitly with --ignored --nocapture"]
+    fn track2_m5_repack_m4_bm16_vs_sgmm_bm16_benchmark()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = lock_m5_gpu_test();
+        let h = 2560usize;
+        let inter = 10240usize;
+        let vocab = 128usize;
+        let num_layers = 4usize;
+        let q_dim = 2048usize;
+        let kv_dim = 512usize;
+        let iters = 12usize;
+
+        for kind in [GgmlQuantKind::Q4K, GgmlQuantKind::Q80, GgmlQuantKind::Q6K] {
+            let cfg = MetalGraphConfig {
+                vocab_size: vocab,
+                hidden_size: h,
+                intermediate_size: inter,
+                num_layers,
+                num_q_heads: 8,
+                num_kv_heads: 2,
+                head_dim: 256,
+                max_seq_len: 128,
+                group_size: 32,
+                wht_block_size: 1,
+                rms_norm_eps: 1e-6,
+                rope_theta: 10_000.0,
+                quant_mode: METAL_QUANT_GGML,
+                act_kind: METAL_ACT_SWIGLU,
+                kv_cache_dtype: PRISM_KV_DTYPE_FP16,
+                kv_slot_count: 16,
+                embed_scale: 1.0,
+                ..Default::default()
+            };
+            let embed = make_f32_vec(vocab * h, 2101 + kind as usize, 0.05);
+            let final_norm = vec![1.0f32; h];
+            let norm = vec![1.0f32; h];
+            let mut layer_weights = Vec::with_capacity(num_layers);
+            for l in 0..num_layers {
+                let s = 2110 + l * 10;
+                layer_weights.push((
+                    make_valid_ggml_tensor(kind, q_dim, h, s + 1)?,
+                    make_valid_ggml_tensor(kind, kv_dim, h, s + 2)?,
+                    make_valid_ggml_tensor(kind, kv_dim, h, s + 3)?,
+                    make_valid_ggml_tensor(kind, h, q_dim, s + 4)?,
+                    make_valid_ggml_tensor(kind, inter, h, s + 5)?,
+                    make_valid_ggml_tensor(kind, inter, h, s + 6)?,
+                    make_valid_ggml_tensor(kind, h, inter, s + 7)?,
+                ));
+            }
+            let refs: Vec<MetalGraphLayerRef<'_>> = layer_weights
+                .iter()
+                .map(|w| MetalGraphLayerRef {
+                    input_norm: &norm,
+                    kind: MetalLayerKindRef::FullAttention {
+                        q: MetalWeightRef::Ggml { kind, weights: &w.0 },
+                        q_b: None,
+                        k: MetalWeightRef::Ggml { kind, weights: &w.1 },
+                        k_b: None,
+                        v: MetalWeightRef::Ggml { kind, weights: &w.2 },
+                        v_b: None,
+                        o: MetalWeightRef::Ggml { kind, weights: &w.3 },
+                        o_b: None,
+                        q_norm: None,
+                        k_norm: None,
+                        sliding_window: 0,
+                        num_kv_heads: 0,
+                        head_dim: 0,
+                        partial_rotary_dim: None,
+                        rope_theta: 0.0,
+                    },
+                    post_attn_norm: &norm,
+                    attn_post_norm: None,
+                    mlp_post_norm: None,
+                    layer_scalar: 1.0,
+                    inter_dim: 0,
+                    kv_source_layer: -1,
+                    moe_has_dense_mlp: true,
+                    gate: Some(MetalWeightRef::Ggml { kind, weights: &w.4 }),
+                    up: Some(MetalWeightRef::Ggml { kind, weights: &w.5 }),
+                    down: Some(MetalWeightRef::Ggml { kind, weights: &w.6 }),
+                    gemma4_moe: None,
+                    gemma4_ple: None,
+                })
+                .collect();
+
+            let g = MetalCausalGraph::create(cfg, &embed, &final_norm, None, &refs)?;
+            let st = g.configure_phase2(Phase2Config {
+                flags: PRISM_PHASE2_FLAG_WEIGHT_REPACK_AUTO,
+                paged_kv_block_size: PRISM_KV_BLOCK_SIZE,
+                paged_kv_num_blocks: 64,
+                repack_vram_budget_ratio: 0.5,
+                ..Default::default()
+            })?;
+            assert!(st.weight_repack_active);
+
+            let bench_b = |g: &MetalCausalGraph, b: usize| -> Result<f64, Box<dyn std::error::Error>> {
+                let blks: Vec<u32> = (1u32..=(b as u32)).collect();
+                let toks: Vec<u32> = (0..b).map(|i| ((i * 5 + 1) % vocab) as u32).collect();
+                let pos = vec![0u32; b];
+                let mask = vec![true; b];
+                let seqs: Vec<VarlenSeqDesc> = (0..b as u32)
+                    .map(|i| VarlenSeqDesc {
+                        seq_id: i,
+                        token_offset: i,
+                        token_count: 1,
+                        start_pos: 0,
+                        block_table_offset: i,
+                        num_blocks: 1,
+                    })
+                    .collect();
+                let input = VarlenBatchInput {
+                    seqs: &seqs,
+                    block_tables: &blks,
+                    token_ids: &toks,
+                    positions: &pos,
+                    output_mask: &mask,
+                    ple_tok_batch: None,
+                    sample_params: None,
+                };
+                let mut out_toks = vec![0u32; b];
+                // Warmup
+                for _ in 0..3 {
+                    g.forward_varlen_batch(&input, None, &mut out_toks)?;
+                }
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    g.forward_varlen_batch(&input, None, &mut out_toks)?;
+                }
+                Ok(t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64))
+            };
+
+            // B=12 and B=16: sgmm_bm16 vs m4_bm16
+            for b in [12usize, 16usize] {
+                let ms_sgmm = {
+                    let _g0 = EnableM4RepackBm16Guard::set(false);
+                    bench_b(&g, b)?
+                };
+                let ms_m4 = {
+                    let _g1 = EnableM4RepackBm16Guard::set(true);
+                    bench_b(&g, b)?
+                };
+                println!(
+                    "[M5 BENCH] {kind:?} B={b:2}: sgmm_bm16={ms_sgmm:.3}ms vs m4_bm16={ms_m4:.3}ms (speedup={:.2}x)",
+                    ms_sgmm / ms_m4
+                );
+            }
+            // B=32: repacked m4_bm32 vs repacked M3 sgmm fallback vs non-repacked m4
+            let ms_rep_m4_32 = bench_b(&g, 32)?;
+            let ms_rep_m3_32 = {
+                let _m3 = DisableM4Guard::enter();
+                bench_b(&g, 32)?
+            };
+            let _ = g.configure_phase2(Phase2Config {
+                flags: PRISM_PHASE2_FLAG_WEIGHT_REPACK_OFF,
+                ..Default::default()
+            })?;
+            let ms_raw_m4_32 = bench_b(&g, 32)?;
+            println!(
+                "[M5 BENCH] {kind:?} B=32: repacked_m4_bm32={ms_rep_m4_32:.3}ms vs repacked_m3_sgmm={ms_rep_m3_32:.3}ms vs raw_m4={ms_raw_m4_32:.3}ms (vs raw={:.2}x)",
+                ms_raw_m4_32 / ms_rep_m4_32
+            );
+        }
         Ok(())
     }
 }

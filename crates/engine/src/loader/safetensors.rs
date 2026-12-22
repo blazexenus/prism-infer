@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use prism_hal::ReadOnlyMmap;
+use prism_hal::{GgmlQuantKind, ReadOnlyMmap};
 use serde::Deserialize;
 
 use crate::error::InferError;
@@ -459,6 +459,21 @@ impl SafeTensorsStore {
         Some((enc, raw))
     }
 
+    /// Advises the OS page cache (`MADV_DONTNEED`) that all mapped shard pages can be reclaimed.
+    pub fn advise_dontneed_all(&self) {
+        if let Some(gguf) = &self.gguf {
+            gguf.advise_dontneed_all();
+            return;
+        }
+        if let Some(prism) = &self.prism {
+            prism.mmap().advise_dontneed_all();
+            return;
+        }
+        for shard in &self.shards {
+            shard.advise_dontneed_all();
+        }
+    }
+
     /// Advises the OS page cache (`MADV_DONTNEED`) that tensor `name` pages can be reclaimed.
     pub fn advise_dontneed_tensor(&self, name: &str) {
         if let Some(gguf) = &self.gguf {
@@ -767,6 +782,40 @@ impl SafeTensorRowReader {
 
     pub const fn cols(&self) -> usize {
         self.cols
+    }
+
+    /// Returns a zero-copy raw byte slice and raw GGML type ID for GPU-resident side-table upload
+    /// when backed by a contiguous GGUF or float/half SafeTensors tensor.
+    #[must_use]
+    pub fn raw_gpu_table_bytes(&self) -> Option<(&[u8], u32)> {
+        match &self.backing {
+            RowReaderBacking::Gguf(gguf) => gguf.raw_2d_bytes(&self.name),
+            RowReaderBacking::SafeTensors {
+                dtype,
+                data_start,
+                mmap,
+            } => {
+                let ggml_type = match dtype {
+                    SafeDtype::F32 => GgmlQuantKind::F32.ggml_type_id(),
+                    SafeDtype::F16 => GgmlQuantKind::F16.ggml_type_id(),
+                    SafeDtype::BF16 => GgmlQuantKind::Bf16.ggml_type_id(),
+                    _ => return None,
+                };
+                let row_bytes = self.cols.checked_mul(dtype.element_size())?;
+                let byte_len = self.rows.checked_mul(row_bytes)?;
+                if byte_len == 0 {
+                    return None;
+                }
+                let start = usize::try_from(*data_start).ok()?;
+                let end = start.checked_add(byte_len)?;
+                let slice = mmap.as_slice();
+                if end > slice.len() {
+                    return None;
+                }
+                Some((&slice[start..end], ggml_type))
+            }
+            RowReaderBacking::Prism(_) => None,
+        }
     }
 
     /// Reads row `row_idx` into `out` (`out.len() == cols`) with zero syscalls and zero heap allocation.

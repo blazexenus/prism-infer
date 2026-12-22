@@ -204,12 +204,129 @@ pub struct PrismHalVTableRaw {
     pub exec_plan_destroy: Option<unsafe extern "C" fn(u64)>,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PrismGpuGemvBenchSpecRaw {
+    pub quant_mode: u32,
+    pub ggml_type: u32,
+    pub rows: u32,
+    pub cols: u32,
+    pub group_size: u32,
+    pub slot_weight_bytes: u32,
+    pub slot_scale_bytes: u32,
+    pub num_slots: u32,
+    pub warmup_iters: u32,
+    pub measure_iters: u32,
+    pub sample_weight_slot: *const u8,
+    pub sample_scale_slot: *const u8,
+    pub x_vec: *const f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrismGpuGemvBenchResultRaw {
+    pub measured_gbps: f64,
+    pub avg_us: f64,
+    pub bytes_per_iter: u64,
+}
+
+pub type BenchGemvKernelFn =
+    unsafe extern "C" fn(*const PrismGpuGemvBenchSpecRaw, *mut PrismGpuGemvBenchResultRaw) -> c_int;
+
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PrismEncoderLayerDescRaw {
+    pub struct_size: u32,
+    pub is_global: u32,
+    pub sliding_window: u32,
+    pub inter_dim: u32,
+    pub rope_theta: f32,
+    pub _pad0: u32,
+    pub attn_norm_w: *const f32,
+    pub attn_norm_b: *const f32,
+    pub qkv_w: *const f32,
+    pub qkv_b: *const f32,
+    pub o_w: *const f32,
+    pub o_b: *const f32,
+    pub attn_out_ln_w: *const f32,
+    pub attn_out_ln_b: *const f32,
+    pub mlp_norm_w: *const f32,
+    pub mlp_norm_b: *const f32,
+    pub ffn1_w: *const f32,
+    pub ffn1_b: *const f32,
+    pub ffn2_w: *const f32,
+    pub ffn2_b: *const f32,
+    pub ffn_out_ln_w: *const f32,
+    pub ffn_out_ln_b: *const f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PrismEncoderModelDescRaw {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub arch_kind: u32,
+    pub vocab_size: u32,
+    pub hidden_size: u32,
+    pub num_layers: u32,
+    pub num_q_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub max_pos: u32,
+    pub type_vocab_size: u32,
+    pub eps: f32,
+    pub word_emb: *const f32,
+    pub pos_emb: *const f32,
+    pub type_emb: *const f32,
+    pub emb_ln_w: *const f32,
+    pub emb_ln_b: *const f32,
+    pub final_ln_w: *const f32,
+    pub final_ln_b: *const f32,
+    pub layers: *const PrismEncoderLayerDescRaw,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PrismEncoderGraphVTableRaw {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub create: Option<unsafe extern "C" fn(*const PrismEncoderModelDescRaw) -> u64>,
+    pub destroy: Option<unsafe extern "C" fn(u64)>,
+    pub forward_batch: Option<
+        unsafe extern "C" fn(
+            u64,
+            *const u32,
+            *const u32,
+            *const u32,
+            u32,
+            u32,
+            u32,
+            *mut f32,
+        ) -> i32,
+    >,
+}
+
 unsafe extern "C" {
     pub fn prism_hal_cpu_vtable() -> *const PrismHalVTableRaw;
     #[cfg(target_os = "macos")]
     pub fn prism_hal_metal_vtable() -> *const PrismHalVTableRaw;
     #[cfg(target_os = "macos")]
+    pub fn prism_metal_encoder_graph_vtable() -> *const PrismEncoderGraphVTableRaw;
+    #[cfg(target_os = "macos")]
     pub fn prism_hal_metal_register_nocopy(page_aligned_ptr: *const c_void, aligned_bytes: usize) -> u64;
+    #[cfg(target_os = "macos")]
+    pub fn prism_metal_measure_decode_floor_gbps(out_gbps: *mut f64) -> c_int;
+    #[cfg(target_os = "macos")]
+    pub fn prism_metal_bench_gemv_kernel(
+        spec: *const PrismGpuGemvBenchSpecRaw,
+        out_result: *mut PrismGpuGemvBenchResultRaw,
+    ) -> c_int;
+    #[cfg(target_os = "macos")]
+    pub fn prism_metal_graph_set_external_moe_provider_v2(
+        model_handle: u64,
+        desc: *const PrismExternalMoeProviderV2Desc,
+    ) -> c_int;
     pub fn prism_hal_query_device_health(
         vtable: *const PrismHalVTableRaw,
         dev_id: i32,
@@ -303,6 +420,8 @@ pub struct PrismExternalExpertSliceRaw {
     pub down_ggml_type: u32,
 }
 
+pub const PRISM_EXT_MOE_V2_FLAG_ASYNC_PREFETCH: u32 = 1u32 << 0;
+
 pub type ExternalMoeFetchFn = unsafe extern "C" fn(
     *mut c_void,
     u32,
@@ -311,12 +430,28 @@ pub type ExternalMoeFetchFn = unsafe extern "C" fn(
     *mut PrismExternalExpertSliceRaw,
 ) -> c_int;
 pub type ExternalMoeReleaseFn = unsafe extern "C" fn(*mut c_void);
+pub type PrismExternalMoePrefetchAsyncFn =
+    unsafe extern "C" fn(*mut c_void, u32, *const u32, u32, u32) -> c_int;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PrismExternalMoeProviderV2Desc {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub fetch_fn: Option<ExternalMoeFetchFn>,
+    pub release_fn: Option<ExternalMoeReleaseFn>,
+    pub prefetch_async_fn: Option<PrismExternalMoePrefetchAsyncFn>,
+    pub user_ctx: *mut c_void,
+}
+
 pub type GraphSetExternalMoeProviderFn = unsafe extern "C" fn(
     u64,
     Option<ExternalMoeFetchFn>,
     Option<ExternalMoeReleaseFn>,
     *mut c_void,
 ) -> c_int;
+pub type GraphSetExternalMoeProviderV2Fn =
+    unsafe extern "C" fn(u64, *const PrismExternalMoeProviderV2Desc) -> c_int;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -351,11 +486,111 @@ pub struct PrismQsaLayerDescRaw {
 }
 
 pub type GraphAttachQsaLayerFn = unsafe extern "C" fn(u64, *const PrismQsaLayerDescRaw) -> i32;
+pub type GraphGdnStateBytesFn = unsafe extern "C" fn(u64, *mut u64) -> i32;
+pub type GraphGdnSnapshotFn = unsafe extern "C" fn(u64, *mut u8, usize) -> i32;
+pub type GraphGdnRestoreFn = unsafe extern "C" fn(u64, *const u8, usize) -> i32;
+pub type GraphKvBlockBytesFn = unsafe extern "C" fn(u64, u32, *mut u64) -> i32;
+pub type GraphKvExportBlocksFn =
+    unsafe extern "C" fn(u64, u32, u32, *const u32, u32, *mut u8, usize) -> i32;
+pub type GraphKvImportBlocksFn =
+    unsafe extern "C" fn(u64, u32, u32, *const u32, u32, *const u8, usize) -> i32;
+pub type GraphForwardBatchTokensFn = unsafe extern "C" fn(
+    u64,
+    *const u32,
+    *const u32,
+    *const u32,
+    u32,
+    *const f32,
+    *const PrismSampleParamsRaw,
+    *mut f32,
+    *mut u32,
+) -> i32;
+pub type GraphAttachPleTableFn =
+    unsafe extern "C" fn(u64, *const u8, usize, u32, u32, f32) -> i32;
+pub type GraphAttachEmbedGgmlFn =
+    unsafe extern "C" fn(u64, *const u8, usize, u32, u32) -> i32;
+pub type GraphSubmitTokenSampledFn =
+    unsafe extern "C" fn(u64, u32, u32, *const PrismSampleParamsRaw) -> i32;
+pub type GraphAwaitTokenSampledFn = unsafe extern "C" fn(u64, *mut u32, *mut u8) -> i32;
+pub type GraphCancelPendingAsyncFn = unsafe extern "C" fn(u64) -> i32;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrismPhase2ConfigRaw {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub paged_kv_block_size: u32,
+    pub paged_kv_num_blocks: u32,
+    pub max_varlen_tokens: u32,
+    pub max_paged_seqs: u32,
+    pub repack_vram_budget_ratio: f32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrismPhase2StatusRaw {
+    pub struct_size: u32,
+    pub active_flags: u32,
+    pub paged_kv_enabled: u32,
+    pub paged_kv_block_size: u32,
+    pub paged_kv_num_blocks: u32,
+    pub weight_repack_active: u32,
+    pub repacked_layer_count: u32,
+    pub varlen_batch_supported: u32,
+    pub repacked_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrismVarlenSeqDescRaw {
+    pub struct_size: u32,
+    pub seq_id: u32,
+    pub token_offset: u32,
+    pub token_count: u32,
+    pub start_pos: u32,
+    pub block_table_offset: u32,
+    pub num_blocks: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PrismVarlenBatchDescRaw {
+    pub struct_size: u32,
+    pub num_seqs: u32,
+    pub total_tokens: u32,
+    pub total_blocks: u32,
+    pub num_outputs: u32,
+    pub reserved: u32,
+    pub seqs: *const PrismVarlenSeqDescRaw,
+    pub block_tables: *const u32,
+    pub token_ids: *const u32,
+    pub positions: *const u32,
+    pub output_mask: *const u8,
+    pub ple_tok_batch_opt: *const f32,
+    pub sample_params_opt: *const PrismSampleParamsRaw,
+}
+
+pub type GraphConfigurePhase2Fn = unsafe extern "C" fn(
+    u64,
+    *const PrismPhase2ConfigRaw,
+    *mut PrismPhase2StatusRaw,
+) -> i32;
+pub type GraphEnablePagedKvFn = unsafe extern "C" fn(u64, u32, u32) -> i32;
+pub type GraphForwardVarlenBatchFn = unsafe extern "C" fn(
+    u64,
+    *const PrismVarlenBatchDescRaw,
+    *mut f32,
+    *mut u32,
+) -> i32;
 
 pub struct LoadedHalVTable {
     pub ptr: *const PrismHalVTableRaw,
     /// Optional out-of-tree Full-GPU Causal Graph vtable (`prism_hal_graph_vtable` symbol).
     pub graph_vtable_ptr: Option<*const c_void>,
+    /// Optional GPU-resident Bidirectional Encoder Graph vtable (`prism_hal_encoder_graph_vtable`).
+    pub encoder_graph_vtable_ptr: Option<*const PrismEncoderGraphVTableRaw>,
     pub graph_shadow_capture_fn: Option<GraphShadowFn>,
     pub graph_shadow_rollback_fn: Option<GraphShadowFn>,
     pub graph_cache_stats_fn: Option<GraphCacheStatsFn>,
@@ -373,8 +608,25 @@ pub struct LoadedHalVTable {
     pub gemv_nvfp4_resident_fn: Option<GemvResidentQuantFn>,
     pub set_moe_pinned_budget_fn: Option<SetMoePinnedBudgetFn>,
     pub measure_decode_floor_gbps_fn: Option<MeasureDecodeFloorGbpsFn>,
+    pub bench_gemv_kernel_fn: Option<BenchGemvKernelFn>,
     pub graph_set_external_moe_provider_fn: Option<GraphSetExternalMoeProviderFn>,
+    pub graph_set_external_moe_provider_v2_fn: Option<GraphSetExternalMoeProviderV2Fn>,
     pub graph_attach_qsa_layer_fn: Option<GraphAttachQsaLayerFn>,
+    pub graph_gdn_state_bytes_fn: Option<GraphGdnStateBytesFn>,
+    pub graph_gdn_snapshot_fn: Option<GraphGdnSnapshotFn>,
+    pub graph_gdn_restore_fn: Option<GraphGdnRestoreFn>,
+    pub graph_kv_block_bytes_fn: Option<GraphKvBlockBytesFn>,
+    pub graph_kv_export_blocks_fn: Option<GraphKvExportBlocksFn>,
+    pub graph_kv_import_blocks_fn: Option<GraphKvImportBlocksFn>,
+    pub graph_forward_batch_tokens_fn: Option<GraphForwardBatchTokensFn>,
+    pub graph_attach_ple_table_fn: Option<GraphAttachPleTableFn>,
+    pub graph_attach_embed_ggml_fn: Option<GraphAttachEmbedGgmlFn>,
+    pub graph_submit_token_sampled_fn: Option<GraphSubmitTokenSampledFn>,
+    pub graph_await_token_sampled_fn: Option<GraphAwaitTokenSampledFn>,
+    pub graph_cancel_pending_async_fn: Option<GraphCancelPendingAsyncFn>,
+    pub graph_configure_phase2_fn: Option<GraphConfigurePhase2Fn>,
+    pub graph_enable_paged_kv_fn: Option<GraphEnablePagedKvFn>,
+    pub graph_forward_varlen_batch_fn: Option<GraphForwardVarlenBatchFn>,
     /// Heap-owned merged vtable (plugin GPU kernels + CPU host-side elementwise fallbacks).
     _resolved: Option<Box<PrismHalVTableRaw>>,
     /// Keeps dynamically loaded plugin (`dlopen`) alive for the lifetime of `ptr`.
@@ -392,6 +644,7 @@ impl LoadedHalVTable {
         Self {
             ptr,
             graph_vtable_ptr: None,
+            encoder_graph_vtable_ptr: None,
             graph_shadow_capture_fn: None,
             graph_shadow_rollback_fn: None,
             graph_cache_stats_fn: None,
@@ -409,8 +662,25 @@ impl LoadedHalVTable {
             gemv_nvfp4_resident_fn: None,
             set_moe_pinned_budget_fn: None,
             measure_decode_floor_gbps_fn: None,
+            bench_gemv_kernel_fn: None,
             graph_set_external_moe_provider_fn: None,
+            graph_set_external_moe_provider_v2_fn: None,
             graph_attach_qsa_layer_fn: None,
+            graph_gdn_state_bytes_fn: None,
+            graph_gdn_snapshot_fn: None,
+            graph_gdn_restore_fn: None,
+            graph_kv_block_bytes_fn: None,
+            graph_kv_export_blocks_fn: None,
+            graph_kv_import_blocks_fn: None,
+            graph_forward_batch_tokens_fn: None,
+            graph_attach_ple_table_fn: None,
+            graph_attach_embed_ggml_fn: None,
+            graph_submit_token_sampled_fn: None,
+            graph_await_token_sampled_fn: None,
+            graph_cancel_pending_async_fn: None,
+            graph_configure_phase2_fn: None,
+            graph_enable_paged_kv_fn: None,
+            graph_forward_varlen_batch_fn: None,
             _resolved: None,
             _plugin_lib: None,
         }
@@ -422,9 +692,12 @@ impl LoadedHalVTable {
         if ptr.is_null() {
             None
         } else {
+            let enc_raw = unsafe { prism_metal_encoder_graph_vtable() };
+            let encoder_graph_vtable_ptr = validate_encoder_graph_vtable(enc_raw);
             Some(Self {
                 ptr,
                 graph_vtable_ptr: None,
+                encoder_graph_vtable_ptr,
                 graph_shadow_capture_fn: None,
                 graph_shadow_rollback_fn: None,
                 graph_cache_stats_fn: None,
@@ -442,8 +715,25 @@ impl LoadedHalVTable {
                 gemv_nvfp4_resident_fn: None,
                 set_moe_pinned_budget_fn: None,
                 measure_decode_floor_gbps_fn: None,
+                bench_gemv_kernel_fn: None,
                 graph_set_external_moe_provider_fn: None,
+                graph_set_external_moe_provider_v2_fn: None,
                 graph_attach_qsa_layer_fn: None,
+                graph_gdn_state_bytes_fn: None,
+                graph_gdn_snapshot_fn: None,
+                graph_gdn_restore_fn: None,
+                graph_kv_block_bytes_fn: None,
+                graph_kv_export_blocks_fn: None,
+                graph_kv_import_blocks_fn: None,
+                graph_forward_batch_tokens_fn: None,
+                graph_attach_ple_table_fn: None,
+                graph_attach_embed_ggml_fn: None,
+                graph_submit_token_sampled_fn: None,
+                graph_await_token_sampled_fn: None,
+                graph_cancel_pending_async_fn: None,
+                graph_configure_phase2_fn: None,
+                graph_enable_paged_kv_fn: None,
+                graph_forward_varlen_batch_fn: None,
                 _resolved: None,
                 _plugin_lib: None,
             })
@@ -720,6 +1010,12 @@ impl LoadedHalVTable {
                     let gptr = gsym();
                     if gptr.is_null() { None } else { Some(gptr) }
                 });
+            let encoder_graph_vtable_ptr = lib
+                .get::<unsafe extern "C" fn() -> *const PrismEncoderGraphVTableRaw>(
+                    b"prism_hal_encoder_graph_vtable\0",
+                )
+                .ok()
+                .and_then(|esym| validate_encoder_graph_vtable(esym()));
             let graph_shadow_capture_fn = lib
                 .get::<GraphShadowFn>(b"prism_cuda_graph_shadow_capture\0")
                 .ok()
@@ -790,18 +1086,89 @@ impl LoadedHalVTable {
                 .get::<MeasureDecodeFloorGbpsFn>(b"prism_cuda_measure_decode_floor_gbps\0")
                 .ok()
                 .map(|s| *s);
+            let bench_gemv_kernel_fn = lib
+                .get::<BenchGemvKernelFn>(b"prism_cuda_bench_gemv_kernel\0")
+                .ok()
+                .map(|s| *s);
             let graph_set_external_moe_provider_fn = lib
                 .get::<GraphSetExternalMoeProviderFn>(b"prism_cuda_graph_set_external_moe_provider\0")
+                .ok()
+                .map(|s| *s);
+            let graph_set_external_moe_provider_v2_fn = lib
+                .get::<GraphSetExternalMoeProviderV2Fn>(
+                    b"prism_cuda_graph_set_external_moe_provider_v2\0",
+                )
                 .ok()
                 .map(|s| *s);
             let graph_attach_qsa_layer_fn = lib
                 .get::<GraphAttachQsaLayerFn>(b"prism_cuda_graph_attach_qsa_layer\0")
                 .ok()
                 .map(|s| *s);
+            let graph_gdn_state_bytes_fn = lib
+                .get::<GraphGdnStateBytesFn>(b"prism_cuda_graph_gdn_state_bytes\0")
+                .ok()
+                .map(|s| *s);
+            let graph_gdn_snapshot_fn = lib
+                .get::<GraphGdnSnapshotFn>(b"prism_cuda_graph_gdn_snapshot\0")
+                .ok()
+                .map(|s| *s);
+            let graph_gdn_restore_fn = lib
+                .get::<GraphGdnRestoreFn>(b"prism_cuda_graph_gdn_restore\0")
+                .ok()
+                .map(|s| *s);
+            let graph_kv_block_bytes_fn = lib
+                .get::<GraphKvBlockBytesFn>(b"prism_cuda_graph_kv_block_bytes\0")
+                .ok()
+                .map(|s| *s);
+            let graph_kv_export_blocks_fn = lib
+                .get::<GraphKvExportBlocksFn>(b"prism_cuda_graph_kv_export_blocks\0")
+                .ok()
+                .map(|s| *s);
+            let graph_kv_import_blocks_fn = lib
+                .get::<GraphKvImportBlocksFn>(b"prism_cuda_graph_kv_import_blocks\0")
+                .ok()
+                .map(|s| *s);
+            let graph_forward_batch_tokens_fn = lib
+                .get::<GraphForwardBatchTokensFn>(b"prism_cuda_graph_forward_batch_tokens\0")
+                .ok()
+                .map(|s| *s);
+            let graph_attach_ple_table_fn = lib
+                .get::<GraphAttachPleTableFn>(b"prism_cuda_graph_attach_ple_table\0")
+                .ok()
+                .map(|s| *s);
+            let graph_attach_embed_ggml_fn = lib
+                .get::<GraphAttachEmbedGgmlFn>(b"prism_cuda_graph_attach_embed_ggml\0")
+                .ok()
+                .map(|s| *s);
+            let graph_submit_token_sampled_fn = lib
+                .get::<GraphSubmitTokenSampledFn>(b"prism_cuda_graph_submit_token_sampled\0")
+                .ok()
+                .map(|s| *s);
+            let graph_await_token_sampled_fn = lib
+                .get::<GraphAwaitTokenSampledFn>(b"prism_cuda_graph_await_token_sampled\0")
+                .ok()
+                .map(|s| *s);
+            let graph_cancel_pending_async_fn = lib
+                .get::<GraphCancelPendingAsyncFn>(b"prism_cuda_graph_cancel_pending_async\0")
+                .ok()
+                .map(|s| *s);
+            let graph_configure_phase2_fn = lib
+                .get::<GraphConfigurePhase2Fn>(b"prism_cuda_graph_configure_phase2\0")
+                .ok()
+                .map(|s| *s);
+            let graph_enable_paged_kv_fn = lib
+                .get::<GraphEnablePagedKvFn>(b"prism_cuda_graph_enable_paged_kv\0")
+                .ok()
+                .map(|s| *s);
+            let graph_forward_varlen_batch_fn = lib
+                .get::<GraphForwardVarlenBatchFn>(b"prism_cuda_graph_forward_varlen_batch\0")
+                .ok()
+                .map(|s| *s);
             let ptr: *const PrismHalVTableRaw = &*merged;
             Ok(Self {
                 ptr,
                 graph_vtable_ptr,
+                encoder_graph_vtable_ptr,
                 graph_shadow_capture_fn,
                 graph_shadow_rollback_fn,
                 graph_cache_stats_fn,
@@ -819,8 +1186,25 @@ impl LoadedHalVTable {
                 gemv_nvfp4_resident_fn,
                 set_moe_pinned_budget_fn,
                 measure_decode_floor_gbps_fn,
+                bench_gemv_kernel_fn,
                 graph_set_external_moe_provider_fn,
+                graph_set_external_moe_provider_v2_fn,
                 graph_attach_qsa_layer_fn,
+                graph_gdn_state_bytes_fn,
+                graph_gdn_snapshot_fn,
+                graph_gdn_restore_fn,
+                graph_kv_block_bytes_fn,
+                graph_kv_export_blocks_fn,
+                graph_kv_import_blocks_fn,
+                graph_forward_batch_tokens_fn,
+                graph_attach_ple_table_fn,
+                graph_attach_embed_ggml_fn,
+                graph_submit_token_sampled_fn,
+                graph_await_token_sampled_fn,
+                graph_cancel_pending_async_fn,
+                graph_configure_phase2_fn,
+                graph_enable_paged_kv_fn,
+                graph_forward_varlen_batch_fn,
                 _resolved: Some(merged),
                 _plugin_lib: Some(lib),
             })
@@ -860,3 +1244,21 @@ pub use crate::cuda_probe::{
     cuda_plugin_plan_for_driver_os, cuda_slot_filenames_for_os, format_cuda_driver_version,
     probe_cublaslt_library, probe_nvidia_cuda_driver_version,
 };
+
+fn validate_encoder_graph_vtable(
+    raw: *const PrismEncoderGraphVTableRaw,
+) -> Option<*const PrismEncoderGraphVTableRaw> {
+    if raw.is_null() {
+        return None;
+    }
+    let vt = unsafe { &*raw };
+    if vt.abi_version != PRISM_HAL_ABI_VERSION
+        || (vt.struct_size as usize) < std::mem::size_of::<PrismEncoderGraphVTableRaw>()
+        || vt.create.is_none()
+        || vt.destroy.is_none()
+        || vt.forward_batch.is_none()
+    {
+        return None;
+    }
+    Some(raw)
+}

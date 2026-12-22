@@ -665,4 +665,115 @@ mod tests {
         assert_eq!(dec.prefetch_depth, 0);
         Ok(())
     }
+
+    #[test]
+    fn budget_overrides_deterministically_drive_fullgpu_to_hostpinned_to_nvme_transitions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::arbitrator::HostMemorySnapshot;
+        use super::solver::{PlacementSolverEnv, solve_placement_with_env};
+
+        let gib = 1024_u64 * 1024 * 1024;
+        let mib = 1024_u64 * 1024;
+        let gpu = HalDeviceInfo {
+            abi_version: 210,
+            backend: AccelBackend::Cuda,
+            device_name: "RTX 5080".to_owned(),
+            total_memory_bytes: 16 * gib,
+            available_memory_bytes: 15 * gib,
+            safe_mem_budget_bytes: 14 * gib,
+            is_unified_memory: false,
+            est_bandwidth_gbps: 834.0,
+            weight_layout_ver: 2,
+            supports_hw_fp8: true,
+            supports_hw_nvfp4: true,
+            supports_w4_kernel: true,
+            supports_metal4_tensor_ops: false,
+            supports_graph_capture: true,
+            arch_tag: "sm_120".to_owned(),
+        };
+        let host = HostMemorySnapshot {
+            total_ram_bytes: 64 * gib,
+            free_ram_bytes: 48 * gib,
+            is_windows: false,
+        };
+        // ~15B total MoE (W4 ≈ 8.5 GiB weights, ~1.3 GiB backbone + KV)
+        let arch = ModelArchConfig::from_json_str(
+            r#"{
+                "model_type": "qwen3_moe",
+                "architectures": ["Qwen3MoeForCausalLM"],
+                "vocab_size": 151936,
+                "hidden_size": 2048,
+                "intermediate_size": 2048,
+                "moe_intermediate_size": 1024,
+                "num_experts": 64,
+                "num_experts_per_tok": 8,
+                "num_hidden_layers": 24,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 4,
+                "head_dim": 128,
+                "max_position_embeddings": 32768
+            }"#,
+        )?;
+        let spec = ModelSpec {
+            id: "moe-15b-sim".to_owned(),
+            aliases: Vec::new(),
+            path: "logical://moe-15b-sim".to_owned(),
+            task: Default::default(),
+            quantization: QuantizationMode::W4Hadamard,
+            kv_cache_dtype: KvCacheDtype::Fp8,
+            residency: Default::default(),
+            max_context_len: 4096,
+            sla_min_kv_tokens: 4096,
+            sla_target_tpot_ms: 35,
+            hard_fuse_tpot_ms: 500,
+            mtp_steps: "auto".to_owned(),
+            default_dimensions: None,
+            idle_unload_secs: None,
+            mm_max_images_per_req: None,
+            mm_max_pixels: None,
+            defaults: Default::default(),
+        };
+        let opts = PlacementOptions {
+            allow_degraded_offload: true,
+            platform_override: Some(VramSafetyProfile::ComputeHeadless),
+        };
+        let solver_env = PlacementSolverEnv {
+            host_memory: host,
+            arbitrator_avail_pinned_bytes: None,
+            storage_tier: Some(prism_hal::StorageTierKind::NvmeLocal),
+        };
+
+        // 1. Generous VRAM override (12 GiB) -> Tier-1 FastVram
+        let hw_t1 = HardwareConfig {
+            vram_budget_mb: Some(12 * 1024),
+            pinned_ram_budget_mb: Some(16 * 1024),
+            ..HardwareConfig::default()
+        };
+        let dec_t1 = solve_placement_with_env(&gpu, &hw_t1, &spec, &arch, opts, solver_env);
+        assert_eq!(dec_t1.tier, PlacementTier::Optimal, "reason={}", dec_t1.reason);
+
+        // 2. Tight VRAM override (4 GiB) + generous Pinned RAM (12 GiB) -> Tier-2 RamHybrid
+        let hw_t2 = HardwareConfig {
+            vram_budget_mb: Some(4 * 1024),
+            pinned_ram_budget_mb: Some(12 * 1024),
+            ..HardwareConfig::default()
+        };
+        let dec_t2 = solve_placement_with_env(&gpu, &hw_t2, &spec, &arch, opts, solver_env);
+        assert_eq!(dec_t2.tier, PlacementTier::DegradedRam, "reason={}", dec_t2.reason);
+        assert!(dec_t2.residency.gpu_resident_bytes <= 4 * 1024 * mib);
+        assert_eq!(dec_t2.pinned_moe_budget_bytes, 12 * 1024 * mib);
+
+        // 3. Tight VRAM (2 GiB) + tight Pinned RAM (1 GiB) -> Tier-3A DegradedNvme
+        let hw_t3 = HardwareConfig {
+            vram_budget_mb: Some(2 * 1024),
+            pinned_ram_budget_mb: Some(1024),
+            nvme_expert_staging_slots: 8,
+            ..HardwareConfig::default()
+        };
+        let dec_t3 = solve_placement_with_env(&gpu, &hw_t3, &spec, &arch, opts, solver_env);
+        assert_eq!(dec_t3.tier, PlacementTier::DegradedNvme, "reason={}", dec_t3.reason);
+        assert_eq!(dec_t3.pinned_moe_budget_bytes, 1024 * mib);
+        assert!(dec_t3.expert_prefetch_plan.is_some());
+        Ok(())
+    }
 }

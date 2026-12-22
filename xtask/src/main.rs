@@ -4,6 +4,7 @@ mod check_arch;
 mod ci_tools;
 mod collect_notices;
 mod package_release;
+mod stress_bench;
 mod util;
 mod verify_release;
 
@@ -14,6 +15,7 @@ use clap::{Parser, Subcommand};
 
 use crate::ci_tools::VerifyVersionArgs;
 use crate::package_release::{PackageArgs, PackageMode, Platform};
+use crate::stress_bench::StressBenchArgs;
 use crate::util::find_repo_root;
 use crate::verify_release::{BackendArg, VerifyArgs};
 
@@ -114,6 +116,9 @@ enum Commands {
 
     /// Read `doctor --json` output from stdin and assert selected_backend and backends are non-empty.
     CheckDoctorJson,
+
+    /// Run Wave P0 L1-L5 stress benchmarks, persist JSON/Markdown baselines, or diff two baselines.
+    StressBench(StressBenchArgs),
 }
 
 fn run() -> Result<i32, String> {
@@ -234,6 +239,11 @@ fn run() -> Result<i32, String> {
         }
         Commands::CheckDoctorJson => {
             ci_tools::check_doctor_json_stdin()?;
+            Ok(0)
+        }
+        Commands::StressBench(args) => {
+            let root = find_repo_root()?;
+            stress_bench::run_stress_bench(&root, args)?;
             Ok(0)
         }
     }

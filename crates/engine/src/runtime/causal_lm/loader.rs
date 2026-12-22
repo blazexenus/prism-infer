@@ -7,7 +7,7 @@ use std::path::Path;
 
 use llguidance::toktrie::TokEnv;
 use prism_hal::{GgmlQuantKind, HalDevice};
-use prism_protocol::QuantizationMode;
+use prism_protocol::{AccelBackend, QuantizationMode};
 
 use crate::error::InferError;
 use crate::placement::config::ModelArchConfig;
@@ -64,10 +64,10 @@ pub(super) fn load_model_parts(inp: LoadModelPartsInput<'_>) -> Result<ModelInit
     let prefix = detect_effective_prefix(&store, &arch);
     let unit_offset = arch.unit_offset_rmsnorm;
 
-    let (_, embed_tokens) = if store.contains(&format!("{prefix}embed_tokens.weight")) {
-        store.read_f32(&format!("{prefix}embed_tokens.weight"))?
+    let embed_tensor_name = if store.contains(&format!("{prefix}embed_tokens.weight")) {
+        format!("{prefix}embed_tokens.weight")
     } else {
-        store.read_f32(&format!("{prefix}embeddings.weight"))?
+        format!("{prefix}embeddings.weight")
     };
     let is_qwen4_hc = arch.is_qwen4 && arch.hc_count > 1;
     let final_norm = if is_qwen4_hc {
@@ -87,12 +87,7 @@ pub(super) fn load_model_parts(inp: LoadModelPartsInput<'_>) -> Result<ModelInit
     {
         let embed_tokens_per_layer =
             store.open_row_reader(&format!("{prefix}embed_tokens_per_layer.weight"))?;
-        let per_layer_model_projection = load_linear(
-            &store,
-            device,
-            &format!("{prefix}per_layer_model_projection"),
-            quant,
-        )?;
+        let per_layer_model_projection = load_linear_with_resident(&store, device, &format!("{prefix}per_layer_model_projection"), quant, should_eager_register_resident(device))?;
         let per_layer_projection_norm = read_norm_weight(
             &store,
             &format!("{prefix}per_layer_projection_norm.weight"),
@@ -190,18 +185,8 @@ pub(super) fn load_model_parts(inp: LoadModelPartsInput<'_>) -> Result<ModelInit
             && store.contains(&format!("{p}.per_layer_input_gate.weight"))
         {
             Some(Gemma4PleLayer {
-                per_layer_input_gate: load_linear(
-                    &store,
-                    device,
-                    &format!("{p}.per_layer_input_gate"),
-                    quant,
-                )?,
-                per_layer_projection: load_linear(
-                    &store,
-                    device,
-                    &format!("{p}.per_layer_projection"),
-                    quant,
-                )?,
+                per_layer_input_gate: load_linear_with_resident(&store, device, &format!("{p}.per_layer_input_gate"), quant, should_eager_register_resident(device))?,
+                per_layer_projection: load_linear_with_resident(&store, device, &format!("{p}.per_layer_projection"), quant, should_eager_register_resident(device))?,
                 post_per_layer_input_norm: read_norm_weight(
                     &store,
                     &format!("{p}.post_per_layer_input_norm.weight"),
@@ -280,11 +265,11 @@ pub(super) fn load_model_parts(inp: LoadModelPartsInput<'_>) -> Result<ModelInit
     let lm_head = if arch.tie_word_embeddings {
         None
     } else if store.contains("lm_head.weight") {
-        Some(load_linear(&store, device, "lm_head", lm_quant)?)
+        Some(load_linear_with_resident(&store, device, "lm_head", lm_quant, should_eager_register_resident(device))?)
     } else {
         let prefixed_lm = format!("{prefix}lm_head");
         if store.contains(&format!("{prefixed_lm}.weight")) {
-            Some(load_linear(&store, device, &prefixed_lm, lm_quant)?)
+            Some(load_linear_with_resident(&store, device, &prefixed_lm, lm_quant, should_eager_register_resident(device))?)
         } else {
             None
         }
@@ -309,12 +294,44 @@ pub(super) fn load_model_parts(inp: LoadModelPartsInput<'_>) -> Result<ModelInit
         &model_id,
     )?;
 
+    let embed_ggml_view = if store.is_gguf() {
+        store.ggml_2d_view(&embed_tensor_name)
+    } else {
+        None
+    };
+    let needs_full_cpu_embed = qwen4.as_ref().is_some_and(|q| q.mtp_head.is_some())
+        || frontier.dspark_drafter.is_some();
+    let can_skip_cpu_embed_f32 = !needs_full_cpu_embed
+        && device.supports_ggml_embed_lookup()
+        && embed_ggml_view.as_ref().is_some_and(|v| {
+            v.out_dim == arch.vocab_size
+                && v.in_dim == arch.hidden_size
+                && v.in_dim.is_multiple_of(v.kind.block_elems())
+                && prism_hal::supports_ggml_embed_type(v.kind)
+        });
+    let embed_tokens = if can_skip_cpu_embed_f32 {
+        if let Some(view) = embed_ggml_view.as_ref() {
+            tracing::info!(
+                model_id = %model_id,
+                tensor = %embed_tensor_name,
+                kind = ?view.kind,
+                bytes = view.byte_len,
+                "skipping CPU F32 embedding dequantization; using direct GPU GGML embedding lookup"
+            );
+        }
+        Vec::new()
+    } else {
+        let (_, vals) = store.read_f32(&embed_tensor_name)?;
+        vals
+    };
+
     Ok(ModelInitParts {
         model_id,
         arch,
         tokenizer,
         tok_env,
         embed_tokens,
+        embed_ggml_view,
         layers,
         gdn_layer_count: slots.gdn,
         final_norm,
@@ -403,17 +420,86 @@ fn load_safetensors_layer_attn(
     }
     if arch.is_linear_attention_layer(idx) {
         let lp = format!("{p}.linear_attn");
-        if !store.contains(&format!("{lp}.in_proj_qkv.weight")) {
+        let fused_qkvg_name = format!("blk.{idx}.attn_qkv_gate.weight");
+        let fused_ba_name = format!("blk.{idx}.ssm_beta_alpha.weight");
+        let (in_proj_qkv, in_proj_z) = if store.contains(&format!("{lp}.in_proj_qkv.weight")) {
+            (
+                load_linear_with_resident(store, device, &format!("{lp}.in_proj_qkv"), quant, should_eager_register_resident(device))?,
+                load_linear_with_resident(store, device, &format!("{lp}.in_proj_z"), quant, should_eager_register_resident(device))?,
+            )
+        } else if store.contains(&fused_qkvg_name) {
+            let (conv_shape_peek, _) = store.read_f32(&format!("{lp}.conv1d.weight"))?;
+            let conv_dim = conv_shape_peek.first().copied().unwrap_or(0);
+            let shape = store.tensor_shape(&fused_qkvg_name)?;
+            if shape.len() != 2 || conv_dim == 0 || shape[0] <= conv_dim {
+                return Err(InferError::InvalidArtifact(format!(
+                    "invalid fused GDN tensor '{fused_qkvg_name}' shape={shape:?} conv_dim={conv_dim}"
+                )));
+            }
+            let val_dim = shape[0] - conv_dim;
+            let in_dim = shape[1];
+            if let Some(view) = store.ggml_2d_view(&fused_qkvg_name)
+                && let (Some(qkv_v), Some(z_v)) =
+                    (view.slice_rows(0, conv_dim), view.slice_rows(conv_dim, val_dim))
+            {
+                (
+                    LinearLayer::from_ggml_view_with_resident(device, qkv_v, None, should_eager_register_resident(device)),
+                    LinearLayer::from_ggml_view_with_resident(device, z_v, None, should_eager_register_resident(device)),
+                )
+            } else {
+                let qkv_elems = conv_dim * in_dim;
+                let z_elems = val_dim * in_dim;
+                let qkv_w = store.read_f32_slice(&fused_qkvg_name, 0, qkv_elems)?;
+                let z_w = store.read_f32_slice(&fused_qkvg_name, qkv_elems, z_elems)?;
+                (
+                    LinearLayer::from_f32(device, conv_dim, in_dim, qkv_w, None, quant)?,
+                    LinearLayer::from_f32(device, val_dim, in_dim, z_w, None, quant)?,
+                )
+            }
+        } else {
             return Err(InferError::InvalidArtifact(format!(
                 "layer {idx} declared as linear_attention but missing GDN tensor '{lp}.in_proj_qkv.weight'"
             )));
-        }
+        };
 
-        let in_proj_qkv = load_linear(store, device, &format!("{lp}.in_proj_qkv"), quant)?;
-        let in_proj_z = load_linear(store, device, &format!("{lp}.in_proj_z"), quant)?;
-        let in_proj_a = load_linear(store, device, &format!("{lp}.in_proj_a"), quant)?;
-        let in_proj_b = load_linear(store, device, &format!("{lp}.in_proj_b"), quant)?;
-        let out_proj = load_linear(store, device, &format!("{lp}.out_proj"), quant)?;
+        let (in_proj_a, in_proj_b) = if store.contains(&format!("{lp}.in_proj_a.weight")) {
+            (
+                load_linear_with_resident(store, device, &format!("{lp}.in_proj_a"), quant, should_eager_register_resident(device))?,
+                load_linear_with_resident(store, device, &format!("{lp}.in_proj_b"), quant, should_eager_register_resident(device))?,
+            )
+        } else if store.contains(&fused_ba_name) {
+            let shape = store.tensor_shape(&fused_ba_name)?;
+            if shape.len() != 2 || shape[0] < 2 || !shape[0].is_multiple_of(2) {
+                return Err(InferError::InvalidArtifact(format!(
+                    "invalid fused GDN beta+alpha tensor '{fused_ba_name}' shape={shape:?}"
+                )));
+            }
+            let half = shape[0] / 2;
+            let in_dim = shape[1];
+            // llama.cpp `ssm_beta_alpha` stores [beta (0..half), alpha (half..2*half)].
+            if let Some(view) = store.ggml_2d_view(&fused_ba_name)
+                && let (Some(b_v), Some(a_v)) =
+                    (view.slice_rows(0, half), view.slice_rows(half, half))
+            {
+                (
+                    LinearLayer::from_ggml_view_with_resident(device, a_v, None, should_eager_register_resident(device)),
+                    LinearLayer::from_ggml_view_with_resident(device, b_v, None, should_eager_register_resident(device)),
+                )
+            } else {
+                let elems = half * in_dim;
+                let b_w = store.read_f32_slice(&fused_ba_name, 0, elems)?;
+                let a_w = store.read_f32_slice(&fused_ba_name, elems, elems)?;
+                (
+                    LinearLayer::from_f32(device, half, in_dim, a_w, None, quant)?,
+                    LinearLayer::from_f32(device, half, in_dim, b_w, None, quant)?,
+                )
+            }
+        } else {
+            return Err(InferError::InvalidArtifact(format!(
+                "layer {idx} missing GDN alpha/beta tensors ('{lp}.in_proj_a.weight' or '{fused_ba_name}')"
+            )));
+        };
+        let out_proj = load_linear_with_resident(store, device, &format!("{lp}.out_proj"), quant, should_eager_register_resident(device))?;
         let (conv_shape, conv1d_weight) = store.read_f32(&format!("{lp}.conv1d.weight"))?;
         let (_, mut a_log) = store.read_f32(&format!("{lp}.A_log"))?;
         // llama.cpp exports Qwen3.5 GDN `blk.{i}.ssm_a` as pre-evaluated `-exp(A_log) < 0`.
@@ -545,19 +631,14 @@ fn load_safetensors_layer_attn(
                 (qp, gate, Some(kp), Some(vp), kn)
             }
         } else {
-            let qp = load_linear(store, device, &format!("{p}.self_attn.q_proj"), quant)?;
+            let qp = load_linear_with_resident(store, device, &format!("{p}.self_attn.q_proj"), quant, should_eager_register_resident(device))?;
             let gate = validate_attn_output_gate(arch, idx, q_dim, &qp)?;
             let (kp, vp, kn) = if kv_source_layer.is_some() {
                 (None, None, None)
             } else {
-                let kp = load_linear(store, device, &format!("{p}.self_attn.k_proj"), quant)?;
+                let kp = load_linear_with_resident(store, device, &format!("{p}.self_attn.k_proj"), quant, should_eager_register_resident(device))?;
                 let vp = if store.contains(&format!("{p}.self_attn.v_proj.weight")) {
-                    Some(load_linear(
-                        store,
-                        device,
-                        &format!("{p}.self_attn.v_proj"),
-                        quant,
-                    )?)
+                    Some(load_linear_with_resident(store, device, &format!("{p}.self_attn.v_proj"), quant, should_eager_register_resident(device))?)
                 } else if arch.attention_k_eq_v {
                     None
                 } else {
@@ -574,7 +655,7 @@ fn load_safetensors_layer_attn(
             };
             (qp, gate, kp, vp, kn)
         };
-    let o_proj = load_linear(store, device, &format!("{p}.self_attn.o_proj"), quant)?;
+    let o_proj = load_linear_with_resident(store, device, &format!("{p}.self_attn.o_proj"), quant, should_eager_register_resident(device))?;
     let unit = arch.unit_offset_rmsnorm;
     let q_norm = opt_read_norm_weight(store, &format!("{p}.self_attn.q_norm.weight"), unit)?;
 
@@ -723,11 +804,28 @@ pub(super) fn resolve_and_validate_gdn_dims(
     Ok(dims)
 }
 
+pub(super) fn should_eager_register_resident(device: &HalDevice) -> bool {
+    !matches!(
+        device.backend(),
+        AccelBackend::Metal | AccelBackend::Cuda | AccelBackend::Vulkan
+    )
+}
+
 pub(super) fn load_linear(
     store: &SafeTensorsStore,
     device: &HalDevice,
     prefix: &str,
     quant: QuantizationMode,
+) -> Result<LinearLayer, InferError> {
+    load_linear_with_resident(store, device, prefix, quant, true)
+}
+
+pub(super) fn load_linear_with_resident(
+    store: &SafeTensorsStore,
+    device: &HalDevice,
+    prefix: &str,
+    quant: QuantizationMode,
+    eager_resident: bool,
 ) -> Result<LinearLayer, InferError> {
     let weight_name = format!("{prefix}.weight");
     let bias = opt_read_f32(store, &format!("{prefix}.bias"))?;
@@ -743,7 +841,12 @@ pub(super) fn load_linear(
             )));
         }
         if let Some(view) = prism.raw_2d_view(&weight_name) {
-            return Ok(LinearLayer::from_ggml_view(device, view, bias));
+            return Ok(LinearLayer::from_ggml_view_with_resident(
+                device,
+                view,
+                bias,
+                eager_resident,
+            ));
         }
         return match entry.encoding {
             PrismTensorEncoding::W8Hadamard => Ok(LinearLayer::from_w8_matrix(
@@ -784,7 +887,12 @@ pub(super) fn load_linear(
             || (matches!(quant, QuantizationMode::Float | QuantizationMode::GgufNative)
                 && view.kind != GgmlQuantKind::F32)
         {
-            return Ok(LinearLayer::from_ggml_view(device, view, bias));
+            return Ok(LinearLayer::from_ggml_view_with_resident(
+                device,
+                view,
+                bias,
+                eager_resident,
+            ));
         }
     }
 

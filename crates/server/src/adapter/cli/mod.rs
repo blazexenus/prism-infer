@@ -150,6 +150,9 @@ pub struct CliContext {
     pub hal_plugin_dir: Option<PathBuf>,
     pub exe_dir: Option<PathBuf>,
     pub env_hal_dir: Option<PathBuf>,
+    pub env_vram_budget_mb: Option<u64>,
+    pub env_pinned_ram_budget_mb: Option<u64>,
+    pub env_allow_degraded_offload: bool,
     pub hf_token: Option<String>,
     pub modelscope_token: Option<String>,
 }
@@ -230,10 +233,25 @@ impl CliContext {
             accel_backend: backend,
             ..HardwareConfig::default()
         };
+        if let Some(mb) = self.env_vram_budget_mb.filter(|&mb| mb > 0) {
+            hardware.vram_budget_mb = Some(mb);
+        }
+        if let Some(mb) = self.env_pinned_ram_budget_mb {
+            hardware.pinned_ram_budget_mb = Some(mb);
+        }
+        let allow_degraded = self.env_allow_degraded_offload;
         if let Some(dir) = hal_dir {
             hardware.hal_plugin_dir = dir.to_string_lossy().into_owned();
         }
-        let engine = InProcessEngine::initialize(hardware)?;
+        let engine = if allow_degraded {
+            InProcessEngine::initialize_with_run_mode(
+                hardware,
+                prism_protocol::EnterpriseConfig::default(),
+                prism_protocol::RunMode::OfflineBatch,
+            )?
+        } else {
+            InProcessEngine::initialize(hardware)?
+        };
         let mut spec = build_cli_model_spec(
             &local.model_path,
             Some(local.model_id.clone()),
@@ -242,6 +260,9 @@ impl CliContext {
             max_model_len.unwrap_or(0),
         );
         spec.kv_cache_dtype = kv_cache_dtype;
+        if allow_degraded {
+            spec.hard_fuse_tpot_ms = spec.hard_fuse_tpot_ms.max(2_000);
+        }
         let state = engine.load_model(spec, local.prism_override.as_deref());
         if state.runtime_status == EngineRuntimeStatus::Failed {
             return Err(CliError::runtime(format!(
@@ -480,6 +501,9 @@ mod tests {
             hal_plugin_dir: None,
             exe_dir: None,
             env_hal_dir: None,
+            env_vram_budget_mb: None,
+            env_pinned_ram_budget_mb: None,
+            env_allow_degraded_offload: false,
             hf_token: None,
             modelscope_token: None,
         }

@@ -26,7 +26,7 @@ pub(super) struct NativeQuantMat<'a> {
     pub(super) resident_s: Option<&'a HalResidentBuffer>,
 }
 
-fn fp8_row_dot(w_row: &[u8], s_row: &[f32], x: &[f32], in_dim: usize, group_size: usize) -> f32 {
+pub(super) fn fp8_row_dot(w_row: &[u8], s_row: &[f32], x: &[f32], in_dim: usize, group_size: usize) -> f32 {
     let mut acc = 0.0f32;
     for (g, &scale) in s_row.iter().enumerate() {
         let start = g * group_size;
@@ -40,7 +40,7 @@ fn fp8_row_dot(w_row: &[u8], s_row: &[f32], x: &[f32], in_dim: usize, group_size
     acc
 }
 
-fn nvfp4_row_dot(w_row: &[u8], s_row: &[f32], x: &[f32], in_dim: usize, group_size: usize) -> f32 {
+pub(super) fn nvfp4_row_dot(w_row: &[u8], s_row: &[f32], x: &[f32], in_dim: usize, group_size: usize) -> f32 {
     let mut acc = 0.0f32;
     for (g, &scale) in s_row.iter().enumerate() {
         let start = g * group_size;
@@ -167,6 +167,67 @@ pub(super) struct NativeBatchArgs<'a> {
     pub(super) bias: Option<&'a [f32]>,
 }
 
+fn dequant_native_row(
+    w_row: &[u8],
+    s_row: &[f32],
+    in_dim: usize,
+    group_size: usize,
+    is_nvfp4: bool,
+    dst_row: &mut [f32],
+) {
+    for (g, &scale) in s_row.iter().enumerate() {
+        let start = g * group_size;
+        let end = (start + group_size).min(in_dim);
+        if is_nvfp4 {
+            for (j, slot) in dst_row.iter_mut().enumerate().take(end).skip(start) {
+                let byte = w_row[j >> 1];
+                let nib = if (j & 1) == 0 { byte & 0x0F } else { byte >> 4 };
+                *slot = e2m1_to_f32(nib) * scale;
+            }
+        } else {
+            for (j, slot) in dst_row.iter_mut().enumerate().take(end).skip(start) {
+                *slot = decode_fp8_finite(w_row[j]) * scale;
+            }
+        }
+    }
+}
+
+pub(super) fn dequant_native_quant_matrix(
+    mat: NativeQuantMat<'_>,
+    is_nvfp4: bool,
+) -> Result<Vec<f32>, InferError> {
+    let NativeQuantMat {
+        out_dim,
+        in_dim,
+        group_size,
+        weights,
+        scales,
+        ..
+    } = mat;
+    if group_size == 0 {
+        return Err(InferError::InvalidArtifact(
+            "native quant matrix group_size must be > 0".to_owned(),
+        ));
+    }
+    let groups_per_row = in_dim.div_ceil(group_size);
+    let row_bytes = if is_nvfp4 { in_dim.div_ceil(2) } else { in_dim };
+    let need_w = out_dim.saturating_mul(row_bytes);
+    let need_s = out_dim.saturating_mul(groups_per_row);
+    if weights.len() < need_w || scales.len() < need_s {
+        return Err(InferError::InvalidArtifact(
+            "native quant matrix buffer smaller than declared shape".to_owned(),
+        ));
+    }
+    let mut out = vec![0.0f32; out_dim.saturating_mul(in_dim)];
+    for r in 0..out_dim {
+        let w_row = &weights[r * row_bytes..(r + 1) * row_bytes];
+        let s_row = &scales[r * groups_per_row..(r + 1) * groups_per_row];
+        let dst_row = &mut out[r * in_dim..(r + 1) * in_dim];
+        dequant_native_row(w_row, s_row, in_dim, group_size, is_nvfp4, dst_row);
+    }
+    Ok(out)
+}
+
 pub(super) fn forward_batch_dequant_gemm(
     device: &HalDevice,
     mat: NativeQuantMat<'_>,
@@ -203,21 +264,7 @@ pub(super) fn forward_batch_dequant_gemm(
                 let r = row_start + r_off;
                 let w_row = &weights[r * row_bytes..(r + 1) * row_bytes];
                 let s_row = &scales[r * groups_per_row..(r + 1) * groups_per_row];
-                for (g, &scale) in s_row.iter().enumerate() {
-                    let start = g * group_size;
-                    let end = (start + group_size).min(in_dim);
-                    if is_nvfp4 {
-                        for j in start..end {
-                            let byte = w_row[j >> 1];
-                            let nib = if (j & 1) == 0 { byte & 0x0F } else { byte >> 4 };
-                            dst_row[j] = e2m1_to_f32(nib) * scale;
-                        }
-                    } else {
-                        for j in start..end {
-                            dst_row[j] = decode_fp8_finite(w_row[j]) * scale;
-                        }
-                    }
-                }
+                dequant_native_row(w_row, s_row, in_dim, group_size, is_nvfp4, dst_row);
             });
 
         device.gemm_f32(
