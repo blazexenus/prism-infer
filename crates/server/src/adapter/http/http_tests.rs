@@ -207,6 +207,17 @@ async fn healthz_devices_and_fail_closed_gate_work_across_thermal_ecc_and_shm()
     assert!(snap.dispatchable);
     assert_eq!(snap.shm_supervisor.total_workers, 2);
 
+    let (heal_release_tx, heal_release_rx) = std::sync::mpsc::channel::<()>();
+    let heal_gate = std::sync::Mutex::new(Some(heal_release_rx));
+    sup.set_recovery_callback(Arc::new(move |_| {
+        if let Ok(mut guard) = heal_gate.lock()
+            && let Some(rx) = guard.take()
+        {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+        Ok(())
+    }));
+
     sup.report_device_lost("w0", "simulated HAL_ERR_DEVICE_LOST");
     let lease_other = sup.bind_request_cancel(
         Some("healthy-other"),
@@ -220,6 +231,7 @@ async fn healthz_devices_and_fail_closed_gate_work_across_thermal_ecc_and_shm()
         http_roundtrip(addr, "POST", "/v1/chat/completions", Some(chat_req)).await?;
     assert_eq!(code_lost, 503);
     assert!(headers_lost.contains("retry-after: 2"));
+    let _ = heal_release_tx.send(());
 
     let heal_deadline = Instant::now() + Duration::from_secs(3);
     loop {

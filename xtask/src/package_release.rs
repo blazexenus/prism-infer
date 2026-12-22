@@ -170,6 +170,7 @@ fn write_zip_archive(
         let mode = if fname == exe_name { 0o755 } else { 0o644 };
         let opts = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
+            .system(zip::System::Unix)
             .unix_permissions(mode);
         let arc_name = format!("{archive_root_name}/{fname}");
         zip.start_file(&arc_name, opts)
