@@ -390,7 +390,10 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
             .by_index(idx)
             .map_err(|e| format!("failed to read zip entry #{idx}: {e}"))?;
         let Some(rel_path) = entry.enclosed_name() else {
-            return Err(format!("zip entry {} has unsafe path", entry.name()));
+            let entry_name = entry
+                .name()
+                .map_or_else(|e| format!("<invalid-name #{idx}: {e}>"), |n| n.into_owned());
+            return Err(format!("zip entry {entry_name} has unsafe path"));
         };
         let out_path = dest.join(rel_path);
         if entry.is_dir() {

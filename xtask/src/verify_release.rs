@@ -907,7 +907,7 @@ impl ChildGuard {
         match child.try_wait() {
             Ok(Some(_)) => Ok(()),
             Ok(None) => {
-                terminate_gracefully(&child);
+                terminate_gracefully(&mut child);
                 match wait_child_with_timeout(&mut child, Duration::from_secs(25)) {
                     Ok(_) => Ok(()),
                     Err(e) => Err(format!("server shutdown failed: {e}")),
@@ -923,14 +923,14 @@ impl Drop for ChildGuard {
         if let Some(mut child) = self.child.take()
             && matches!(child.try_wait(), Ok(None))
         {
-            terminate_gracefully(&child);
+            terminate_gracefully(&mut child);
             let _ = wait_child_with_timeout(&mut child, Duration::from_secs(5));
         }
     }
 }
 
 #[cfg(unix)]
-fn terminate_gracefully(child: &Child) {
+fn terminate_gracefully(child: &mut Child) {
     let _ = Command::new("kill")
         .arg("-TERM")
         .arg(child.id().to_string())
@@ -940,12 +940,18 @@ fn terminate_gracefully(child: &Child) {
 }
 
 #[cfg(not(unix))]
-fn terminate_gracefully(child: &Child) {
-    let _ = Command::new("taskkill")
-        .args(["/PID", &child.id().to_string()])
+fn terminate_gracefully(child: &mut Child) {
+    // Headless console processes on Windows have no HWND message loop so `taskkill /PID`
+    // without `/F` fails silently; terminate the process tree forcefully and fall back to
+    // `Child::kill` (TerminateProcess).
+    let status = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &child.id().to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+    if !matches!(status, Ok(s) if s.success()) {
+        let _ = child.kill();
+    }
 }
 
 fn chat_payload(text: &str, thinking: bool, stream: Option<bool>) -> ChatCompletionPayload<'_> {
